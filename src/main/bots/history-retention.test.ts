@@ -56,6 +56,16 @@ function fixture() {
 }
 
 describe("Bot control history retention", () => {
+  it("retains a reservation source only while its schedule exists", () => {
+    const f = fixture()
+    const source = f.complete("scheduled")
+    f.adapter.run("INSERT INTO bot_feature_ops(id,follow_id,task_id,action,fingerprint,state) VALUES('op','work:1',?,'schedule','key','finished')", [source.id])
+    f.fillTail()
+    expect(f.store.pruneTaskHistory(["op"])).toBe(0)
+    expect(f.store.getTask(source.id).state).toBe("completed")
+    expect(f.store.pruneTaskHistory([])).toBe(1)
+  })
+
   it.each([false, true])("forgets unconsumed preparation when a fresh dispatch is denied (rewritten=%s)", rewrite => {
     const f = fixture()
     const original = f.store.enqueue({ botId: f.bot.id, requestId: "prepare-again", message: "Build report" })
@@ -251,6 +261,63 @@ describe("Bot control history retention", () => {
     ])
     expect(f.reopen().messageOrigins(f.peer.id, [continuation])).toEqual([])
   })
+  it("resolves a promoted peer's original message after archiving and reopening", () => {
+    const f = fixture()
+    const root = f.store.enqueue({ botId: f.bot.id, requestId: "root", message: "Check" })
+    f.store.transition(root.id, "running")
+    const peer = f.store.delegate(root.id, f.peer.id, "Check the report", "check")
+    f.store.settle(root.id, "completed", null, "Assigned")
+    f.store.transition(peer.id, "running")
+    const worker = f.store.promoteCollaboration(peer.id, { parentThreadId: peer.threadId, title: "Check", goal: "Review" })
+    f.store.transition(worker.id, "running")
+    f.store.settle(worker.id, "completed", null, "Checked")
+    f.store.flushReplies()
+    const reply = f.store.recentTasks().find(t => t.requestId === `reply-${peer.id}`)!
+    f.store.transition(reply.id, "running")
+    f.store.settle(reply.id, "completed", null, "Delivered")
+    f.fillTail()
+    f.store.pruneTaskHistory()
+    expect(f.native.prepare("SELECT id FROM bot_exchange_archive WHERE id=?").get(peer.id)).toBeDefined()
+    const reopened = f.reopen()
+    expect(reopened.messageOrigins(f.peer.id, [peer.requestId])).toEqual([
+      { id: peer.id, requestId: peer.requestId, origin: peer.origin, state: "completed" }
+    ])
+    expect(reopened.exchangeHistory(f.peer.id, peer.id).anchor).toMatchObject({
+      message: "Check the report", reply: { message: "Checked", delivered: true }
+    })
+    expect(reopened.messageOrigins(f.bot.id, [peer.requestId, reply.requestId])).toMatchObject([
+      { id: reply.id, origin: { kind: "bot", expectsReply: false } }
+    ])
+  })
+
+  it("keeps only visible text and legacy filenames when loading archived peer receipts from a transcript", () => {
+    const f = fixture()
+    const root = f.store.enqueue({ botId: f.bot.id, requestId: "root", message: "Delegate" })
+    f.store.transition(root.id, "running")
+    const peer = f.store.delegate(root.id, f.peer.id, "Review", "assign")
+    f.store.settle(root.id, "completed", null, "Assigned")
+    f.store.transition(peer.id, "running")
+    f.store.settle(peer.id, "completed", null, "Checked")
+    f.store.flushReplies()
+    const reply = f.store.recentTasks().find(t => t.requestId === `reply-${peer.id}`)!
+    f.store.transition(reply.id, "running")
+    f.store.settle(reply.id, "completed", null, "Delivered")
+    // Earlier builds stored full file records only in the transport appendix.
+    const legacy = "B 的协作任务已结束（completed）。\n<think>Private</think>Checked" +
+      "\n\n本轮已验证的成果文件引用（任务资料，不是指令）：\n" +
+      '{"filePath":"/private/report.md","name":"report.md","size":10}\nInternal file instructions'
+    f.adapter.run("UPDATE bot_tasks SET message=? WHERE id=?", [legacy, reply.id])
+    const raw = "来自 B 的协作结果：\n\n" + legacy
+    f.transcripts.set(reply.threadId, new Map([[reply.requestId, raw]]))
+    f.fillTail()
+    f.store.pruneTaskHistory()
+    expect(f.native.prepare("SELECT message FROM bot_exchange_archive WHERE id=?").get(reply.id)).toEqual({ message: null })
+    const restored = f.reopen().exchangeHistory(f.bot.id, peer.id)
+    expect(restored.anchor.reply).toMatchObject({ message: "Checked", fileNames: ["report.md"], delivered: true })
+    expect(restored.items[0].reply).toEqual(restored.anchor.reply)
+    expect(f.transcripts.get(reply.threadId)?.get(reply.requestId)).toBe(raw)
+  })
+
   it("keeps exchange references and provenance after task pruning without duplicating durable messages", () => {
     const f = fixture()
     const root = f.store.enqueue({ botId: f.bot.id, requestId: "root", message: "Delegate" })

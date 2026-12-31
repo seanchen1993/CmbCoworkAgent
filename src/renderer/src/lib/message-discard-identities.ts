@@ -1,9 +1,48 @@
 import {
   getMessageProviderOccurrenceIdentity,
+  getMessageProviderSourceId,
   getMessageRoleCollisionIdentity
 } from "../../../shared/message-role-collision"
-import { liveStreamMessageRole, type LiveStreamMessage } from "./live-stream-messages"
+import {
+  liveStreamMessageRole,
+  mergeLiveStreamMessages,
+  type LiveStreamMessage
+} from "./live-stream-messages"
 import { resolveRetainedCheckpointIdentities } from "./message-discard-checkpoint"
+
+export type CommittedGuide = {
+  id: string
+  messages: LiveStreamMessage[]
+}
+
+// A reset only covers the segment after the last user. The transport confirms
+// each batch before its human frames, so the live frame is still the prior work.
+export function captureCommittedGuide(
+  previous: CommittedGuide | undefined,
+  messages: LiveStreamMessage[],
+  guides: LiveStreamMessage[] | undefined
+): CommittedGuide | undefined {
+  if (!Array.isArray(guides)) return previous
+  const users = guides.flatMap((guide) =>
+    typeof guide?.id === "string" && guide.id && typeof guide.content === "string"
+      ? [{ id: guide.id, type: "human", content: guide.content }]
+      : []
+  )
+  const last = users.at(-1)
+  if (!last || last.id === previous?.id) return previous
+  if (previous) {
+    const index = messages.findLastIndex(
+      (m) =>
+        m.type === "human" && m.id && getMessageProviderSourceId({ ...m, id: m.id }) === previous.id
+    )
+    // Only reconcile overlapping frames when React has yet to publish the prior user.
+    messages =
+      index < 0
+        ? mergeLiveStreamMessages(previous.messages, messages)
+        : previous.messages.concat(messages.slice(index + 1))
+  }
+  return { id: last.id, messages: messages.concat(users) }
+}
 
 /** Resolve renderer-only role aliases within the failed attempt, never the durable history. */
 export function resolveDiscardedLiveMessageIds(

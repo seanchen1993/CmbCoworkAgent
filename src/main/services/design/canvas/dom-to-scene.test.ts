@@ -27,13 +27,16 @@ function stubEngine() {
       image: vi.fn(),
       svg: vi.fn(),
       serialize: () => ({
-        version: 1,
-        pageId: "page",
-        revision: 0,
-        graph: {
-          nodes: { $canvasType: "map", entries: [...nodes] },
-          images: { $canvasType: "map", entries: [] }
-        }
+        scene: {
+          version: 1,
+          pageId: "page",
+          revision: 0,
+          graph: {
+            nodes: { $canvasType: "map", entries: [...nodes] },
+            images: { $canvasType: "map", entries: [] }
+          }
+        },
+        images: {}
       })
     }),
     validate: vi.fn(),
@@ -136,8 +139,11 @@ describe("DOM scene compiler", () => {
       return { ...builder, readTokenFields: () => [], installTokens: () => {
         installed = true
         return { variables: 1, variableBindings: 0 }
-      }, serialize: () => installed ? { ...builder.serialize(), graph: {
-        nodes: { $canvasType: "map", entries: new Array(DOM_SCENE_LIMITS.sceneNodes + 1) }
+      }, serialize: () => installed ? { ...builder.serialize(), scene: {
+        ...builder.serialize().scene,
+        graph: { ...builder.serialize().scene.graph,
+          nodes: { $canvasType: "map", entries: new Array(DOM_SCENE_LIMITS.sceneNodes + 1) }
+        }
       } } : builder.serialize() }
     }
     const result = compileDomToScene({ title: "Page", bounds, children: [],
@@ -196,7 +202,7 @@ describe("DOM artboard dependencies", () => {
   it("moves external and nested masters, instance references, variable modes and aliases without collisions", () => {
     const { engine } = stubEngine()
     const source = importedDependencies()
-    const result = mergeDomArtboard(source, { scene: source, diagnostics: [], artboardId: "board" }, "copy", engine)
+    const result = mergeDomArtboard(source, { scene: source, images: {}, diagnostics: [], artboardId: "board" }, "copy", engine)
     type Node = { id: string; type: string; parentId: string; childIds: string[]; componentId: string;
       sourceNodeId: string; variableModes: unknown; componentPropertyAssignments: unknown;
       componentPropertyDefinitions: { id: string }[]; instanceOverrides: { self: { entries: [string, unknown][] };
@@ -228,14 +234,14 @@ describe("DOM artboard dependencies", () => {
     expect(instance.instanceOverrides.descendants.entries).toEqual([[copy.id, encoded([
       ["sourceNodeId", master.childIds[0]], ["boundVariables/fontSize", alias]
     ])]])
-    expect(mergeDomArtboard(source, { scene: source, diagnostics: [], artboardId: "board" }, "copy", engine)).toEqual(result)
+    expect(mergeDomArtboard(source, { scene: source, images: {}, diagnostics: [], artboardId: "board" }, "copy", engine)).toEqual(result)
   })
 
   it("migrates valid variables and preserves the Pixso fallback on a partial page transfer", () => {
     const { engine } = stubEngine()
     engine.occupied = () => [bounds]
     const scene = importedDependencies()
-    const merged = mergeCanvasRoots(scene, { scene, diagnostics: [] }, "partial", engine)
+    const merged = mergeCanvasRoots(scene, { scene, images: {}, diagnostics: [] }, "partial", engine)
     const layers = (merged.scene.graph.nodes as ReturnType<typeof encoded<Record<string, unknown>>>).entries
     const copy = layers.map(([, node]) => node).find(node => String(node.id).startsWith("pixso_partial_") && node.text === "Custom")
     expect(copy).toMatchObject({ fontSize: 14, boundVariables: { fontSize: "pixso_partial_variable_1" } })
@@ -244,7 +250,7 @@ describe("DOM artboard dependencies", () => {
     expect(merged.diagnostics).toContainEqual(expect.objectContaining({ code: "pixso-instance-dependency" }))
 
     const partial = { ...scene, graph: { ...scene.graph, variableCollections: encoded() } }
-    const withoutCollection = mergeCanvasRoots(scene, { scene: partial, diagnostics: [] }, "unbound", engine)
+    const withoutCollection = mergeCanvasRoots(scene, { scene: partial, images: {}, diagnostics: [] }, "unbound", engine)
     const unboundLayers = (withoutCollection.scene.graph.nodes as ReturnType<typeof encoded<Record<string, unknown>>>).entries
     const unboundCopy = unboundLayers.map(([, node]) => node)
       .find(node => String(node.id).startsWith("pixso_unbound_") && node.text === "Custom")

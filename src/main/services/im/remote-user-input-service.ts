@@ -1,11 +1,13 @@
-import { botInteractionRoutes, type WorkInputImReference } from "./bot-interaction-route"
+import { isMemberRef } from "../../../shared/bots/im-mentions"
+import { canSkipBlankQuestions } from "../../../shared/user-input-options"
+import { botInteractionRoutes, type BotInteractionRoute, type WorkInputImReference } from "./bot-interaction-route"
 import { botImCardRoute, type BotImBinding } from "../../../shared/bots/im-channel"
 import { randomBytes } from "node:crypto"
 import { existsSync, realpathSync, statSync } from "node:fs"
 import { parseStandardThreadMetadata } from "../../agent/standard-thread-turn"
 import { getThread } from "../../db"
 import { getBuiltinRobotSettings } from "../../storage"
-import type { RemoteImReplyV1 } from "../../../shared/im-gateway-contract"
+import type { RemoteImCardReceiptV1, RemoteImReplyV1 } from "../../../shared/im-gateway-contract"
 import type {
   UserInputAnswer,
   UserInputQuestion,
@@ -58,18 +60,23 @@ interface RemoteUserInputRoute {
   botEventId?: string
   botBindingRef?: string
   senderId?: string
+  senderName?: BotInteractionRoute["senderName"]
+  addressed?: BotInteractionRoute["addressed"]
   isCurrent?: () => boolean
+  isQuestionSuspended?: BotInteractionRoute["isQuestionSuspended"]
   featureBindingId?: string
   durableBindingId?: string
   spaceId?: string
   onQuestionDelivered?: (requestId: string) => void
-  sendQuestionText?: (deliveryId: string, text: string) => Promise<boolean>
+  sendQuestionText?: BotInteractionRoute["sendQuestionText"]
   onQuestionUndeliverable?: (requestId: string) => void
 }
 
 interface RemoteUserInputSession {
   request: Readonly<UserInputRequest>
   route: RemoteUserInputRoute
+  mentionLabel?: string
+  deliveryUnknown?: boolean
   code: string
   questionIndex: number
   recovered?: true
@@ -86,9 +93,9 @@ interface RemoteUserInputSession {
    */
   pendingCardOutcome?: string
   /**
-   * The first-question notice a delivered card stood in for, exactly as built.
+   * The first-question notice a live or unconfirmed card stood in for, exactly as built.
    *
-   * Set only when the card went out and the text did not; /文字模式 sends it
+   * Set only when the card may have gone out and the text did not; /文字模式 sends it
    * and clears it. Stored rather than rebuilt because the outbox rejects a
    * delivery id that comes back with different content. It carries the session's
    * first code, which is why it is never sent once answering has begun.
@@ -348,37 +355,41 @@ export class ImRemoteUserInputService {
   }
 
   /**
-   * Submits a fully answered session. Shared by the short-code path and the
+   * Submits a completed session. Shared by the short-code path and the
    * card form so a card can never reach the runtime through weaker checks than
    * a typed answer.
    */
-  private finalizeSession(session: RemoteUserInputSession): string {
+  private finalizeSession(session: RemoteUserInputSession, closeRecovered?: (outcome: string) => void): string {
+    const skipped = Object.values(session.answers).filter(answer => answer.type === "skipped").length
+    const answered = session.request.questions.length - skipped
+    const outcome = !skipped ? "已回答" : !answered ? "已全部跳过" : `已回答 ${answered} 项，跳过 ${skipped} 项`
     const response: UserInputResponse = {
       requestId: session.request.requestId,
-      answers: { ...session.answers },
+      ...(answered ? { answers: { ...session.answers } } : { ignored: true, answers: {} }),
       submittedAt: new Date(this.dependencies.now()).toISOString()
     }
     // Claimed before the call, not after: submitResponse closes the card through
     // its synchronous removal listener while still on the stack below.
-    session.pendingCardOutcome = "已回答"
+    session.pendingCardOutcome = outcome
     const submitted = session.recovered
       ? botInteractionRoutes.workInputs?.answerRecovered?.(response, session.route.principalId, session.route.conversationKey)
       : this.dependencies.submitResponse(response, {
       notifyRenderer: true,
       ...(session.request.kind === "bot_result_confirmation" && session.route.kind === "group" ? { verifiedGroupSender: true as const } : {}),
-      reason: "已从招乎完成补充输入。"
+      reason: skipped ? `招乎提问${outcome}。` : "已从招乎完成补充输入。"
     })
     if (!submitted) {
       session.pendingCardOutcome = undefined
       this.removeSession(session.request.requestId)
       return "这项补充输入已在桌面处理或不再有效。"
     }
-    this.resolveCardFor(session, "已回答")
+    if (session.recovered) closeRecovered?.(outcome)
+    else this.resolveCardFor(session, outcome)
 
     const notice: ImRemoteUserInputAnswerNotice = {
       requestId: session.request.requestId,
       threadId: session.route.threadId,
-      message: remoteUserInputDesktopNotice()
+      message: skipped ? `招乎提问${outcome}。` : remoteUserInputDesktopNotice()
     }
     for (const listener of this.answerListeners) {
       try {
@@ -387,7 +398,7 @@ export class ImRemoteUserInputService {
         this.dependencies.warn("Remote user-input answer listener failed.", error)
       }
     }
-    return "已从招乎提交回答，任务将继续执行。"
+    return skipped ? `${outcome}，任务将继续执行。` : "已从招乎提交回答，任务将继续执行。"
   }
 
   private resolveCardFor(session: RemoteUserInputSession, outcome: string): void {
@@ -399,6 +410,7 @@ export class ImRemoteUserInputService {
       interaction.interactionId,
       buildAnsweredCard({
         targetLabel: interaction.targetLabel,
+        mentionLabel: session.mentionLabel,
         outcome,
         answers: session.request.questions.flatMap((question) => {
           const answer = session.answers[question.id]
@@ -411,7 +423,7 @@ export class ImRemoteUserInputService {
                   ? answer.label
                   : answer.type === "options"
                     ? answer.options.map((option) => option.label).join("、")
-                    : answer.text
+                    : answer.type === "skipped" ? "已跳过" : answer.text
             }
           ]
         })
@@ -434,6 +446,32 @@ export class ImRemoteUserInputService {
     botInteractionRoutes.workInputs?.reserveReference(session.request.requestId, { code: session.code }, resumeInGroup ? session.answers : undefined)
   }
 
+  private static normalizeCardFeedback(
+    questions: readonly UserInputQuestion[],
+    feedback: RemoteImCardReceiptV1["feedback"]
+  ): Map<string, string> | null {
+    const fields = new Set<string>()
+    for (const index of questions.keys()) {
+      const key = ImRemoteUserInputService.questionKey(index)
+      fields.add(key)
+      fields.add(key + QUESTION_OTHER_SUFFIX)
+    }
+    const submitted = new Map<string, string>()
+    for (const { key, value } of feedback) {
+      const text = value.trim()
+      if (!fields.has(key)) {
+        if (text) return null
+        continue
+      }
+      // An empty value and a selection conflict regardless of their order.
+      if (submitted.has(key) && submitted.get(key) !== text) return null
+      submitted.set(key, text)
+    }
+    // Mobile can omit every blank control. A different form cannot skip this one.
+    if (feedback.length > 0 && submitted.size === 0) return null
+    return submitted
+  }
+
   /**
    * Applies a whole card form at once.
    *
@@ -446,7 +484,8 @@ export class ImRemoteUserInputService {
     requestId: string
     principalId: string
     conversationKey: string
-    feedback: ReadonlyArray<{ key: string; value: string }>
+    feedback: RemoteImCardReceiptV1["feedback"]
+    closeRecovered?: (outcome: string) => void
   }): Promise<string> {
     // The typed path checks this first; a card must not become a way around a
     // switch the operator turned off.
@@ -473,20 +512,26 @@ export class ImRemoteUserInputService {
 
     if (session.request.kind === "bot_result_confirmation" && session.route.kind === "group")
       return "请由发起人使用群内的回答指令确认发送。"
-    const submitted = new Map(input.feedback.map((entry) => [entry.key, entry.value]))
+    const submitted = ImRemoteUserInputService.normalizeCardFeedback(
+      session.request.questions,
+      input.feedback
+    )
+    if (!submitted) return "无法识别这次提交，问题仍在等待回答。请重新提交卡片，或切换到文字模式回答。"
+    const allowSkip = canSkipBlankQuestions(session.request)
     const staged: Record<string, UserInputAnswer> = {}
     const missing: string[] = []
     for (const [index, question] of session.request.questions.entries()) {
       if (index < session.questionIndex) continue
       const key = ImRemoteUserInputService.questionKey(index)
-      const custom = submitted.get(`${key}${QUESTION_OTHER_SUFFIX}`)?.trim() ?? ""
-      const selected = submitted.get(key)?.trim() ?? ""
+      const custom = submitted.get(key + QUESTION_OTHER_SUFFIX) ?? ""
+      const selected = submitted.get(key) ?? ""
       // Free text wins: someone who filled it in meant none of the options.
       const raw = custom ? `其他 ${custom}` : selected
         ? question.allowMultiple ? selected : String(Number(selected) + 1)
         : ""
       if (!raw) {
-        missing.push(`${index + 1}. ${question.header}`)
+        if (allowSkip) staged[question.id] = { type: "skipped", questionId: question.id }
+        else missing.push(`${index + 1}. ${question.header}`)
         continue
       }
       const resolved = answerFor(question, raw)
@@ -504,7 +549,7 @@ export class ImRemoteUserInputService {
     if (this.codes.get(session.code) === session) this.codes.delete(session.code)
     Object.assign(session.answers, staged)
     session.questionIndex = session.request.questions.length
-    return this.finalizeSession(session)
+    return this.finalizeSession(session, input.closeRecovered)
   }
 
   /**
@@ -518,6 +563,13 @@ export class ImRemoteUserInputService {
     for (const session of [...this.sessions.values()]) {
       const notice = session.withheldNotice
       if (!notice || session.route.conversationKey !== conversationKey) continue
+      if (session.questionIndex === 0 && session.route.isQuestionSuspended?.(session.request.requestId) &&
+          this.isStillPending(session)) {
+        // The socket is online before the original work grant is restored.
+        // Keep the notice for a retry without sending on an unverified route.
+        failed++
+        continue
+      }
       // Cleared before the first await, so nothing that runs meanwhile can
       // send the same notice a second time.
       session.withheldNotice = undefined
@@ -528,8 +580,13 @@ export class ImRemoteUserInputService {
       try {
         if (session.route.sendQuestionText) {
           const index = session.route.spaceId ? 0 : session.questionIndex
-          if (await session.route.sendQuestionText(`user-input-request:${session.request.requestId}:${index}`, renderQuestion(session))) resent += 1
-          else failed += 1
+          // A manual text copy neither repeats nor confirms the card's native mentions.
+          if (await session.route.sendQuestionText(`user-input-request:${session.request.requestId}:${index}`, renderQuestion(session))) {
+            resent += 1
+          } else {
+            session.withheldNotice = notice
+            failed += 1
+          }
           continue
         }
         const outbox = await this.dependencies.events.enqueueProactiveReplies(notice)
@@ -576,6 +633,16 @@ export class ImRemoteUserInputService {
   private async handlePending(request: Readonly<UserInputRequest>): Promise<void> {
     const settings = this.dependencies.getSettings()
     if (request.questions.length === 0) return
+    const addressed = botInteractionRoutes.addressedQuestion(request.threadId, request.requestId)
+    if (addressed) {
+      // Never re-route a directed question to a previously configured DM, another
+      // group or an ordinary card if the chosen destination becomes unavailable.
+      if (!request.kind && !request.originalGroupSenderOnly && settings.enabled && addressed.isCurrent() &&
+          botInteractionRoutes.members?.supported())
+        await this.startDelivery(request, addressed, !botInteractionRoutes.available(addressed))
+      else addressed.onQuestionUndeliverable?.(request.requestId)
+      return
+    }
     const queue = botInteractionRoutes.queuedGroup(request.threadId)
     if (!settings.enabled) {
       const route = queue ?? botInteractionRoutes.forQuestion(request.threadId)
@@ -595,11 +662,22 @@ export class ImRemoteUserInputService {
     await this.startDelivery(request, route, offline)
   }
 
+  async addressedQuestionStatus(request: Readonly<UserInputRequest>) {
+    const route = botInteractionRoutes.addressedQuestion(request.threadId, request.requestId)
+    if (!route?.addressed || route.addressed.taskId !== request.botTaskId) return
+    await this.deliveries.get(request.requestId)?.catch(() => {})
+    const session = this.sessions.get(request.requestId)
+    const confirmed = session?.route === route && !session.deliveryUnknown && route.isCurrent()
+    return { groupName: route.addressed.groupName, mentionNames: route.addressed.names,
+      state: confirmed ? "sent" as const : "unconfirmed" as const }
+  }
+
   /** Explicit desktop share grants one pending question access to its original group. */
   async shareGroupQuestion(request: Readonly<UserInputRequest>, target: {
     id: string; binding: BotImBinding; conversationKey: string; realm: string; principal: string; title: string
   }, isCurrent: () => boolean, send: boolean): Promise<"sent" | "ready" | null> {
-    const allowed = () => !request.kind && !request.originalGroupSenderOnly && target.binding.kind === "group" &&
+    const allowed = () => !request.kind && !request.originalGroupSenderOnly &&
+      !botInteractionRoutes.addressedQuestion(request.threadId, request.requestId) && target.binding.kind === "group" &&
       this.dependencies.getSettings().enabled && isCurrent() &&
       this.dependencies.getPendingForThread(request.threadId)?.requestId === request.requestId
     const inFlight = this.deliveries.get(request.requestId)
@@ -662,10 +740,20 @@ export class ImRemoteUserInputService {
       this.dependencies.warn("Remote user-input card could not be published.", error)
     }
 
-    if (route.isCurrent && !route.isCurrent()) {
+    // Losing the send acknowledgement can leave a live card. Keep its original
+    // code and answer route while the host revalidates this exact wait.
+    const suspended = route.isQuestionSuspended?.(request.requestId) && this.isStillPending(session)
+    if (route.isCurrent && !route.isCurrent() && !suspended) {
       if (carded) this.resolveCardFor(session, this.isStillPending(session) ? "原连接已变化" : session.pendingCardOutcome ?? "已在桌面处理")
       this.removeSession(request.requestId)
       if (this.isStillPending(session)) route.onQuestionUndeliverable?.(request.requestId)
+      return
+    }
+    // The answer can arrive before the send acknowledgement, while the gateway is resolving a mention.
+    // In that case questionIndex is already past the last question and no fallback should be sent.
+    if (session.pendingCardOutcome || !this.isStillPending(session)) {
+      if (carded) this.resolveCardFor(session, session.pendingCardOutcome ?? "已在桌面处理")
+      this.removeSession(request.requestId)
       return
     }
     const notice = buildImProactiveReplies({
@@ -674,8 +762,11 @@ export class ImRemoteUserInputService {
       text: renderQuestion(session)
     })
 
-    if (carded) {
-      route.onQuestionDelivered?.(request.requestId)
+    // A missing acknowledgement can still leave a live card. Keep the same
+    // manual short-code fallback without claiming delivery or sending another @.
+    if (carded || ((suspended || route.addressed) && this.dependencies.cards.interactions.findByRequestRef(request.requestId))) {
+      session.deliveryUnknown = !carded
+      if (carded) route.onQuestionDelivered?.(request.requestId)
       // The card carries the question in full, so no notice follows it. The
       // pending check still runs: publishing now happens before it, so a
       // request answered while the card was in flight has to have its card
@@ -703,7 +794,7 @@ export class ImRemoteUserInputService {
     try {
       if (route.sendQuestionText) {
         const delivered = this.isStillPending(session) && await route.sendQuestionText(
-          `user-input-request:${request.requestId}:0`, renderQuestion(session))
+          `user-input-request:${request.requestId}:0`, renderQuestion(session), ...(route.addressed ? [route.addressed.refs] : []))
         if (delivered) {
           session.retryText = false
           route.onQuestionDelivered?.(request.requestId)
@@ -745,28 +836,14 @@ export class ImRemoteUserInputService {
   }
 
   private cardQuestions(session: RemoteUserInputSession): QuestionCardQuestion[] {
-    return session.request.questions.map((question, index) => {
-      const recorded = session.answers[question.id]
-      return {
-        key: ImRemoteUserInputService.questionKey(index),
-        header: question.header,
-        question: question.question,
-        allowMultiple: question.allowMultiple,
-        options: question.options.map((option) => ({
-          label: option.label,
-          description: option.description
-        })),
-        answered: index < session.questionIndex,
-        answeredLabel:
-          recorded?.type === "option"
-            ? recorded.label
-            : recorded?.type === "options"
-              ? recorded.options.map((option) => option.label).join("、")
-            : recorded?.type === "other"
-              ? recorded.text
-              : undefined
-      }
-    })
+    return session.request.questions.map((question, index) => ({
+      key: ImRemoteUserInputService.questionKey(index),
+      header: question.header,
+      question: question.question,
+      allowMultiple: question.allowMultiple,
+      options: question.options,
+      answered: index < session.questionIndex
+    }))
   }
 
   /** True only when the platform accepted the card; see the caller. */
@@ -774,6 +851,10 @@ export class ImRemoteUserInputService {
     const interaction = await this.dependencies.cards.publish({
       kind: "user_input",
       botEventId: session.route.botEventId,
+      ...(session.route.addressed
+        ? { mentionMemberRefs: session.route.addressed.refs, requireMentions: true }
+        : session.route.kind === "group" && session.route.botEventId && !session.request.kind && isMemberRef(session.route.senderId)
+          ? { mentionMemberRefs: [session.route.senderId] } : {}),
       botBindingRef: session.route.botBindingRef,
       threadId: session.route.threadId,
       principalId: session.route.principalId,
@@ -785,13 +866,25 @@ export class ImRemoteUserInputService {
         onRegistered: (tag: string) => botInteractionRoutes.workInputs?.reserveReference(session.request.requestId, { cardTag: tag })
       } : {}),
       targetLabel: session.route.prefix.replace(/[\u3010\u3011]/gu, "").trim(),
-      build: (tag) =>
-        buildQuestionCard({
+      build: (tag, mentions) => {
+        if (mentions?.length) {
+          try {
+            const names = session.route.addressed?.names ?? [session.route.senderName?.()]
+            session.mentionLabel = names.map(name => name?.replace(/[\p{Cc}\p{Cf}]/gu, "").trim())
+              .filter(Boolean).map(name => "@" + name).join(" ")
+          } catch {
+            // A cold or unavailable directory must not suppress the original sender's native @.
+          }
+        }
+        return buildQuestionCard({
+          mentionLabel: session.mentionLabel,
+          allowSkip: canSkipBlankQuestions(session.request),
           group: session.route.kind === "group",
           targetLabel: session.route.prefix.replace(/[\u3010\u3011]/gu, "").trim(),
           questions: this.cardQuestions(session),
           tag
         })
+      }
     })
     return interaction !== null
   }

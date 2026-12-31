@@ -6,6 +6,12 @@ import { LocalBotHost, type BotRunPort } from "./host"
 import { createBotWorkTools } from "./work-tools"
 import { runBotFeatureCommand } from "./feature-command"
 
+vi.mock("../harness-board/managed-run-store", () => ({ managedRunStore: { findRunningRun: () => null } }))
+vi.mock("../harness-board/managed-run-scheduler", () => ({ managedRunScheduler: { get: () => null } }))
+vi.mock("./feature-service", async original => ({
+  ...await original<typeof import("./feature-service")>(),
+  buildFeatureSnapshotSync: () => ({ attentions: [] })
+}))
 const listedFeatures = vi.hoisted(() => vi.fn(async (projectId: string) => [{ slug: "today", title: projectId + " Today" }]))
 vi.mock("../services/im/feature-binding-service", () => ({
   desktopFeatureCatalog: { listRemoteFeatures: listedFeatures },
@@ -131,8 +137,8 @@ describe("fixed work workspace lifecycle", () => {
     if (kind === "dm") await expect(read).resolves.toMatchObject({ items: [{ slug: "today" }] })
     else await expect(read).rejects.toThrow("请从 Bot 主对话")
     const guidance = kind === "dm" ? "负责 Bot（Bot）" : "无权操作项目"
-    await expect(runBotFeatureCommand(f.host, source.id, { action: "session", projectId: "orders", slug: "today", requestKey: "deny" }))
-      .rejects.toThrow(kind === "dm" ? "任务子会话" : "请从 Bot 主对话")
+    await expect(runBotFeatureCommand(f.host, source.id, { action: "start", projectId: "orders", slug: "today", requestKey: "deny" }))
+      .rejects.toThrow(kind === "dm" ? "项目的主对话" : "请从 Bot 主对话")
     await expect(f.host.createWork({ ...f.input, workspace: { kind: "project", projectId: "orders" } },
       { taskId: source.id, callId: "deny", key: "deny" })).rejects.toThrow(guidance)
     if (kind === "dm") expect(availableProjects).toHaveBeenCalledWith(true, "Orders")
@@ -229,8 +235,8 @@ describe("fixed work workspace lifecycle", () => {
     await vi.waitFor(() => expect(f.store.getTask(privateTurn.id).state).toBe("running"))
     await expect(runBotFeatureCommand(f.host, privateTurn.id, { action: "list", projectId: "pay" }))
       .resolves.toMatchObject({ items: [{ slug: "today" }] })
-    await expect(runBotFeatureCommand(f.host, privateTurn.id, { action: "session", projectId: "pay", slug: "today", requestKey: "deny" }))
-      .rejects.toThrow("任务子会话")
+    await expect(runBotFeatureCommand(f.host, privateTurn.id, { action: "start", projectId: "pay", slug: "today", requestKey: "deny" }))
+      .rejects.toThrow("项目的主对话")
     f.host.cancel(privateTurn.id)
     const resolve = f.workspaces.resolve.mockImplementation(async () => pay)
     const source = await f.host.sendProjectMessage("pay", { botId: f.bot.id, requestId: "pay-chat", message: "检查支付项目" })
@@ -240,8 +246,8 @@ describe("fixed work workspace lifecycle", () => {
       .resolves.toMatchObject({ items: [{ slug: "today" }] })
     await expect(runBotFeatureCommand(f.host, source.id, { action: "list", projectId: "growth" }))
       .rejects.toThrow("无权查看")
-    await expect(runBotFeatureCommand(f.host, source.id, { action: "session", projectId: "growth", slug: "today", requestKey: "deny" }))
-      .rejects.toThrow("任务子会话")
+    await expect(runBotFeatureCommand(f.host, source.id, { action: "start", projectId: "growth", slug: "today", requestKey: "deny" }))
+      .rejects.toThrow("无权查看")
     await expect(f.host.createWork({ ...input, workspace: { kind: "project", projectId: "growth" } },
       { taskId: source.id, callId: "wrong", key: "wrong" })).rejects.toThrow("不属于当前对话")
     const receipt = await f.host.createWork(input, { taskId: source.id, callId: "right", key: "right" })

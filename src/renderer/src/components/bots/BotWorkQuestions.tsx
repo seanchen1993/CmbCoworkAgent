@@ -16,6 +16,7 @@ export function BotWorkQuestions({
   tasks,
   groupId,
   workId,
+  projectWork,
   checkSavedQuestion,
   works,
   onWork,
@@ -26,11 +27,13 @@ export function BotWorkQuestions({
   tasks: readonly BotTask[]
   groupId?: string
   workId?: string
+  projectWork?: boolean
   checkSavedQuestion?: boolean
   works?: BotWorkSummary[]
   onWork?(id: string): void
   onOpenApproval?(approval: BotWorkApproval, isCurrent: () => boolean): void | Promise<void>
 }) {
+  const board = projectWork ? client.board : undefined
   const read = client.works?.pendingQuestions
   const answer = client.works?.answerQuestion
   const [questions, setQuestions] = useState<BotWorkInteraction[]>([])
@@ -53,8 +56,9 @@ export function BotWorkQuestions({
   useEffect(() => () => { approvalOpening.current = null }, [botId, groupId])
 
   useEffect(() => {
-    if (!read || !answer || (!checkSavedQuestion && !tasks.some((task) =>
-      task.state === "waiting_user" && !botTaskGroupId(task) &&
+    const canRead = projectWork ? board && workId : read && answer
+    if (!canRead || (!checkSavedQuestion && !tasks.some((task) =>
+      task.state === "waiting_user" && !botTaskGroupId(task) && (!projectWork || botTaskWorkFamily(task) === workId) &&
       botTaskWorkFamily(task) && (task.botId === botId || task.origin.kind === "bot")
     ))) {
       setQuestions((previous) => previous.length ? [] : previous)
@@ -62,7 +66,10 @@ export function BotWorkQuestions({
       return
     }
     let active = true
-    void (workId ? read(botId, groupId, workId) : groupId ? read(botId, groupId) : read(botId)).then((result) => {
+    const pending = board && workId
+      ? board.pendingQuestion(workId).then(item => item ? [item] : [])
+      : workId ? read!(botId, groupId, workId) : groupId ? read!(botId, groupId) : read!(botId)
+    void pending.then((result) => {
       if (!active) return
       setQuestions(result.filter((item) =>
         (!workId || (item.workId === workId && item.kind === "question")) &&
@@ -73,16 +80,21 @@ export function BotWorkQuestions({
       if (active) setLoadError("暂时无法读取待处理事项。")
     })
     return () => { active = false }
-  }, [read, answer, botId, groupId, workId, checkSavedQuestion, tasks, retry])
+  }, [read, answer, board, projectWork, botId, groupId, workId, checkSavedQuestion, tasks, retry])
 
   const submit = async (response: UserInputResponse) => {
-    if (!answer || !current || loadError || current.request.requestId !== response.requestId || submitting.current) return
+    if (!current || loadError || current.request.requestId !== response.requestId || submitting.current) return
     submitting.current = true
     setSending(true)
     setError(null)
     try {
-      if (groupId) await answer(botId, current.taskId, response, groupId)
-      else await answer(botId, current.taskId, response)
+      if (projectWork) {
+        if (!board || !workId || current.workId !== workId) throw new Error("项目任务已变化。")
+        await board.answerQuestion(workId, current.taskId, response)
+      } else if (answer) {
+        if (groupId) await answer(botId, current.taskId, response, groupId)
+        else await answer(botId, current.taskId, response)
+      } else return
       answeredRequest.current = response.requestId
       setQuestions((previous) => previous.filter((item) => item.kind === "approval" || item.request.requestId !== response.requestId))
       setSelected(null)

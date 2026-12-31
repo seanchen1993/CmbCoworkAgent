@@ -152,7 +152,7 @@ export function BuiltinRobotPanel(): React.JSX.Element {
   const grantableThreads = useMemo(() => {
     const activeThreadIds = new Set(
       remoteAccess?.threadGrants
-        .filter((grant) => grant.state === "active")
+        .filter((grant) => !grant.subjectKind && grant.state === "active")
         .map((grant) => grant.threadId) ?? []
     )
     return sortBuiltinRobotThreadsByRemoteAccess(
@@ -535,7 +535,7 @@ export function BuiltinRobotPanel(): React.JSX.Element {
                 <div className="max-h-64 space-y-2 overflow-auto pr-1">
                   {grantableThreads.map((thread) => {
                     const grant = remoteAccess?.threadGrants.find(
-                      (candidate) => candidate.threadId === thread.thread_id
+                      (candidate) => !candidate.subjectKind && candidate.threadId === thread.thread_id
                     )
                     const enabled = grant?.state === "active"
                     const botWorkBlocked = botWorkRemoteAccessBlockedReason(thread)
@@ -582,6 +582,30 @@ export function BuiltinRobotPanel(): React.JSX.Element {
               )}
             </section>
 
+            {Boolean(remoteAccess?.designConversations?.length) && (
+              <section className="space-y-2">
+                <h3 className="text-sm font-medium">设计会话</h3>
+                <div className="max-h-64 space-y-2 overflow-auto pr-1">
+                  {remoteAccess?.designConversations?.map(({ id, title, workspacePath }) => {
+                    const enabled = remoteAccess.threadGrants.some((grant) =>
+                      grant.subjectKind === "design" && grant.threadId === id && grant.state === "active")
+                    return <div key={id} className="flex items-center justify-between gap-3 rounded-md border p-3">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-medium">{title}</p>
+                        <p className="truncate text-xs text-muted-foreground">{workspacePath}</p>
+                      </div>
+                      <Switch aria-label={`允许招乎访问设计会话 ${title}`} checked={enabled}
+                        disabled={busyAction !== null || (!enabled && !remoteAccess.routeAvailable)}
+                        onCheckedChange={(checked) => void performRemoteAccess(
+                          `design-grant:${id}`,
+                          () => window.api.builtinRobot.setThreadRemoteAccess({ kind: "design", id }, checked),
+                          checked ? "设计会话已接入招乎" : "设计会话远程授权已撤销"
+                        )} />
+                    </div>
+                  })}
+                </div>
+              </section>
+            )}
             <section className="space-y-2">
               <div className="flex items-center gap-2 text-sm font-medium">
                 <FolderKanban className="size-4" /> 特性下新建会话

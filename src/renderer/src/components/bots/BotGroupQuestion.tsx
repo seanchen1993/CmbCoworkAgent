@@ -1,7 +1,7 @@
 import { toast } from "sonner"
 import { useThreadContext, useThreadStateSelector, type ThreadState } from "@/lib/thread-context"
 import { UserInputRequestDialog } from "@/components/chat/UserInputRequestDialog"
-import type { BotDefinition, BotTask } from "../../../../shared/bots/contracts"
+import { usesBotGroupMemberThread, type BotDefinition, type BotTask } from "../../../../shared/bots/contracts"
 import type { UserInputRequest } from "@/types"
 import { BotAvatar } from "./BotAvatar"
 
@@ -43,7 +43,7 @@ export function BotGroupQuestion({
 export function BotGroupQuestionBody({
   task,
   request,
-  useComposerForSingleAnswer = true
+  useComposerForSingleAnswer = usesBotGroupMemberThread(task)
 }: {
   task: BotTask
   request: UserInputRequest

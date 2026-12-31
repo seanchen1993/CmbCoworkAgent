@@ -65,6 +65,7 @@ export interface ChatThreadProjectionRuntime {
     projectionVersion: number
     toolResults: object
     toolCallStates: object
+    liveToolPhases?: object
     pendingApproval: object | null | undefined
     compactEnabled?: boolean
     isLoading: boolean
@@ -145,6 +146,7 @@ function createChatThreadProjectionRuntime(threadId: string): ChatThreadProjecti
         projectionVersion: number
         toolResults: object
         toolCallStates: object
+        liveToolPhases?: object
         pendingApproval: object | null | undefined
         compactEnabled?: boolean
         isLoading: boolean
@@ -297,6 +299,7 @@ function createChatThreadProjectionRuntime(threadId: string): ChatThreadProjecti
         input.projectionVersion === previousToolCallDisplayInput.projectionVersion &&
         input.toolResults === previousToolCallDisplayInput.toolResults &&
         input.toolCallStates === previousToolCallDisplayInput.toolCallStates &&
+        input.liveToolPhases === previousToolCallDisplayInput.liveToolPhases &&
         input.pendingApproval === previousToolCallDisplayInput.pendingApproval &&
         input.compactEnabled === previousToolCallDisplayInput.compactEnabled &&
         input.isLoading === previousToolCallDisplayInput.isLoading &&

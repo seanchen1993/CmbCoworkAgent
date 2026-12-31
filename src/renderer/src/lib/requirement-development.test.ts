@@ -7,6 +7,8 @@ import {
   normalizeRequirementPrdFilePath,
   removeRequirementDevelopmentAssociation,
   resolveRequirementPrdFilePath,
+  resolveRequirementDevelopmentThreadId,
+  resolveRequirementDevelopmentHandoff,
   storeRequirementDevelopmentAssociation,
   type RequirementDevelopmentMetadata
 } from "./requirement-development"
@@ -32,6 +34,17 @@ function metadata(requirementId: string): RequirementDevelopmentMetadata {
 }
 
 describe("requirement development associations", () => {
+  it("uses the existing development thread, then indexed thread or stored association", () => {
+    const storage = createStorage()
+    const requirement = { id: "req-1", developmentThreadIds: [] as string[] }
+    expect(resolveRequirementDevelopmentThreadId(requirement, [], storage)).toBeNull()
+    storeRequirementDevelopmentAssociation("stored", metadata(requirement.id), storage)
+    expect(resolveRequirementDevelopmentThreadId(requirement, [], storage)).toBe("stored")
+    requirement.developmentThreadIds = ["indexed"]
+    expect(resolveRequirementDevelopmentThreadId(requirement, [], storage)).toBe("indexed")
+    expect(resolveRequirementDevelopmentThreadId(requirement, [{ thread_id: "live" }] as Parameters<typeof resolveRequirementDevelopmentThreadId>[1], storage)).toBe("live")
+  })
+
   it("resolves a manifest PRD filename inside the requirement prd directory", () => {
     const workspace = String.raw`D:\my-projects\requirements\req-1-简单表格`
 
@@ -121,4 +134,33 @@ describe("requirement development associations", () => {
     )
     expect(getStoredRequirementDevelopmentMetadata("thread-1", storage)?.hasPrototype).toBe(true)
   })
+})
+
+it("rebuilds the feature prompt with live and archived design paths across workspaces", async () => {
+  const input = {
+    ...metadata("req-1"), action: "create-development" as const, resolveDesignPrototypes: true,
+    prototypeFilePaths: [], prompt: "existing draft"
+  }
+  const handoff = await resolveRequirementDevelopmentHandoff(input, async () => ({
+    success: true,
+    prototypes: [
+      { pageKey: "a", title: "实时设计", revision: "live", path: "/design-workspace/index.html" },
+      { pageKey: "b", title: "保留快照", revision: "snapshot", path: "/archive/req-1/canvas.json" },
+      { pageKey: "c", title: "缺失页面", revision: "missing", state: "missing" }
+    ]
+  }))
+  expect(handoff.intent.prototypeFilePaths).toEqual(["/design-workspace/index.html", "/archive/req-1/canvas.json"])
+  expect(handoff.intent.prompt).toContain(input.requirementFilePath)
+  expect(handoff.usedSnapshot).toBe(true)
+  expect(handoff.warning).toContain("缺失页面")
+})
+
+it("passes the accepted PRD through when design resolution fails", async () => {
+  const input = {
+    ...metadata("req-1"), action: "create-development" as const, resolveDesignPrototypes: true,
+    prototypeFilePaths: [], hasPrototype: false, prompt: "accepted PRD"
+  }
+  const resolved = await resolveRequirementDevelopmentHandoff(input, async () => { throw new Error("offline") })
+  expect(resolved.intent).toBe(input)
+  expect(resolved.warning).toContain("继续交接 PRD")
 })

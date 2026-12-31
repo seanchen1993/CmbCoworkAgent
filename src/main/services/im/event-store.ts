@@ -399,7 +399,7 @@ export class ImEventStore {
     return rows.map(hydrateEvent)
   }
 
-  getNextQueuedEventForThread(threadId: string): ImEventRecord | null {
+  getNextQueuedEventForThread(threadId: string, subjectKind = "thread"): ImEventRecord | null {
     // Resolve the thread target inside SQLite (json_extract) instead of
     // hydrating every queued row and scanning in JS: with unbounded parallel
     // threads this ran a full queued-set read + find per processed message,
@@ -411,9 +411,10 @@ export class ImEventStore {
        WHERE state = 'queued'
          AND json_valid(target_snapshot_json)
          AND json_extract(target_snapshot_json, '$.threadId') = ?
+         AND COALESCE(json_extract(target_snapshot_json, '$.subjectKind'), 'thread') = ?
        ORDER BY created_at ASC, conversation_key ASC, conversation_seq ASC, event_id ASC
        LIMIT 1`,
-      [threadId]
+      [threadId, subjectKind]
     )
     return row ? hydrateEvent(row) : null
   }

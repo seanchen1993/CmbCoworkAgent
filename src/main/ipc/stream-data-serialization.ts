@@ -618,12 +618,12 @@ export function serializeStreamData(mode: string, data: unknown): SerializedStre
  */
 export function createStreamDataSerializer(
   options: StreamDataSerializerOptions = {}
-): StreamDataSerializer {
+): StreamDataSerializer & { resetMessageProjection(): void } {
   let previous: StreamSerializationSnapshot | undefined
   let messageSnapshotEpoch = 0
   const messageProjectionScopes = new Map<string, StreamMessageProjectionScope>()
 
-  return (mode, data) => {
+  const serialize: StreamDataSerializer = (mode, data) => {
     if (mode === "messages" && options.projectMessageChunks !== false) {
       return serializeProjectedStreamData(
         projectMessageChunkForSerialization(
@@ -682,6 +682,10 @@ export function createStreamDataSerializer(
     messageSnapshotEpoch += 1
     return serialized
   }
+
+  return Object.assign(serialize, {
+    resetMessageProjection: () => messageProjectionScopes.clear()
+  })
 }
 
 /**

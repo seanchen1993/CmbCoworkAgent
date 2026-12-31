@@ -173,6 +173,21 @@ it.each([
   expect(html).toContain('aria-label="返回「Bot A」的任务"')
 })
 
+it("keeps a long Bot name in the accessible back action and gives the task title its own space", () => {
+  const name = "日常运营数据分析与核对助手"
+  const backLabel = `返回「${name}」的任务`
+  const html = renderToStaticMarkup(createElement(ConversationTaskTrail, {
+    work: { ...boundTask.work, boardStatus: "in_review", executionState: "completed" },
+    bot: { ...boundTask.bot, name }, originName: name, backLabel, onBack: vi.fn()
+  }))
+  expect(html).toContain(`aria-label="${backLabel}"`)
+  expect(html).toContain(`title="${backLabel}"`)
+  expect(html.replace(/<[^>]+>/g, "")).not.toContain(name)
+  expect(html).toContain(">原任务</h2>")
+  expect(html).toContain('data-icon="review"')
+  expect(html).toContain(">审核中</span>")
+})
+
 it("returns from a cancelled project task through the supplied board action", () => {
   const onBack = vi.fn()
   const props = {
@@ -189,7 +204,8 @@ it("returns from a cancelled project task through the supplied board action", ()
   const html = renderToStaticMarkup(createElement(ConversationTaskTrail, props))
   expect(html).toContain('class="workbench-task-trail"')
   expect(html).toContain('aria-label="返回项目模式"')
-  expect(html).toContain(">返回项目模式</span>")
+  expect(html).toContain('title="返回项目模式"')
+  expect(html).toContain(">项目甲</span>")
   expect(html).toContain("lucide-arrow-left")
   expect(html).toContain(">已取消</span>")
   controlElement<{ "aria-label": string; onClick(): void }>(ConversationTaskTrail(props), element =>

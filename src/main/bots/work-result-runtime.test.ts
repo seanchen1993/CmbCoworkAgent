@@ -122,7 +122,7 @@ afterEach(() => {
 
 describe("Bot work result runtime", () => {
 
-  it.each(["option", "options", "long", "options-long", "legacy", "mismatch", "ignored"])("retains only submitted option descriptions within the existing budget (%s)", kind => {
+  it.each(["option", "options", "long", "options-long", "legacy", "mismatch", "ignored", "partial"])("retains only submitted option descriptions within the existing budget (%s)", kind => {
     const options = [
       { label: "方式 A", description: kind.includes("long") ? "CSV无表头".repeat(40) : "输出 CSV，不含标题行" },
       { label: "方式 B", description: "附上失败记录" },
@@ -135,9 +135,12 @@ describe("Bot work result runtime", () => {
     const process = projectWorkResultProcess({ messages: [
       { id: "request", role: "user", content: "Original task", created_at: new Date(1) },
       { id: "ask", role: "assistant", content: "", created_at: new Date(2), tool_calls: [{ id: "question", name: "request_user_input",
-        args: { questions: [{ id: "format", question: "交付格式？", options }] } }] },
+        args: { questions: [{ id: "format", question: "交付格式？", options },
+          ...(kind === "partial" ? [{ id: "extra", question: "其他要求？", options }] : [])] } }] },
       { id: "answer", role: "tool", tool_call_id: "question", name: "request_user_input", created_at: new Date(3),
-        content: JSON.stringify({ status: kind === "ignored" ? "ignored" : "submitted", requestId: "request-question", answers: { format: answer } }) },
+        content: JSON.stringify({ status: kind === "ignored" ? "ignored" : "submitted", requestId: "request-question", answers: {
+          format: answer, ...(kind === "partial" ? { extra: { type: "skipped", questionId: "extra" } } : {})
+        } }) },
       { id: "final", role: "assistant", content: "Finished", created_at: new Date(4) }
     ], hasMore: false, beforeOrdinal: null, beforeMessageId: null, total: 4 }, {
       taskId: "execution", requestId: "request", finalMessageId: "final", supplementRequestIds: [], earlierExecutions: false
@@ -147,6 +150,7 @@ describe("Bot work result runtime", () => {
       expect(interaction.answers).toEqual([])
       return
     }
+    expect(interaction.answers).toHaveLength(1)
     const projected = interaction.answers[0].answer
     if (kind === "legacy" || kind === "mismatch") {
       expect(projected).toBe("方式 A · 使用 UTF-8")
@@ -272,7 +276,11 @@ describe("Bot work result runtime", () => {
     expect(f.invoke).not.toHaveBeenCalled()
   })
 
-  it.each(["ready", "reported"])("publishes %s once without treating an unverified report as an error", async kind => {
+  it.each([
+    ["ready", "task-complete", "任务成果可查看"],
+    ["reported", "task-complete", "任务结果已回传"],
+    ["needs_user", "interaction", "任务需要你查看"]
+  ] as const)("publishes %s once with its own desktop reminder", async (kind, attention, title) => {
     const pub = {
       id: "stable-result",
       workId: work.id,
@@ -302,10 +310,9 @@ describe("Bot work result runtime", () => {
     expect(f.write).toHaveBeenCalledTimes(1)
     expect(f.mirror.mock.calls.map(([, event]) => event.type)).toEqual(["turn-messages", "done"])
     expect(f.attention).toHaveBeenCalledTimes(1)
-    expect(f.notify).toHaveBeenCalledTimes(1)
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith(`Bot · ${title}`, "Verified")
     expect(f.pet).toHaveBeenCalledTimes(kind === "ready" ? 1 : 0)
-    expect(f.attention).toHaveBeenCalledWith(expect.objectContaining({ kind: "task-complete" }))
-    if (kind === "reported") expect(f.notify).toHaveBeenCalledWith("Bot · 任务结果已回传", "Verified")
+    expect(f.attention).toHaveBeenCalledWith(expect.objectContaining({ kind: attention }))
     expect(f.invoke).not.toHaveBeenCalled()
   })
 
@@ -506,6 +513,20 @@ it.each(["missing", "changed", "wrong-role"])("refuses a %s normal reply rather 
   expect(acknowledge).not.toHaveBeenCalled()
 })
 
+
+it("binds same-name attachment choices to their own result even if titles match", () => {
+  const host = { workResultReview: () => ({ ...context(), services: { items: [] },
+    retainedFiles: { names: ["report.md"] },
+    defaultAttachments: [{ sourceTaskId: "exec", callId: "lead", fileIndex: 0 }],
+    combinedFiles: [{ owner: { workId: "other" }, sourceTaskId: "second", file: { name: "report.md" }, callId: "other", fileIndex: 0 }],
+    combinedResults: [{ workId: "other", title: work.title }]
+  }) } as unknown as LocalBotHost
+  claimLocalThreadRunLease({ threadId: task.threadId, owner: "bot", runId: task.id })
+  const access = createWorkResultEvidenceAccess(host, bot, task, new AbortController().signal)
+  expect(access.fileChoices).toMatchObject([
+    { name: "report.md", workId: work.id }, { name: "report.md", workId: "other" }
+  ])
+})
 
 it("allows optional evidence reads without any private model invocation", async () => {
   const host = { workResultReview: () => ({ ...context(), services: { items: [{ id: "old-ready", ready: true }] } }) } as unknown as LocalBotHost

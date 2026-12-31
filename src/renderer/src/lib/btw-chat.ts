@@ -348,7 +348,7 @@ export function drainHiddenBtwQueue(id: string, context: ThreadContext) {
     if (!stream || isLoading || state.historyLoading || state.historyRestorationPending ||
       state.pendingApproval || state.pendingUserInput || state.scheduledTaskLoading) return
     const next = nextOrdinaryQueuedMessage(state.queuedMessages)
-    if (!next) return stop()
+    if (!next || next.id === state.queueEdit?.id) return stop()
     if (!tryAcquireSubmitInFlightLock(submitInFlightLockStore, true, id)) return
     const actions = context.getThreadActions(id)
     const models = useAppStore.getState().models

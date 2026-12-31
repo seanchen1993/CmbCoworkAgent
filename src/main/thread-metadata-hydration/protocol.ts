@@ -79,6 +79,7 @@ export interface ThreadMetadataHydrationShutdownRequest {
 }
 
 export type ThreadMetadataHydrationWorkerRequest =
+  | { type: "shrink-database" }
   | ThreadMetadataHydrationReadThreadRequest
   | ThreadMetadataHydrationReadListPageRequest
   | ThreadMetadataHydrationReadGroupIdsRequest

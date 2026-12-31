@@ -49,6 +49,10 @@ export function isLocalWorkConversation(thread: ThreadClassification | null | un
     m?.botHostId === "local" &&
     typeof m.botWorkId === "string" &&
     ((m.botAudienceKey === "desktop" && !m.botMockBindingId) ||
+      // App-originated group work has no IM transport binding. Only include
+      // its own history after the Host has explicitly linked the thread.
+      (m.botLocalConversation === true && m.botMockBindingId == null && m.botMockTransport == null &&
+        typeof m.botAudienceKey === "string" && m.botAudienceKey.startsWith("im:") && m.botAudienceKey.length > 3) ||
       (typeof m.botMockBindingId === "string" &&
         (m.botMockTransport === "im" ||
           (m.botMockTransport == null &&
@@ -66,6 +70,7 @@ export function isRegularChatThread(thread: ThreadClassification | null | undefi
   return (
     Boolean(thread) && !isBtwThreadId(thread?.thread_id) &&
     !isHarnessProjectModeThread(thread) &&
+    thread?.metadata?.productDraftInit !== true &&
     typeof thread?.metadata?.requirementId !== "string" &&
     (!isBotThread(thread) || isLocalWorkConversation(thread))
   )

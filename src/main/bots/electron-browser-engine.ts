@@ -7,7 +7,9 @@ import { browserResources } from "../browser/core/browser-resources"
 import { ElectronPageScope } from "../browser/cdp/electron-page-scope"
 import { captureFullPagePng, captureWebPage } from "../browser/core/capture-web-page"
 import { readWpsDocumentText } from "../browser/core/wps-document"
-import type { BotBrowserEngine, BotBrowserToolbarAction } from "./browser-engine"
+import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
+import { waitForAbort } from "../utils/wait-for-abort"
+import { BOT_PAGE_CREATION_TIMEOUT_MS, BOT_SCREENSHOT_TIMEOUT_MS, type BotBrowserEngine, type BotBrowserToolbarAction } from "./browser-engine"
 import { BotBrowserWindow } from "./browser-host-window"
 import { connectBotBrowserProfile } from "./browser-profile"
 import { showBotBrowserWindow } from "./browser-window-focus"
@@ -49,8 +51,20 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
     }))
   let profileSession: Electron.Session | undefined
 
+  // A detached service waiter alone cannot release the native singleton.
+  // Dispose late CDP connections/subscriptions without touching a newer host.
+  const startup = new AbortController()
+  const timeout = setTimeout(() => startup.abort(new Error("Bot 浏览器启动超时")), BOT_PAGE_CREATION_TIMEOUT_MS)
+  const starting = async <T>(work: Promise<T>, dispose?: (result: T) => void | Promise<void>): Promise<T> => {
+    try {
+      return await waitForAbort(work, startup.signal)
+    } catch (error) {
+      if (startup.signal.aborted && dispose) void work.then(dispose).catch(() => {})
+      throw error
+    }
+  }
   try {
-    const directory = await prepareBotBrowserDirectory(profile, app.getPath("sessionData"))
+    const directory = await starting(prepareBotBrowserDirectory(profile, app.getPath("sessionData")))
     const storage = session.fromPath(directory)
     profileSession = storage
     storage.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
@@ -114,28 +128,42 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
       },
       true
     )
-    const { chromium } = await import("playwright")
-    browser = await chromium.connectOverCDP(scope.connect(), { isLocal: true, timeout: 15_000 })
+    const { chromium } = await starting(import("playwright"))
+    browser = await starting(
+      chromium.connectOverCDP(scope.connect(), { isLocal: true, timeout: 15_000 }),
+      late => late.close()
+    )
     const context = browser.contexts()[0]
     if (!context) throw new Error("Bot 浏览器上下文不可用")
-    const native = (page: Page) => {
-      const prior = nativePages.get(page)
-      if (prior) return prior
-      const result = (async () => {
-        const channel = await context.newCDPSession(page)
-        try {
-          const { targetInfo } = await channel.send("Target.getTargetInfo")
-          const contents = webContents.fromDevToolsTargetId(targetInfo.targetId)
-          if (!contents || !windows.has(contents)) throw new Error("Bot 浏览器页面已关闭")
-          pages.set(contents, page)
-          return contents
-        } finally {
-          await channel.detach().catch(() => {})
-        }
-      })()
-      nativePages.set(page, result)
-      void result.catch(() => nativePages.delete(page))
-      return result
+    const native = (page: Page, signal?: AbortSignal) => {
+      signal?.throwIfAborted()
+      let pending = nativePages.get(page)
+      if (!pending) {
+        pending = (async () => {
+          const channel = await context.newCDPSession(page)
+          try {
+            signal?.throwIfAborted()
+            const { targetInfo } = await waitForAbort(channel.send("Target.getTargetInfo"), signal)
+            const contents = webContents.fromDevToolsTargetId(targetInfo.targetId)
+            if (!contents || !windows.has(contents) || nativePages.get(page) !== pending)
+              throw new Error("Bot 浏览器页面已关闭")
+            pages.set(contents, page)
+            return contents
+          } finally {
+            await channel.detach().catch(() => {})
+          }
+        })()
+        nativePages.set(page, pending)
+        void pending.catch(() => {
+          if (nativePages.get(page) === pending) nativePages.delete(page)
+        })
+      }
+      if (!signal) return pending
+      // A stale lookup (including a hung detach) must not pin a retry or evict its result.
+      return waitForAbort(pending, signal).catch(error => {
+        if (signal.aborted && nativePages.get(page) === pending) nativePages.delete(page)
+        throw error
+      })
     }
     const owner = async (page: Page) => {
       const target = windows.get(await native(page))
@@ -177,12 +205,28 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
       }
     )
     listening = true
-    disconnectProfile = await connectBotBrowserProfile(context).catch(() => undefined)
-    const captures = new WeakMap<Page, { format: string; promise: Promise<Buffer> }>()
+    disconnectProfile = await starting(connectBotBrowserProfile(context).catch(() => undefined), dispose => dispose?.())
+    const captures = new WeakMap<Page, {
+      queue: AsyncKeyedLock
+      last?: { format: string; promise: Promise<Buffer> }
+    }>()
     return {
       context,
       close,
+      managesNewTabs: true,
       createPage: () => context.newPage(),
+      destroyRevokedPage(page) {
+        // CDP may itself be stalled. Use the exact previously established
+        // association, never a fresh lookup by URL, window order or title.
+        for (const [contents, target] of windows) {
+          if (pages.get(contents) !== page) continue
+          const { window, generation } = target
+          if (generation !== undefined || window.isDestroyed() || window.isVisible()) return false
+          window.destroy()
+          return window.isDestroyed()
+        }
+        return false
+      },
       async isContentPage(page) {
         return (
           !page.isClosed() &&
@@ -209,34 +253,57 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
           canGoForward: contents.navigationHistory.canGoForward()
         }
       },
-      capturePage(page, format = "preview") {
-        const prior = captures.get(page)
-        if (prior?.format === format) return prior.promise
-        const promise = (async () => {
-          if (prior) await prior.promise.catch(() => {})
-          const contents = await native(page)
+      capturePage(page, format = "preview", signal) {
+        let state = captures.get(page)
+        if (!state) {
+          state = { queue: new AsyncKeyedLock() }
+          captures.set(page, state)
+        }
+        const attachment = format === "png" || format === "fullPagePng"
+        if (!attachment && state.last?.format === format) return waitForAbort(state.last.promise, signal)
+        // The service owns one deadline across browser and file phases. A direct
+        // PNG request also needs a deadline, independent of the preview timeout.
+        const captureSignal = signal ?? (attachment ? AbortSignal.timeout(BOT_SCREENSHOT_TIMEOUT_MS) : undefined)
+        const promise = state.queue.withKey("frame", async () => {
+          const contents = await native(page, captureSignal ?? AbortSignal.timeout(4_000))
+          captureSignal?.throwIfAborted()
           if (contents.isDestroyed()) throw new Error("Bot 浏览器页面已关闭")
           let buffer: Buffer
           if (format === "fullPagePng") {
-            buffer = await captureFullPagePng(contents)
+            // CDP cannot cancel an in-flight capture or scroll restoration.
+            // Retire only this hidden target before admitting the next operation.
+            const retire = () => {
+              const target = windows.get(contents)
+              if (!target || target.generation !== undefined || target.window.isDestroyed() ||
+                  target.window.isVisible()) return
+              target.window.destroy()
+            }
+            captureSignal?.addEventListener("abort", retire, { once: true })
+            try {
+              buffer = await captureFullPagePng(contents, undefined, captureSignal)
+            } finally {
+              captureSignal?.removeEventListener("abort", retire)
+            }
           } else {
-            const image = await captureWebPage(contents)
+            const image = format === "png"
+              ? await captureWebPage(contents, captureSignal)
+              : await captureWebPage(contents)
             if (image.isEmpty()) throw new Error("Bot 浏览器截图为空")
             const width = format === "thumbnail" ? 640 : 1280
             buffer = format === "png"
               ? image.toPNG()
               : (image.getSize().width > width ? image.resize({ width }) : image).toJPEG(60)
           }
+          captureSignal?.throwIfAborted()
           if (!buffer.length || buffer.length > 18 * 1024 * 1024)
             throw new Error("Bot 浏览器截图大小无效")
           return buffer
-        })()
-        captures.set(page, { format, promise })
-        void promise
-          .finally(() => {
-            if (captures.get(page)?.promise === promise) captures.delete(page)
-          })
-          .catch(() => {})
+        }, captureSignal)
+        state.last = { format, promise }
+        const clear = () => {
+          if (state.last?.promise === promise) state.last = undefined
+        }
+        void promise.then(clear, clear)
         return promise
       },
       async show(page, generation, instruction) {
@@ -246,6 +313,7 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
         target.generation = generation
         target.window.setControl(generation, instruction)
         showBotBrowserWindow(target.window)
+        target.window.presentPendingDialog()
       },
       async hide() {
         for (const target of windows.values()) {
@@ -268,5 +336,7 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
   } catch (error) {
     await close()
     throw error
+  } finally {
+    clearTimeout(timeout)
   }
 }

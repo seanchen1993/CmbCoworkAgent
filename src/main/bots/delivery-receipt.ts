@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { lstatSync, realpathSync } from "node:fs"
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { BotError } from "../../shared/bots/contracts"
-import { parseBotFileDelivery, type BotDeliveredFile, type BotDeliveredFileSource } from "../../shared/bots/file-delivery"
+import { parseBotFileDelivery, sameBotDeliveredFile, type BotDeliveredFile, type BotDeliveredFileSource } from "../../shared/bots/file-delivery"
 import { getProjectThreadDataDirectorySync } from "../agent/context-history-path"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { getDb, getThreadCore, getThreadMessagesAfterAnyId, getThreadMessagesByIds } from "../db"
@@ -114,6 +114,44 @@ function readDeliveryBatch(threadId: string, assistantMessageId: string, callId:
   const files = parseBotFileDelivery(result.content)
   if (!files) throw unavailable()
   return { result, files, receipt: JSON.parse(result.content as string) as DeliveryReceiptMetadata }
+}
+
+/** Only files imported from this peer and persisted as attachment cards count.
+ * The sender's snapshot and the caller's verified import have different paths. */
+export function publishedPeerFiles(
+  threadId: string,
+  calls: ReadonlyMap<string, string | null>,
+  imports: ReadonlyMap<string, { source: BotDeliveredFile; imported: BotDeliveredFile }[]>
+): BotDeliveredFile[] {
+  const published: BotDeliveredFile[] = []
+  for (const [callId, pairs] of imports) {
+    const messageId = calls.get(callId)
+    if (!messageId) continue
+    try {
+      const { files } = readDeliveryBatch(threadId, messageId, callId)
+      for (const { source, imported } of pairs) {
+        if (source.attachmentPath && imported.attachmentPath && source.size === imported.size &&
+            basename(dirname(source.attachmentPath)) === basename(dirname(imported.attachmentPath)) &&
+            files.some(file => sameBotDeliveredFile(file, imported))) published.push(source)
+      }
+    } catch {
+      // A missing or ambiguous card keeps the work open without losing the caller's reply.
+    }
+  }
+  return published
+}
+
+/** Group-main cards can only forward their original, in-workspace snapshot.
+ * Independent task results have their own review and publication flow. */
+export function readImGroupDelivery(source: BotDeliveredFileSource, workspace: string) {
+  const batch = readDeliveryBatch(source.threadId, source.assistantMessageId, source.callId)
+  const file = batch.files[source.fileIndex]
+  if (!file?.attachmentPath || file.attachmentRoot || batch.receipt.receiptWorkId !== undefined ||
+      !isWorkspaceFilePath(workspace, file.filePath) || !isWorkspaceFilePath(workspace, file.attachmentPath))
+    throw unavailable()
+  const { digest, path } = readDeliverySnapshot(file, workspace, "", batch.receipt)
+  if (basename(path) !== file.name || basename(file.filePath) !== file.name) throw unavailable()
+  return { file, digest, path }
 }
 
 function markdownSource(

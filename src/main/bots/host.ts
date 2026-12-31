@@ -1,9 +1,12 @@
+import { GROUP_MEMBER_FRESHNESS_MS, type StoredBotImEvent } from "./im-gateway-store"
+import { botConnectorIds } from "./connector-policy"
+import { privateAppGroupTargets } from "../../shared/bots/message-mentions"
+import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../shared/bots/im-mentions"
 import type { BotWorkReference } from "../../shared/bots/work-reference"
 import { canReadBotFeatures } from "./mock-runtime-policy"
 import { observeHarnessFeatureCatalogReads, onHarnessFeatureCatalogChange, type CatalogFeature } from "../harness-board/feature-catalog-lifecycle"
 import type { BotProjectPage, BotProjectPageQuery } from "../../shared/bots/project-page"
 import { botIdentifier } from "../../shared/bots/validation"
-import { getHarnessFeatureNameError } from "../../shared/harness-feature-name"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
 import {
   formatBotWorkFollowupClockHint,
@@ -11,17 +14,19 @@ import {
   type BotWorkFollowupInput,
   type BotWorkFollowupResult
 } from "./task-wakeup"
-import { botTaskAudience } from "../../shared/bots/contracts"
-import { botPublicationLease, type BotWorkResultPublication } from "./work-result-settlement"
+import { botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
+import { botPublicationLease, type BotWorkAcceptance, type BotWorkResultPublication, type PeerWorkDelivery } from "./work-result-settlement"
 import { eligibleChatImageModels, resolveAttachmentEndpoint } from "../models/image-candidates"
 import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
 import { getThreadCore } from "../db"
 import { assertBotParts, botFrozenScope, recoverBotTextSource } from "./attachment-delivery"
 import type { BotAttachmentPreflight } from "../../shared/bots/contracts"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
-import { getGlobalRoutingMode, getStoredBotContextBudget } from "../storage"
+import { getGlobalRoutingMode } from "../storage"
+import { botContextBudgetForRun } from "./context-budget"
 import { modelAttachmentTextBudget } from "../models/attachment-text-budget"
 import type { BotWorkDispatchSource } from "../../shared/bots/work"
+import type { CollaborationExecution } from "./collaboration-turn"
 import type {
   BotBoardAttachment, BotBoardPendingApproval, BotBoardWorkItem, BotWorkFeatureSnapshot, BotBoardWorkOperation, BotProjectConfig, BotWorkOutcomeReport, BotWorkWorkspace
 } from "../../shared/bots/work"
@@ -35,7 +40,8 @@ import { waitForAbort } from "../utils/wait-for-abort"
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
-import { admittedWorkDelivery } from "./work-result-settlement"
+import { isWorkQuestion, workUpdateAccess, WorkUpdateUnavailable } from "./work-update-policy"
+import { groupDeliveryBindingId } from "./zhaohu-group-context"
 import { lstat, realpath, rm, stat } from "node:fs/promises"
 import type {
   BotConversationToolsPort,
@@ -78,10 +84,11 @@ import type {
 } from "../../shared/bots/work-history"
 import { AsyncResource } from "node:async_hooks"
 import {
+  botProjectBrowserScope,
   botWorkBrowserScope,
   GROUP_IMPORT_RECENT_WORK,
   isDesktopOrSpaceWork,
-  isLocalBotWork,
+  isLocalBotWork, botWorkInputBlockedReason,
   isAppGroupWorkRequest,
   type BotSkillWorkspaceTarget,
   type BotWorkWorkspacePort,
@@ -101,6 +108,8 @@ import {
   BOT_PROTOCOL_VERSION,
   LOCAL_BOT_HOST_ID,
   BotError,
+  botGroupMemberThread,
+  usesBotGroupMemberThread,
   botTaskGroupId,
   botTaskAcceptsUserInput,
   botTaskWorkFamily,
@@ -115,6 +124,7 @@ import {
   type SendBotMessageInput,
   type BotRequestCheck,
   type BotScheduleInput,
+  type BotDesktopWorkScheduleBinding,
   type BotSchedule,
   type BotGroup,
   type BotGroupInput,
@@ -123,11 +133,12 @@ import {
   type SendBotGroupMessageInput
 } from "../../shared/bots/contracts"
 import type { BotScheduleEdit, BotScheduleToolEdit, BotStore, BotWorkflowReference, BotWorkScheduleCreation, PendingWorkUpdate } from "./store"
+import { BotThreadRecovery } from "./thread-recovery"
 import type { BotDesktopOperationQuery } from "./desktop-operation"
 import { BotFeatureTurns } from "./feature-turns"
 import { workFeatureOwnerId, type FeatureScope } from "./feature-store"
 import type { WorkflowRunReference } from "../agent/workflow/run-manager"
-import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isImWorkReply, isRetryableNotificationTerminal, needsPendingCommitToSteer } from "./continuation"
+import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isImGroupReplyInput, isImWorkReply, isRetryableNotificationTerminal, needsPendingCommitToSteer } from "./continuation"
 import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
 import type { BotSkillSelection } from "../../shared/bots/skill-selection"
 import type { BackgroundCommandLifecycle } from "../agent/background-command-lifecycle"
@@ -135,7 +146,7 @@ import type { UserInputRequest, UserInputResponse } from "../types"
 import { parseCreateBotWork } from "../../shared/bots/validation"
 import { parseBotReactionTarget, type BotReactionTarget } from "../../shared/bots/message-reactions"
 import { PENDING_PRIVATE_HISTORY_BOUNDARY } from "./thread-context"
-import { usesBotMainThread, type BotGroupContextSelection, type BotImBinding } from "../../shared/bots/im-channel"
+import { usesBotMainThread, type BotGroupContextSelection, type BotImBinding, type BotImFileScope } from "../../shared/bots/im-channel"
 import type { BotWorkRuntimeState } from "../../shared/bots/work-status"
 import { projectBotWorkStatus } from "./work-status"
 import { botInteractionRoutes, type WorkInputImReference } from "../services/im/bot-interaction-route"
@@ -159,6 +170,7 @@ export interface BotRunLease {
   /** Approval IDs produced by this physical run's existing wait hook. */
   approvalRequestIds?: ReadonlySet<string>
   hasPendingWorkCommit?(): boolean
+  canHoldImWait?(): boolean
   /** Reuse the active runtime's user-prompt pipeline; inbox remains queued until injection. */
   steer?(task: BotTask, beforeInject: () => boolean, stillAllowed?: () => boolean): Promise<boolean | { rejected: true }>
   /** Move past an obsolete group question without answering it or cancelling detached work. */
@@ -177,6 +189,8 @@ export interface BotRunLease {
         result?: string
         /** This communication turn ended on verified asynchronous dispatch receipts. */
         dispatchAcknowledged?: boolean
+        peerDelivery?: PeerWorkDelivery
+        collaborationExecution?: CollaborationExecution
         files?: BotDeliveredFile[]
         /** Group text is published explicitly; final scratch stays private, including on failure. */
         explicitGroupMessages?: boolean
@@ -231,6 +245,7 @@ export interface BotRunPort {
   conversationTools?: BotConversationToolsPort
   pendingUserInput?(task: BotTask): UserInputRequest | null
   pendingThreadUserInput?(threadId: string): UserInputRequest | null
+  scheduledFeatureOperationIds?(): string[]
   featureThreadIds?(projectId: string, slug: string): string[]
   answerUserInput?(response: UserInputResponse): boolean
   bindWorkUserInputResponse?(requestId: string, accept: (response: UserInputResponse) => boolean): void
@@ -265,6 +280,7 @@ export interface BotRunPort {
   browser?: boolean
   workspaces?: BotWorkWorkspacePort
   refreshProjectFeatures?(projectId: string): Promise<void>
+  reportProjectBindingChange?(projectId: string): Promise<void>
   boardProjects?(ids?: readonly string[]): Promise<readonly BotBoardProject[]>
   prepareProjectMainThread?(bot: BotDefinition, config: BotProjectConfig, workspace: BotWorkWorkspace): void
   validateSkillSelection?(selection: BotSkillSelection, bot: BotDefinition): Promise<void>
@@ -276,6 +292,7 @@ export interface BotRunPort {
   cancelBackground?(threadId: string): void | Promise<void>
   /** Retire the exact browser scope of a permanently deleted work. */
   removeWorkBrowser?(scope: string): Promise<void>
+  releaseProjectBrowser?(scope: string): Promise<void>
   scheduleWorkBrowserRelease?(scope: string, publicationId: string, eligible: () => boolean,
     onDelivered?: (start: () => void) => () => void): void
   /** Release only a removed member's browser ownership in this group; rejoining remains allowed. */
@@ -318,6 +335,14 @@ export function featureBoardStatus(status: CatalogFeature["featureStatus"]): "to
   }
 }
 
+// Keep the filter that selected each person until the model commits the recipients.
+type ReplyCandidate = { businessRole?: string; legacyLabels?: string[]; manual?: boolean }
+
+function memberLabels(member?: { name: string; nickname?: string }): string[] {
+  if (!member) return []
+  return member.nickname ? [member.name, member.nickname] : [member.name]
+}
+
 /** No Electron or renderer dependency. The host owns the queue even with no open workspace. */
 export class LocalBotHost {
   readonly featureStages = new Map<string, Pick<BotWorkFeatureSnapshot,
@@ -334,6 +359,7 @@ export class LocalBotHost {
     {
       botId: string
       task: BotTask
+      connectorAccess?: { revision: number; ids: string[] | null }
       lease: BotRunLease
       controller: AbortController
       done: Promise<void>
@@ -341,10 +367,14 @@ export class LocalBotHost {
       launchedCommands: Set<string>
       preparingSteers: Set<string>
       steeringReady: boolean
+      imWait?: { promise: Promise<void>; resume: () => void }
+      keepDesktopQuestion?: boolean
       browserHelp?: import("./browser").BotBrowserHelp
       workReviewCommitted?: true
+      acceptedSubmissions?: Map<string, BotWorkAcceptance>
       groupUpdateReviews?: Map<string, Promise<void>>
       lastGroupUpdate?: string
+      replyContext?: { source: BotTask["mockSource"]; candidates: Map<string, ReplyCandidate> }
       reportedDeadlineForWait?: boolean
       boardFiles?: BotBoardAttachment[]
       boardDelivered?: true
@@ -361,8 +391,7 @@ export class LocalBotHost {
   private readonly reportDeliveryListeners = new Set<(receiptId: string) => void>()
   private readonly unsubscribe: () => void
   private readonly lifecycle = new AbortController()
-  private recovery: Promise<void> = Promise.resolve()
-  private recoveryReady = true
+  private readonly recovery?: BotThreadRecovery
   private stopping = false
   private faulted = false
   private scheduled = false
@@ -371,6 +400,7 @@ export class LocalBotHost {
   private admissionExcluded: Set<string> | undefined
   private mockDelivering: Promise<void> | null = null
   private scheduleTimer: ReturnType<typeof setTimeout> | undefined
+  private combinedReviewAt?: number
   private schedulePublicationRetryAt: number | undefined
   private readonly schedulePublicationRetries = new Map<string, { failures: number; at?: number }>()
   private changeRevision = 0
@@ -433,8 +463,8 @@ export class LocalBotHost {
         getGlobalRoutingMode() === "pinned"
       return resolveAttachmentEndpoint(requested, pinned, hasImages)
     }
-    store.attachmentTextBudget = (endpoint, images, userTextChars) =>
-      modelAttachmentTextBudget(endpoint, images, userTextChars, undefined, getStoredBotContextBudget())
+    store.attachmentTextBudget = (endpoint, images, userTextChars, workId) =>
+      modelAttachmentTextBudget(endpoint, images, userTextChars, undefined, botContextBudgetForRun(workId))
     store.recover()
     for (const id of store.contexts.disconnectedMainBots()) store.contexts.releaseDisconnectedMain(store.getBot(id))
     if (runtime.scheduleObservationPublication) store.settleQueuedScheduledWorkObservations()
@@ -470,15 +500,9 @@ export class LocalBotHost {
     this.armSchedules()
     if (runtime.boardProjects && store.listProjectConfigs().length)
       void this.readBoardProjects().then(() => { if (!this.stopping) this.changed() }).catch(reportError)
-    if (runtime.recover) {
-      this.recoveryReady = false
-      this.recovery = Promise.resolve()
-        .then(() => runtime.recover!(store.notificationThreadIds(), this.lifecycle.signal, new Set(store.workflowThreadIds())))
-        .then(() => { this.recoveryReady = true; this.wake() })
-        .catch((error) => {
-          if (!this.lifecycle.signal.aborted) this.reportError(error)
-        })
-    }
+    if (runtime.recover)
+      this.recovery = new BotThreadRecovery(store, runtime.recover.bind(runtime), this.lifecycle.signal,
+        () => this.wake(), reportError)
   }
 
   private requireRunning(): void {
@@ -487,18 +511,26 @@ export class LocalBotHost {
       throw new BotError("CONFLICT", "Bot 状态未能可靠保存，已暂停新任务；请检查本机存储后重启应用")
   }
 
-  /** Browser scopes are existing private Bots or existing groups, never arbitrary directories. */
+  /** Project panels recheck the binding before accessing an existing task's pages. */
   browserScope(id: string): string {
     this.requireRunning()
-    if (id.startsWith("work-")) {
-      const [workId, botId, extra] = id.slice(5).split("--")
-      if (!workId || !botId || extra) throw new BotError("INVALID_INPUT", "工作浏览器目标无效")
-      const work = this.getWork(botId, workId)
+    if (id.startsWith("project-") || id.startsWith("work-")) {
+      const project = id.startsWith("project-")
+      const [target, botId, task, extra] = id.slice(project ? 8 : 5).split("--")
+      if (!target || !botId || extra !== undefined || (!project && task !== undefined))
+        throw new BotError("INVALID_INPUT", "工作浏览器目标无效")
+      if (project && task === undefined) {
+        this.getBot(botId)
+        this.requireProjectThread(botId, target)
+        return id
+      }
+      const work = this.getWork(botId, task ?? target, project ? target : undefined)
       if (work.deletionPending || work.deletionCommitted)
         throw new BotError("CONFLICT", "任务正在删除或已删除，无法操作浏览器。")
       const { source } = work
       if (source && source.transport !== "im")
         throw new BotError("CONFLICT", "模拟渠道不开放本机浏览器")
+      return botWorkBrowserScope(work.id, botId)
     } else if (id.startsWith("im-")) {
       const [bindingId, botId, executorId, threadId, extra] = id.slice(3).split("--")
       const binding = this.imGateway.binding(bindingId)
@@ -556,6 +588,15 @@ export class LocalBotHost {
 
   snapshot(): BotSnapshot {
     if (this.stopping) throw new BotError("STOPPING", "应用正在退出，请稍后重试")
+    const { attention } = this.getImNotificationSettings()
+    const personalIm = this.store.imGateway.personalStatuses()
+    const linked = new Map(personalIm.filter(dm => dm.dmGroup).map(dm => [dm.dmGroup!.id, dm]))
+    const imConversations = this.store.imGateway.groupConversations()
+    for (const group of imConversations) {
+      const dm = linked.get(group.id)
+      if (dm && dm.botId === group.botId && group.state === "active" && dm.dmGroup?.version === group.bindingVersion)
+        group.ownerDm = { connected: dm.connected }
+    }
     return {
       host: {
         id: LOCAL_BOT_HOST_ID,
@@ -575,8 +616,9 @@ export class LocalBotHost {
       groups: this.store.groups(),
       activities: this.store.activities(),
       workActivity: this.store.workActivities(),
-      personalIm: this.store.imGateway.personalStatuses(),
-      imConversations: this.store.imGateway.groupConversations(),
+      personalIm,
+      imAttention: attention,
+      imConversations,
       projectConversations: this.projectConversations(),
       backgroundThreads: [...new Set([
         ...this.store.activeCommandThreads(true),
@@ -622,6 +664,12 @@ export class LocalBotHost {
     if (!run || run.controller.signal.aborted) return null
     const request = this.runtime.pendingUserInput?.(run.task)
     if (!canAnswerWorkRequest(request, run.task) || request.requestId !== requestId || request.kind) return null
+    const addressed = botInteractionRoutes.addressedQuestion(request.threadId, requestId)
+    if (addressed?.addressed && addressed.durableBindingId && addressed.addressed.taskId === taskId) {
+      const group = this.imGateway.binding(addressed.durableBindingId)
+      if (!group || group.binding.conversationKey !== addressed.conversationKey) return null
+      return { request, target: { ...group, title: addressed.addressed.groupName, conversationKey: addressed.conversationKey }, directed: true }
+    }
     const target = this.store.questionGroupTarget(run.task)
     return target && { request, target }
   }
@@ -640,22 +688,51 @@ export class LocalBotHost {
     this.requireRunning()
     return this.store.shareWorkResult(botId, workId, messageId, bindingId, attachmentIndexes, expectedVersion)
   }
+  groupSpeakers(botId: string, bindingId: string, version: number, ids: string[]) {
+    this.requireRunning()
+    return this.store.groupSpeakers(botId, bindingId, version, ids)
+  }
+  groupTurnContext(task: BotTask) {
+    return this.store.groupTurnContext(task)
+  }
   imMessageReply(botId: string, bindingId: string, messageId: string) {
     this.requireRunning()
     return this.store.imMessageReply(botId, bindingId, messageId)
   }
   sendImConversation(botId: string, bindingId: string, requestId: string, text: string,
     intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group", inputFileIds?: string[],
-    workReference?: BotWorkReference, quote?: import("../../shared/bots/message-reply").BotImMessageReply) {
+    workReference?: BotWorkReference, quote?: import("../../shared/bots/message-reply").BotImMessageReply,
+    mentionMemberRefs?: string[], mentionLabels?: string[], selectionVersion?: number) {
     this.requireRunning()
+    if (mentionLabels !== undefined && (!Array.isArray(mentionLabels) || mentionLabels.length !== mentionMemberRefs?.length ||
+        !mentionLabels.every(label => typeof label === "string" && label.trim() && label.length <= 256)))
+      throw new BotError("INVALID_INPUT", "群成员名称已变化，请重新选择。")
+    if (mentionMemberRefs !== undefined) {
+      this.checkGroupMentions(mentionMemberRefs)
+      if ((intent === "app" || selectionVersion !== undefined) &&
+          this.store.desktopWorkGroup(botId, bindingId).scope.grantVersion !== selectionVersion)
+        throw new BotError("CONFLICT", "群连接已变化，请重新选择成员。")
+    }
     if (intent === "app" || intent === "sync") {
-      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds, workReference, quote))
+      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds, workReference, quote, mentionMemberRefs, mentionLabels))
       return
     }
     if (intent !== "group") throw new BotError("INVALID_INPUT", "请选择消息的发送位置。")
-    this.store.sendImConversation(botId, bindingId, requestId, text, inputFileIds, workReference, quote)
+    this.store.sendImConversation(botId, bindingId, requestId, text, inputFileIds, workReference, quote, mentionMemberRefs, mentionLabels)
     this.changed()
     this.wake()
+  }
+  imFileWorkspace(scope: BotImFileScope) {
+    this.requireRunning()
+    return this.store.imFileWorkspace(scope)
+  }
+  sendImGroupFile(scope: BotImFileScope, file: BotDeliveredFile) {
+    this.requireRunning()
+    return this.updateImState(() => this.store.im.publishSharedFile(scope, file))
+  }
+  imGroupFileStatuses(scope: BotImFileScope, files: { filePath: string; attachmentPath: string }[], callId: string) {
+    this.requireRunning()
+    return this.store.im.groupFileStatuses(scope, files, callId)
   }
   imAttachmentContext(botId: string, bindingId: string) {
     this.requireRunning()
@@ -747,6 +824,18 @@ export class LocalBotHost {
     return bot
   }
 
+  connectorIdsForTask(taskId: string) {
+    this.requireRunning()
+    const run = this.active.get(taskId)
+    if (!run || run.controller.signal.aborted) return []
+    // Discovery, lookup and dispatch share this read until a host change (including revocation).
+    const revision = this.store.revision()
+    if (run.connectorAccess?.revision !== revision) {
+      run.connectorAccess = { revision, ids: botConnectorIds(this.store, run.task) }
+    }
+    return run.connectorAccess.ids
+  }
+
   /** Tool authority is the still-live host lease, never a model-supplied task or request key. */
   workToolSource(taskId: string): BotTask {
     this.requireRunning()
@@ -762,6 +851,11 @@ export class LocalBotHost {
     }
     if (botTaskGroupId(task)) throw new BotError("CONFLICT", "请在私聊主会话中管理独立工作")
     return task
+  }
+  assertOrdinaryWorkToolTarget(task: BotTask, workId: string): void {
+    if (!this.store.workFeatureOwner(workId)) return
+    this.store.assertWorkAudience(task, workId)
+    throw new BotError("INVALID_INPUT", "这是项目特性。请通过 bot_feature_list 查找，并用 projectId 和 slug 调用 bot_feature_read 或 bot_feature_update。")
   }
   async renameWorkFromTool(
     source: { taskId: string; callId: string; key: string },
@@ -993,6 +1087,31 @@ export class LocalBotHost {
     this.workToolSource(taskId)
     return this.store.getWorkResultReview(taskId)
   }
+  peerCompletionCandidate(taskId: string) {
+    return this.store.peerCompletionCandidate(this.workToolSource(taskId))
+  }
+  continuePeerSubmission(taskId: string, input: { gap: string; instruction: string }) {
+    this.workToolSource(taskId)
+    if (this.active.get(taskId)?.acceptedSubmissions?.size)
+      throw new BotError("CONFLICT", "本轮已验收，不能再发起补修。")
+    const receipt = this.store.continuePeerSubmission(taskId, input)
+    this.changed()
+    this.wake()
+    return receipt
+  }
+  /** A review tool can stage the exact submission, never change the live task directly. */
+  acceptWorkResult(taskId: string, workId: string, expectedVersion: number) {
+    const task = this.workToolSource(taskId)
+    const candidate = task.origin.kind === "bot"
+      ? this.store.peerCompletionCandidate(task)
+      : this.store.getWorkResultReview(taskId)?.completionCandidates.find(item => item.workId === workId && item.expectedVersion === expectedVersion)
+    if (!candidate || candidate.workId !== workId || candidate.expectedVersion !== expectedVersion)
+      return { accepted: false, retryable: false, action: "leave_open" }
+    const run = this.active.get(taskId)!
+    run.acceptedSubmissions ??= new Map()
+    run.acceptedSubmissions.set(workId, { workId, expectedVersion, executionTaskId: candidate.executionTaskId })
+    return { workId, staged: true, pendingDelivery: true }
+  }
   recordWorkResultServiceReady(taskId: string, serviceId: string, reason: string, inspected?: BotWorkResultCommandReference) {
     this.workToolSource(taskId)
     const result = this.store.recordWorkResultServiceReady(taskId, serviceId, reason, inspected)
@@ -1010,7 +1129,9 @@ export class LocalBotHost {
     reportRejectionInCurrentTurn = false
   ) {
     this.workToolSource(taskId)
-    const receipt = this.store.commitWorkResultReview(taskId, decision, selected, inspectedCommands, alternative, response, reportRejectionInCurrentTurn)
+    const accepted = this.active.get(taskId)?.acceptedSubmissions
+    const receipt = this.store.commitWorkResultReview(taskId, decision, selected, inspectedCommands, alternative,
+      response && accepted?.size ? { ...response, accepted: [...accepted.values()] } : response, reportRejectionInCurrentTurn)
     this.active.get(taskId)!.workReviewCommitted = true
     this.changed()
     this.wake()
@@ -1054,20 +1175,9 @@ export class LocalBotHost {
     if (!packet.id.endsWith("-final") || !["ready", "reported"].includes(packet.kind) ||
         packet.unavailableDependency || packet.serviceIds?.length || receipts?.length === 0 ||
         (packet.groupAudience?.reply && !receipts)) return
-    const { botId, workId, workThreadId, id, executionTaskId, requestTaskId, incarnation } = packet
-    const identity = { id, executionTaskId, requestTaskId, incarnation }
+    const { botId } = packet
     const messageId = packet.responseMessageId ?? packet.id
-    this.runtime.scheduleWorkBrowserRelease?.(botWorkBrowserScope(workId, botId), packet.id, () => {
-      if (this.stopping) return false
-      const work = this.store.getWork(botId, workId)
-      return work.threadId === workThreadId && work.resultPublicationId === messageId &&
-        !!work.resultConclusion && ["ready", "reported"].includes(work.resultConclusion.kind) &&
-        !work.resultReviewState && !work.resultNeedsUser && !work.userControl && !work.deletionPending &&
-        !work.deletionCommitted && !work.dispatchStopped && (!work.conversation || work.conversation.state === "bound") &&
-        !["blocked", "in_review", "cancelled"].includes(work.boardStatus ?? "") && !work.nextWakeupAt &&
-        this.workExecutionStatus(work).phase === "idle" && !this.store.getPendingWorkUserInput(workId) &&
-        this.store.workResultSettledForBrowser(work, identity)
-    }, receipts ? start => {
+    const onDelivered = receipts ? (start: () => void) => {
       const ids = new Set(receipts)
       const check = (id: string) => {
         if (ids.has(id) && this.store.im.reportReceiptsDelivered(receipts)) {
@@ -1078,7 +1188,25 @@ export class LocalBotHost {
       this.reportDeliveryListeners.add(check)
       check(receipts[0])
       return () => { this.reportDeliveryListeners.delete(check) }
-    } : undefined)
+    } : undefined
+    // One delivery can settle multiple independent browser scopes.
+    for (const source of packet.sources ?? [packet]) {
+      const { workId, workThreadId, executionTaskId, requestTaskId, incarnation } = source
+      const identity = { id: packet.id, executionTaskId, requestTaskId, incarnation }
+      this.runtime.scheduleWorkBrowserRelease?.(botWorkBrowserScope(workId, botId), packet.id, () => {
+        if (this.stopping) return false
+        const work = this.store.getWork(botId, workId)
+        const delivered = (work.resultPublicationId === messageId && !!work.resultConclusion &&
+          ["ready", "reported"].includes(work.resultConclusion.kind)) ||
+          (work.completionPolicy === "bot_review" && work.boardStatus === "done" && work.timelinePublication?.messageId === messageId)
+        return work.threadId === workThreadId && delivered &&
+          !work.resultReviewState && !work.resultNeedsUser && !work.userControl && !work.deletionPending &&
+          !work.deletionCommitted && !work.dispatchStopped && (!work.conversation || work.conversation.state === "bound") &&
+          !["blocked", "in_review", "cancelled"].includes(work.boardStatus ?? "") && !work.nextWakeupAt &&
+          this.workExecutionStatus(work).phase === "idle" && !this.store.getPendingWorkUserInput(workId) &&
+          this.store.isCurrentWorkResult(work, identity)
+      }, onDelivered)
+    }
   }
   canDispatchWorkResultRepair(taskId: string, incarnation: string): boolean {
     this.workToolSource(taskId)
@@ -1101,10 +1229,10 @@ export class LocalBotHost {
     return this.store.inputProjections(botId, threadId, messageIds, workIds, purpose)
   }
   retainImageSelection(botId: string, groupId: string | undefined, workId: string | undefined,
-    inputs: import("./image-import").PrivateImageInput[]) {
+    inputs: import("./image-import").PrivateImageInput[], projectMainThreadId?: string) {
     this.requireRunning()
     if (groupId) this.getGroupMember(groupId, botId)
-    return this.store.retainImageSelection(botId, groupId, workId, inputs)
+    return this.store.retainImageSelection(botId, groupId, workId, inputs, projectMainThreadId)
   }
 
   rememberPreviewSizes(file: import("../../shared/bots/input-files").BotInputFile, sizes: (number | null)[]) {
@@ -1117,16 +1245,17 @@ export class LocalBotHost {
     return this.store.groupMessageImageInputs(groupId, messageId, purpose)
   }
 
-  desktopMessagePreviewInputs(botId: string, messageId: string, workId?: string, purpose?: "document") {
+  desktopMessagePreviewInputs(botId: string, messageId: string, workId?: string, purpose?: "document", projectMainThreadId?: string) {
     if (workId) {
       const work = this.getWork(botId, workId)
       this.assertWorkNotDeleting(work)
       if (!isDesktopOrSpaceWork(work)) throw new BotError("CONFLICT", "此工作不能预览桌面输入附件")
     } else this.getBot(botId)
-    return this.store.desktopMessageImageInputs(botId, messageId, workId, purpose)
+    return this.store.desktopMessageImageInputs(botId, messageId, workId, purpose, projectMainThreadId)
   }
 
-  desktopAttachmentPreviewInput(botId: string, inputId: string, groupId?: string, workId?: string, messageId?: string) {
+  desktopAttachmentPreviewInput(botId: string, inputId: string, groupId?: string, workId?: string, messageId?: string, projectMainThreadId?: string) {
+    if (projectMainThreadId && (groupId || workId || messageId)) throw new BotError("CONFLICT", "项目附件归属无效")
     if (groupId) {
       this.getGroupMember(groupId, botId)
       return this.store.groupImageInputs(groupId, [inputId])[0]
@@ -1139,7 +1268,7 @@ export class LocalBotHost {
     }
     if (!workId) this.getBot(botId)
     if (messageId) return this.store.desktopMessageImageInput(botId, inputId, messageId, workId)
-    return this.store.desktopInputFiles(botId, [inputId], workId)[0]
+    return this.store.desktopInputFiles(botId, [inputId], workId, undefined, projectMainThreadId)[0]
   }
   retainGroupImage(groupId: string, memberId: string, attachment: FileAttachment, path: string) {
     this.getGroupMember(groupId, memberId)
@@ -1199,7 +1328,8 @@ export class LocalBotHost {
     if (task.workId) {
       const work = this.store.getWork(task.botId, task.workId)
       this.assertWorkNotDeleting(work)
-      if (!isDesktopOrSpaceWork(work) || work.threadId !== task.threadId || work.spaceId !== task.spaceId ||
+      // Desktop work projects a null space, whereas a non-project execution omits it.
+      if (!isDesktopOrSpaceWork(work) || work.threadId !== task.threadId || work.spaceId !== (task.spaceId ?? null) ||
           (work.conversation && work.conversation.state !== "bound"))
         throw new BotError("CONFLICT", "附件工作授权已失效")
     }
@@ -1231,8 +1361,8 @@ export class LocalBotHost {
     const approved = new Set(task.origin.allowedInputFileIds ?? [])
     return this.inputFilesForTask(taskId).filter(file => approved.has(file.id))
   }
-  previousWorkImageInput(taskId: string, requestId?: string) {
-    return this.store.previousWorkImageInput(this.workToolSource(taskId), requestId)
+  previousBotImageInput(taskId: string, requestId?: string) {
+    return this.store.previousBotImageInput(this.workToolSource(taskId), requestId)
   }
   async verifyInputFilesForRun(runTaskId: string, inputTaskId: string): Promise<void> {
     const run = this.workToolSource(runTaskId), input = this.store.getTask(inputTaskId)
@@ -1243,9 +1373,15 @@ export class LocalBotHost {
       this.active.get(runTaskId)!.controller.signal)
     this.workToolSource(runTaskId)
   }
-  getWork(botId: string, workId: string): BotWorkItem {
+  getWork(botId: string, workId: string, projectMainThreadId?: string): BotWorkItem {
     this.getBot(botId)
     const work = this.store.getWork(botId, workId)
+    if (projectMainThreadId) {
+      const project = this.requireProjectThread(botId, projectMainThreadId)
+      if (work.parentThreadId !== projectMainThreadId || work.spaceId !== project.spaceId ||
+          work.audienceKey !== `space:${project.spaceId}`)
+        throw new BotError("NOT_FOUND", "任务不属于当前项目")
+    }
     return { ...work, execution: this.workExecutionStatus(work) }
   }
   async skillDispatchSource(taskId: string, callId: string, name?: string): Promise<BotWorkDispatchSource> {
@@ -1387,8 +1523,11 @@ export class LocalBotHost {
   private async stopWorkForDeletion(botId: string, workId: string, threadId: string): Promise<void> {
     const reports = this.store.pendingWorkDeletionResults(workId)
     for (const task of reports) this.cancelSingleTask(task.id, false)
-    const { taskIds, cleanup } = this.stopConversationRuns(botId, undefined, workId)
-    cleanup.push(this.recovery)
+    const { taskIds, cleanup, affectedThreads } = this.stopConversationRuns(botId, undefined, workId)
+    if (this.recovery) {
+      for (const report of reports) affectedThreads.add(report.threadId)
+      for (const id of affectedThreads) cleanup.push(this.recovery.waitFor(id))
+    }
     for (const task of reports) taskIds.add(task.id)
     for (const run of this.active.values()) {
       if (run.task.threadId === threadId || taskIds.has(run.task.id) ||
@@ -1418,9 +1557,9 @@ export class LocalBotHost {
     this.store.markWorksRead(botId, throughVersion)
     this.changed()
   }
-  workSummaries(botId: string, workIds: string[], allowMissing?: true) {
+  workSummaries(botId: string, workIds: string[], allowMissing?: true, projectMainThreadId?: string) {
     this.getBot(botId)
-    return this.store.workSummaries(botId, workIds, allowMissing).map(work => ({ ...work, execution: this.workExecutionStatus(work) }))
+    return this.store.workSummaries(botId, workIds, allowMissing, projectMainThreadId).map(work => ({ ...work, execution: this.workExecutionStatus(work) }))
   }
   private workQuestionScope(bot: BotDefinition, groupId?: string) {
     const threadId = groupId ? this.store.desktopWorkGroup(bot.id, groupId).threadId : bot.threadId
@@ -1452,9 +1591,12 @@ export class LocalBotHost {
       if (parent.botId !== origin.fromBotId || botTaskAudience(parent) !== scope.audience || botTaskGroupId(parent) ||
           botTaskWorkFamily(parent) !== root.workId || origin.returnWorkId !== parent.workId) return
     }
-    if (root.botId !== bot.id || !root.workId) return
+    const caller = root.botId !== bot.id && scope.audience === "desktop" && scope.threadId === bot.threadId &&
+      this.store.canPresentCollaborationInput(bot.id, root)
+    if ((!caller && root.botId !== bot.id) || !root.workId) return
     const work = this.store.conversations.forThread(root.threadId)
-    if (!work || work.id !== root.workId || work.botId !== bot.id || work.parentThreadId !== scope.threadId ||
+    if (!work || work.id !== root.workId || work.botId !== root.botId ||
+        work.parentThreadId !== (caller ? root.origin.collaborationExecution?.parentThreadId : scope.threadId) ||
         work.audienceKey !== scope.audience ||
         (scope.audience.startsWith("space:") && (!work.spaceId || work.audienceKey !== `space:${work.spaceId}`)) || work.state !== "active" || work.deletionPending ||
         (work.conversation && work.conversation.state !== "bound")) return
@@ -1483,7 +1625,8 @@ export class LocalBotHost {
     const interactions: BotWorkInteraction[] = []
     for (const { task: activeTask, lease } of this.active.values()) {
       if (!botTaskWorkFamily(activeTask) || (workId && botTaskWorkFamily(activeTask) !== workId) || botTaskAudience(activeTask) !== scope.audience ||
-          (activeTask.workId && activeTask.botId !== bot.id)) continue
+          (activeTask.workId && activeTask.botId !== bot.id && !(activeTask.origin.kind === "bot" &&
+            activeTask.origin.collaborationExecution && activeTask.origin.fromBotId === bot.id))) continue
       const request = this.runtime.pendingUserInput?.(activeTask)
       const requestIds = lease.approvalRequestIds
       if (!request && !requestIds?.size) continue
@@ -1531,6 +1674,8 @@ export class LocalBotHost {
   }
   private answerWorkInteraction(context: ReturnType<LocalBotHost["workInteraction"]>, response: UserInputResponse, groupId?: string) {
     const task = context?.task
+    if (task && this.active.get(task.id)?.imWait)
+      throw new BotError("CONFLICT", "问题已保留，请等招乎连接恢复后再提交回答。")
     const request = task && this.runtime.pendingUserInput?.(task)
     if (!task || !canAnswerWorkRequest(request, task, groupId) || request.requestId !== response.requestId ||
         !this.runtime.answerUserInput?.(response))
@@ -1736,19 +1881,23 @@ export class LocalBotHost {
     }
     return result.slice(0, GROUP_IMPORT_RECENT_WORK.limit)
   }
-  workActivityPage(botId: string, groupId?: string, cursor?: string) {
-    const { audience } = this.featureScope(botId, groupId)
+  workActivityPage(botId: string, groupId?: string, cursor?: string, projectMainThreadId?: string) {
+    if (projectMainThreadId && groupId) throw new BotError("INVALID_INPUT", "最近活动会话范围冲突")
+    const audience = projectMainThreadId
+      ? `space:${this.requireProjectThread(botId, projectMainThreadId).spaceId}`
+      : this.featureScope(botId, groupId).audience
     return this.withWorkExecution(this.store.workActivityPage(botId, audience, cursor))
   }
-  listWorks(botId: string, cursor?: string, query?: string) {
+  listWorks(botId: string, cursor?: string, query?: string, projectMainThreadId?: string) {
     this.getBot(botId)
-    return this.withWorkExecution(
-      this.store.listWorks(botId, cursor, query, this.featureScope(botId).audience)
-    )
+    const audience = projectMainThreadId
+      ? `space:${this.requireProjectThread(botId, projectMainThreadId).spaceId}`
+      : this.featureScope(botId).audience
+    return this.withWorkExecution(this.store.listWorks(botId, cursor, query, audience))
   }
   workTargets(taskId: string, cursor?: string, query?: string) {
     const task = this.workToolSource(taskId)
-    const page = this.store.listWorks(task.botId, cursor, query, botTaskAudience(task), "model")
+    const page = this.store.listWorks(task.botId, cursor, query, task, "model")
     return this.withWorkExecution(page)
   }
   private withWorkExecution(page: import("../../shared/bots/work").BotWorkPage) {
@@ -1790,17 +1939,19 @@ export class LocalBotHost {
       // References can be outside the recent page. Resolve only this exact work at
       // execution time, including after a queued turn or a binding change.
       const ref = task.origin.workReference
-      const work = this.store.referencedWork(task.botId, ref, task.origin.appGroupBindingId ?? task.mockSource?.bindingId)
-      const { title } = this.store.projectWorkForModel(work)
-      return {
-        referencedWorkId: work.id, hasMore: false,
-        items: [{ workId: work.id, title, ...this.workStatusForModel(work),
-          ...(work.resultConclusion ? { lastResult: work.resultConclusion.summary } : {}),
-          ...(work.resultNeedsUser ? { needsUser: work.resultNeedsUser } : {}),
-          ...(work.userControl ? { userHasControl: true } : {}) }]
+      const work = this.store.assertWorkAudience(task, ref.workId)
+      if (!work.featureSlug) {
+        const { title } = this.store.projectWorkForModel(work)
+        return {
+          referencedWorkId: work.id, hasMore: false,
+          items: [{ workId: work.id, title, ...this.workStatusForModel(work),
+            ...(work.resultConclusion ? { lastResult: work.resultConclusion.summary } : {}),
+            ...(work.resultNeedsUser ? { needsUser: work.resultNeedsUser } : {}),
+            ...(work.userControl ? { userHasControl: true } : {}) }]
+        }
       }
     }
-    const page = this.store.recentWorksForModel(task.botId, botTaskAudience(task))
+    const page = this.store.recentWorksForModel(task.botId, task)
     const works = new Map<string, BotWorkSummary>()
     if (task.origin.kind === "work_result") {
       const work = this.historyTarget(taskId, task.origin.workId)
@@ -1819,7 +1970,7 @@ export class LocalBotHost {
   }
   workRecall(taskId: string, text: string) {
     const source = this.workToolSource(taskId)
-    return this.store.namedWorksForModel(source.botId, botTaskAudience(source), workTitleCandidates(text))
+    return this.store.namedWorksForModel(source.botId, source, workTitleCandidates(text))
   }
   projectWorkForModel<T extends Pick<BotWorkItem, "id" | "botId" | "title"> & Partial<Pick<BotWorkItem, "goal" | "activity">>>(work: T): T {
     return this.store.projectWorkForModel(work)
@@ -1937,6 +2088,7 @@ export class LocalBotHost {
   }
   private historyTarget(taskId: string, workId: string) {
     const task = this.workToolSource(taskId)
+    if (isSpaceGroupRequest(task)) return this.store.assertWorkAudience(task, workId)
     const work = this.getWork(task.botId, workId)
     const audience = botTaskAudience(task)
     if (
@@ -1959,7 +2111,7 @@ export class LocalBotHost {
   }
   workExchange(taskId: string, workId: string, delegationTaskId: string) {
     const work = this.historyTarget(taskId, workId)
-    const exchange = this.store.exchange(work.botId, delegationTaskId, undefined, work.id)
+    const exchange = this.store.workToolExchange(work.botId, work.id, delegationTaskId)
     return {
       taskId: exchange.taskId, recipient: exchange.recipient.name,
       turnState: exchange.state,
@@ -2010,7 +2162,12 @@ export class LocalBotHost {
   hasLinkedFeatureWork(projectId: string, slug: string) { return this.store.featureWorkId(projectId, slug) !== null }
   listActiveFeatureWorks() { return this.store.listActiveFeatureWorks() }
   workFeatureOwner(workId: string) { return this.store.workFeatureOwner(workId) }
-  syncFeatureProgress(projectId: string, slug: string, status: CatalogFeature["featureStatus"], silent = false) {
+  syncFeatureProgress(
+    projectId: string,
+    slug: string,
+    status: CatalogFeature["featureStatus"],
+    source: "snapshot" | "event" = "snapshot"
+  ) {
     const target = featureBoardStatus(status)
     if (this.stopping || !target) return
     const id = this.store.featureWorkId(projectId, slug)
@@ -2025,9 +2182,11 @@ export class LocalBotHost {
       if (changed) this.featureBoardChanged()
       return
     }
+    // A first snapshot establishes the baseline. Later reads and live events
+    // publish through the same board transition, whichever observes completion first.
     if (this.store.transitionBoardStatusWithCas(id, work.boardEpoch, work.boardStatus, target, {
       bumpEpoch: target === "done" || work.boardStatus === "done",
-      silent: silent || status === "archived"
+      silent: status === "archived" || (source === "snapshot" && previous?.featureStatus == null)
     })) this.changed()
   }
 
@@ -2042,6 +2201,9 @@ export class LocalBotHost {
         this.store.setProjectConfig(projectId, null)
         this.revokePreviousProjectChannels(previous)
         this.changed({ featureTargetsChanged: true })
+      } else if (previous) {
+        // Retain the historical binding and independent tasks, but no invisible main-chat lease.
+        this.releaseProjectMainThread(previous)
       }
     }
     if (projectDeleted && this.featureStore.activeFeatureProjects().includes(projectId)) this.featureBoardChanged()
@@ -2203,6 +2365,12 @@ export class LocalBotHost {
   get telemetry() {
     return this.store.telemetry
   }
+  /** A new DM is installed online, so setImOnline cannot signal its first transition. */
+  activatePersonalIm(route: import("./im-gateway-store").StoredBotImBinding, install: () => void) {
+    this.requireRunning()
+    this.updateImState(() => this.store.activatePersonalIm(route, install))
+    return this.store.spaceImProject(route.id, route.binding.botId)
+  }
   /** Invalidate the group read model when authenticated binding metadata changes. */
   activateImGroup(...args: Parameters<BotStore["contexts"]["activate"]>): void {
     this.requireRunning()
@@ -2217,16 +2385,39 @@ export class LocalBotHost {
   spaceGroupHistoryRequests(botId: string, bindingId: string, ids: readonly string[]) {
     return this.store.spaceGroupHistoryRequests(botId, bindingId, ids)
   }
-  spaceImTargets(spaceId: string, botId: string) { return this.store.spaceImTargets(spaceId, botId) }
-  setSpaceImDmSync(projectId: string, enabled: boolean) {
+  getImNotificationSettings() {
+    return this.store.getImNotificationSettings()
+  }
+  setImNotification(...args: Parameters<BotStore["setImNotification"]>) {
     this.requireRunning()
+    const settings = this.store.setImNotification(...args)
+    this.changed()
+    return settings
+  }
+  spaceImTargets(spaceId: string, botId: string) { return this.store.spaceImTargets(spaceId, botId) }
+  requireDmGroup(...args: Parameters<BotStore["requireDmGroup"]>) {
+    return this.store.requireDmGroup(...args)
+  }
+  async movePersonal(...args: Parameters<BotStore["movePersonal"]>) {
+    this.requireRunning()
+    if (args[2]) await this.ensureProjectMainThread(args[2])
+    const id = this.updateImState(() => this.store.movePersonal(...args))
+    botInteractionRoutes.invalidateBinding(id)
+  }
+  async setSpaceImDmSync(projectId: string, enabled: boolean) {
+    this.requireRunning()
+    const target = enabled ? await this.ensureProjectMainThread(projectId) : this.store.requireProjectConfig(projectId)
+    const grant = this.imGateway.personalGrant(target.defaultBotId)
+    const previous = grant && this.store.spaceImProject(grant.id, target.defaultBotId)
     const config = this.updateImState(() => this.store.setSpaceImDmSync(projectId, enabled))
-    const dm = config.imChannels?.find(channel => channel.channelType === "dm")
-    if (!enabled && dm?.bindingId) botInteractionRoutes.invalidateBinding(dm.bindingId, config.spaceId)
+    if (grant && (enabled ? previous?.spaceId !== config.spaceId : previous?.spaceId === config.spaceId))
+      botInteractionRoutes.invalidateBinding(grant.id)
     return config
   }
   projectName(projectId: string): string { return this.boardProjectNames?.get(projectId) ?? projectId }
-  pendingWorkImPushes() { return this.store.pendingWorkImPushes() }
+  pendingWorkImPushes(realm: string, principal: string, busy: readonly string[], channelKey?: string) {
+    return this.store.pendingWorkImPushes(realm, principal, busy, channelKey)
+  }
   workImRoute(push: WorkImPush) { return this.store.workImRoute(push) }
   claimWorkImPush(id: string) { return this.store.claimWorkImPush(id) }
   settleWorkImPush(id: string, state: "sent" | "revoked") { this.store.settleWorkImPush(id, state) }
@@ -2248,10 +2439,9 @@ export class LocalBotHost {
     }
     const bot = this.store.getBot(route.binding.botId)
     if (bot.archived || bot.deleting) return
-    const source = task.mockSource ?? task.origin.groupReplySource
+    const source = this.store.mentionTarget(task)
     if (task.workId !== work.id || task.threadId !== work.threadId || route.binding.botId !== work.botId ||
-        task.spaceId || source?.personal || source?.transport !== "im" ||
-        source.bindingId !== route.id || route.binding.version !== source.grantVersion || !this.store.im.groupReplyAllowed(task)) return
+        task.spaceId || source?.bindingId !== route.id || route.binding.version !== source.grantVersion) return
     const context = this.store.contexts.forBinding(work.botId, route.id)
     const scope = work.threadContext?.groupScopeId
     if (work.audienceKey !== `im:${scope ?? route.id}` || (context && !context.connected) ||
@@ -2291,8 +2481,9 @@ export class LocalBotHost {
     const work = this.store.boardSettlementWork(input.workId, route.binding.botId)
     if (work?.spaceId && !this.store.spaceImTargets(work.spaceId, work.botId).some(item => item.id === route.id))
       return "该问题所属的项目群连接已变化，请回到桌面任务看板处理。"
+    if (this.active.get(input.taskId)?.imWait) return "问题已保留，招乎连接恢复后请再提交回答。"
     if (this.active.has(input.taskId)) return "该问题已失效，请在桌面任务看板中继续处理。"
-    return "应用已重启，该卡片已失效，请在桌面任务看板中继续处理。"
+    return "原提问已失效，请在桌面任务看板中查看当前问题。"
   }
   registerImBinding(realm: string, principal: string, binding: BotImBinding) {
     this.requireRunning()
@@ -2316,6 +2507,85 @@ export class LocalBotHost {
     this.changed()
     this.wake()
   }
+  /** Keep a live question/approval attached to its exact physical run while its IM grant is rechecked. */
+  pauseImWorkWait(id: string, event: StoredBotImEvent): boolean {
+    const task = this.store.getTask(id)
+    const source = task.mockSource
+    if (task.injectedInto || source?.transport !== "im" ||
+        source.eventId !== event.id || source.bindingId !== event.bindingId ||
+        task.botId !== event.payload.route.botId || source.grantVersion !== event.payload.route.version ||
+        (source.personal && event.payload.route.kind !== "dm")) return false
+    // A directly addressed main conversation has no work ID or task-board question.
+    // Child work has its own receipt under the parent's event. Neither may stand in for a peer.
+    if (task.origin.kind === "mock" ? event.taskId !== id : !(task.origin.kind === "work" && task.workId))
+      return false
+    this.store.im.execution(task, false)
+    const run = this.active.get(id)
+    const saved = task.workId ? this.store.getPendingWorkUserInput(task.workId) : undefined
+    if (task.state === "queued") {
+      if (!task.workId || !(isImWorkReply(task) || task.origin.kind === "work" && task.origin.dispatch === "follow_up"))
+        return false
+      if (saved?.bindingId === event.bindingId) return true
+      // Personal work and approvals use the live broker rather than a board question.
+      return [...this.active.values()].some(owner => owner.task.workId === task.workId &&
+        owner.task.threadId === task.threadId && owner.task.mockSource?.bindingId === event.bindingId &&
+        owner.task.mockSource?.grantVersion === source.grantVersion && !owner.controller.signal.aborted &&
+        owner.lease.canHoldImWait?.() && this.store.getTask(owner.task.id).state === "waiting_user")
+    }
+    if (!run || run.controller.signal.aborted || task.state !== "waiting_user" ||
+        run.launchedCommands.size || run.steered.size || run.browserHelp) return false
+    if (run.imWait) return true
+    if (!run.lease.canHoldImWait?.()) return false
+    const live = this.runtime.pendingUserInput?.(task)
+    const matching = live && !live.kind && !live.originalGroupSenderOnly && live.threadId === task.threadId &&
+      live.botTaskId === id && (!saved || (saved.taskId === id && saved.requestId === live.requestId))
+    if (!matching && run.lease.approvalRequestIds?.size !== 1) return false
+    const { promise, resolve } = Promise.withResolvers<void>()
+    run.imWait = { promise, resume: resolve }
+    this.changed()
+    return true
+  }
+
+  isImQuestionSuspended(taskId: string, requestId: string): boolean {
+    const run = this.active.get(taskId)
+    if (!run?.imWait || run.controller.signal.aborted || !run.task.workId) return false
+    const question = this.store.getPendingWorkUserInput(run.task.workId)
+    return question?.taskId === taskId && question.requestId === requestId
+  }
+
+  async waitForImWorkPermission(taskId: string, signal: AbortSignal): Promise<void> {
+    let wait
+    while ((wait = this.active.get(taskId)?.imWait)) await waitForAbort(wait.promise, signal)
+    signal.throwIfAborted()
+  }
+
+  finishImWorkWait(id: string, event: StoredBotImEvent, decision: "resume" | "desktop" | "deny"): boolean {
+    const task = this.store.getTask(id)
+    const run = this.active.get(id)
+    if (task.state !== "queued" && !(run?.imWait && !run.controller.signal.aborted)) return false
+    if (decision === "resume" && this.imGateway.authorizeWaitingWork(id, event)) {
+      // Re-read the thread and native/DM binding after the asynchronous gateway command.
+      try { this.mockExecution(task) } catch {
+        this.imGateway.releaseWaitingWork(id)
+        this.cancel(id)
+        return false
+      }
+      if (run?.imWait) {
+        const wait = run.imWait
+        run.imWait = undefined
+        wait.resume()
+      }
+      this.changed()
+      this.wake()
+      return true
+    }
+    if (decision === "desktop" && run?.imWait && task.workId &&
+        this.store.getPendingWorkUserInput(task.workId)?.taskId === id)
+      run.keepDesktopQuestion = true
+    this.cancel(id)
+    return false
+  }
+
   finishImWorkRestart(taskId: string, binding: string, version: number, granted: boolean): void {
     this.requireRunning()
     if (granted) {
@@ -2349,19 +2619,26 @@ export class LocalBotHost {
     return result
   }
   /** Notify existing desktop subscribers only when authenticated IM state actually changes. */
+  updateImDirectory<T>(update: () => T): T {
+    this.requireRunning()
+    return this.updateImState(update)
+  }
   private updateImState<T>(update: () => T, detail?: BotChangeDetail): T {
     const revision = this.store.revision()
     const result = update()
     if (revision !== this.store.revision()) this.changed(detail)
     return result
   }
-  publishImFiles(taskId: string, callId: string, files: import("../../shared/bots/file-delivery").BotDeliveredFile[]): void {
+  publishImFiles(taskId: string, callId: string, files: BotDeliveredFile[]) {
     this.requireRunning()
     const task = this.store.getTask(taskId)
     if (task.state !== "running") throw new BotError("CONFLICT", "执行已结束，不能继续交付附件")
     // Independent tasks retain candidates. Only the result settlement may enqueue their attachments.
     if (task.workId) return
-    this.updateImState(() => this.store.im.publishFiles(task, callId, files))
+    const state = this.updateImState(() => this.store.im.publishFiles(task, callId, files))
+    const route = task.mockSource ?? task.origin.groupReplySource
+    if (!task.origin.appGroupBindingId && (route?.transport !== "im" || route.personal)) return
+    return state === "pending" ? "queued" as const : state ?? "app_only" as const
   }
   browserHelpNotice(taskId: string, help: import("./browser").BotBrowserHelp, active: boolean): void {
     const run = this.active.get(taskId)
@@ -2398,20 +2675,23 @@ export class LocalBotHost {
     this.updateImState(() => this.store.im.progress(id, percent))
   }
   settleImFileReceipt(id: string, state: "sent" | "failed" | "unknown", reason?: string, version?: number): void {
-    this.updateImState(() => this.store.im.receipt(id, state, reason, version))
+    this.updateImState(() => this.store.settleImResult(id, () => this.store.im.receipt(id, state, reason, version)))
     if (state === "sent") for (const check of this.reportDeliveryListeners) check(id)
   }
   beginImDelivery(lane?: "text" | "file") {
     return this.updateImState(() => this.store.im.beginDelivery(lane))
   }
+  releaseWaitingImDelivery(id: string): boolean {
+    return this.updateImState(() => this.store.im.releaseWaitingDeliveries(id))
+  }
   setImOffline(): void {
     this.updateImState(() => this.store.im.setAllOffline())
   }
-  mayDeliverImReply(id: string) {
-    return this.updateImState(() => this.store.im.mayDeliver(id))
+  mayDeliverImReply(id: string, stage?: "start" | "continuation") {
+    return this.updateImState(() => this.store.im.mayDeliver(id, stage))
   }
   settleImDelivery(id: string, state: Parameters<BotStore["im"]["delivered"]>[1], reason?: string, rejectedText?: import("../../shared/bots/mock-channel").BotGroupTextRetry): void {
-    this.updateImState(() => this.store.im.delivered(id, state, reason, rejectedText))
+    this.updateImState(() => this.store.settleImResult(id, () => this.store.im.delivered(id, state, reason, rejectedText)))
     if (state === "accepted" || state === "sent") for (const check of this.reportDeliveryListeners) check(id)
   }
   mockBindings(botId: string, before?: string) {
@@ -2465,14 +2745,23 @@ export class LocalBotHost {
     return this.store.workInputContext(taskId, messageIndex, offset, assignmentId)
   }
 
+  private matchesSkillSource(work: BotWorkItem, projectMainThreadId?: string): boolean {
+    if (work.source || (work.conversation && work.conversation.state !== "bound")) return false
+    if (projectMainThreadId && work.parentThreadId !== projectMainThreadId) return false
+    if (!projectMainThreadId)
+      return work.audienceKey === "desktop" && work.parentThreadId === this.getBot(work.botId).threadId
+    const project = this.requireDesktopProjectThread(work.botId, projectMainThreadId)
+    return work.spaceId === project.spaceId &&
+      work.projectId === project.projectId && work.audienceKey === `space:${project.spaceId}`
+  }
+
   async validateSkillWorkspace(botId: string, target: BotSkillWorkspaceTarget): Promise<void> {
     if (this.getBot(botId).archived) throw new BotError("CONFLICT", "请先恢复已归档的 Bot")
     if (target.kind === "work") {
       const work = this.getWork(botId, target.workId)
       this.store.assertWorkNotDeleting(work)
-      if (work.threadId !== target.threadId || work.source || work.audienceKey !== "desktop" ||
-          work.state !== "active" || work.userControl?.settling ||
-          (work.conversation && work.conversation.state !== "bound"))
+      if (work.threadId !== target.threadId || !this.matchesSkillSource(work, target.projectMainThreadId) ||
+          work.state !== "active" || work.userControl?.settling)
         throw new BotError("CONFLICT", "所选任务暂时无法接收消息，请选择其他位置。")
       const path = work.conversation
         ? (await import("./work-result-thread")).verifiedWorkResultThread(work).workspacePath
@@ -2521,15 +2810,20 @@ export class LocalBotHost {
     this.requireRunning()
     input = parseCreateBotWork(input)
     const task = source ? this.workToolSource(source.taskId) : undefined
+    const projectSource = input.projectMainThreadId
+      ? this.requireProjectThread(input.botId, input.projectMainThreadId) : undefined
+    if (projectSource && !input.explicitSkill && !input.workspace)
+      input = { ...input, workspace: { kind: "project", projectId: projectSource.projectId } }
     // Replay before IO: moving a project or deleting a directory must not create a second work.
     const existing = this.store.workCreationReceipt(input, source)
     if (existing) return existing
     const scope = task ? { botId: task.botId, audience: botTaskAudience(task) }
+      : projectSource ? { botId: input.botId, audience: `space:${projectSource.spaceId}` }
       : this.featureScope(input.botId, input.imConversationId)
     const currentContext = () => input.imConversationId
       ? this.threadContexts.forBinding(input.botId, input.imConversationId)
       : this.getBot(input.botId).threadContext
-    const context = !source ? currentContext() : undefined
+    const context = !source && !projectSource ? currentContext() : undefined
     const defaultProjectId = task?.spaceId
       ? (task.workId ? this.store.getWork(task.botId, task.workId).projectId : null) ?? this.store.spaceProjectIds(task.spaceId)[0]
       : undefined
@@ -2551,14 +2845,14 @@ export class LocalBotHost {
       this.workToolSource(source.taskId)
     }
     if (!source && input.explicitSkill && input.inputFileIds?.length) {
-      await verifyInputFiles(this.store.desktopInputFiles(input.botId, input.inputFileIds), AbortSignal.timeout(30_000))
+      await verifyInputFiles(this.store.desktopInputFiles(input.botId, input.inputFileIds, undefined, undefined, input.projectMainThreadId), AbortSignal.timeout(30_000))
       this.requireRunning()
     }
     if (!source && input.explicitSkill && this.runtime.validateSkillSelection) {
       await this.runtime.validateSkillSelection(input.explicitSkill, this.getBot(input.botId))
       this.requireRunning()
     }
-    if (!source) {
+    if (!source && !projectSource) {
       const latest = currentContext()
       if (scope.audience !== this.featureScope(input.botId, input.imConversationId).audience ||
           context?.threadId !== latest?.threadId || context?.revision !== latest?.revision)
@@ -2625,10 +2919,10 @@ export class LocalBotHost {
     return current ? { ...page, items: page.items.filter(item => current.includes(item.projectId)) } : page
   }
   private async pendingWork(botId: string, workId: string): Promise<boolean> {
-    await this.recovery
-    return (
-      (await this.runtime.hasPendingWork?.([this.store.getWork(botId, workId).threadId])) ?? false
-    )
+    const { threadId } = this.store.getWork(botId, workId)
+    await this.recovery?.waitFor(threadId)
+    this.requireRunning()
+    return (await this.runtime.hasPendingWork?.([threadId])) ?? false
   }
 
   registerCompletionVerifier(verifierId: string, verifier: BotWorkCompletionVerifier): void {
@@ -2673,6 +2967,7 @@ export class LocalBotHost {
       if (previous?.defaultBotId !== botId) {
         this.revokePreviousProjectChannels(previous)
         void this.runtime.refreshProjectFeatures?.(projectId).catch(this.reportError)
+        void this.runtime.reportProjectBindingChange?.(projectId).catch(this.reportError)
       }
       this.changed({ featureTargetsChanged: true })
       return this.store.requireProjectConfig(projectId)
@@ -2686,11 +2981,21 @@ export class LocalBotHost {
     const previous = this.store.getProjectConfig(projectId)
     this.store.setProjectConfig(projectId, null)
     this.revokePreviousProjectChannels(previous)
+    if (previous) void this.runtime.reportProjectBindingChange?.(projectId).catch(this.reportError)
     this.changed({ featureTargetsChanged: true })
+  }
+
+  private releaseProjectMainThread({ defaultBotId, mainThreadId, spaceId }: BotProjectConfig): void {
+    if (!mainThreadId) return
+    for (const task of this.store.pendingTasksForThread(mainThreadId)) {
+      if (task.botId === defaultBotId && task.spaceId === spaceId) this.cancelSingleTask(task.id)
+    }
+    void this.runtime.releaseProjectBrowser?.(botProjectBrowserScope(mainThreadId, defaultBotId)).catch(this.reportError)
   }
 
   private revokePreviousProjectChannels(previous: BotProjectConfig | null): void {
     if (!previous) return
+    this.releaseProjectMainThread(previous)
     for (const channel of previous.imChannels ?? []) {
       if (!channel.bindingId) continue
       if (channel.channelType === "dm") {
@@ -2721,11 +3026,6 @@ export class LocalBotHost {
     })
   }
 
-  featureWorkId(projectId: unknown, slug: unknown) {
-    if (typeof slug !== "string" || getHarnessFeatureNameError(slug)) return null
-    return this.store.featureWorkId(botIdentifier(projectId), slug)
-  }
-
   async syncProjectFeatures(projectId: string, features: readonly CatalogFeature[], isCurrent = () => true) {
     if (this.stopping || !isCurrent()) return
     const config = this.store.getProjectConfig(projectId)
@@ -2735,7 +3035,7 @@ export class LocalBotHost {
     const visible = features.filter(f => f.slug && f.location !== "archived" && f.featureStatus !== "archived")
     for (const { slug, location, featureStatus } of features) {
       if (slug && (location === "archived" || featureStatus === "archived"))
-        this.syncFeatureProgress(projectId, slug, "archived", true)
+        this.syncFeatureProgress(projectId, slug, "archived")
     }
     const missing = visible.filter(f => !this.store.featureWorkId(projectId, f.slug))
     if (missing.length) {
@@ -2766,7 +3066,7 @@ export class LocalBotHost {
           this.changed()
         }
       }
-      this.syncFeatureProgress(projectId, slug, featureStatus, true)
+      this.syncFeatureProgress(projectId, slug, featureStatus)
     }
   }
 
@@ -2838,6 +3138,7 @@ export class LocalBotHost {
 
   setBotWorkFollowup(taskId: string, input: BotWorkFollowupInput): BotWorkFollowupResult {
     const task = this.workToolSource(taskId)
+    if (isWorkQuestion(task)) throw new WorkUpdateUnavailable(true)
     const now = this.store.boardTimestamp()
     const schedule = this.store.setBotWorkFollowup(task, input, now)
     this.armSchedules()
@@ -3067,28 +3368,43 @@ export class LocalBotHost {
     this.changed()
   }
 
-  async sendProjectMessage(projectId: string, input: SendBotMessageInput): Promise<BotTask> {
+  requireProjectThread(botId: string, threadId: string, projectId?: string) {
     this.requireRunning()
-    if (input.workId || input.replyToId || input.inputFileIds?.length ||
-        input.explicitSkill || input.mentions?.length)
-      throw new BotError("INVALID_INPUT", "项目主会话当前只接受直接文本")
+    return this.store.requireProjectThread(botId, threadId, projectId)
+  }
+
+  /** A retained task keeps its historical space even when the live project was removed or moved. */
+  async assertProjectWorkspace(botId: string, threadId: string, path: string): Promise<void> {
+    const { projectId } = this.requireProjectThread(botId, threadId)
+    const current = await this.runtime.workspaces?.resolve(botId, { kind: "project", projectId })
+    this.requireProjectThread(botId, threadId, projectId)
+    if (current?.kind !== "project" || current.projectId !== projectId || current.path !== path)
+      throw new BotError("CONFLICT", "项目目录已变化，无法访问原目录。")
+  }
+
+  requireDesktopProjectThread(botId: string, threadId: string, projectId?: string) {
+    this.requireRunning()
+    return this.store.requireDesktopProjectThread(botId, threadId, projectId)
+  }
+
+  async sendProjectMessage(projectId: string, input: SendBotMessageInput, expectedThreadId?: string): Promise<BotTask> {
+    if (input.workId || input.skillDraftFromMain || input.skillDraftSourceThreadId || input.supplementRunId)
+      throw new BotError("INVALID_INPUT", "请从对应任务对话发送消息。")
     const config = await this.ensureProjectMainThread(projectId)
-    if (config.defaultBotId !== input.botId) throw new BotError("CONFLICT", "项目负责 Bot 已更换")
-    const group = config.imChannels?.find(channel => channel.channelType === "group" && channel.state === "active")
-    if (group?.bindingId) {
-      const receipt = this.store.sendImConversation(input.botId, group.bindingId, input.requestId, input.message)
-      this.changed()
-      this.wake()
-      return this.store.getTask(receipt.targetTaskId)
+    const threadId = expectedThreadId ?? config.mainThreadId!
+    const enqueue = () => {
+      // Recheck after file verification. Only the group composer can authorize a group send.
+      this.requireDesktopProjectThread(input.botId, threadId, projectId)
+      return this.notifyUserMessageAccepted(this.store.enqueue(input, { kind: "user" }, undefined, threadId))
     }
-    return this.notifyUserMessageAccepted(this.store.enqueue(input, { kind: "user" }, undefined, config.mainThreadId!))
+    const task = input.explicitSkill ? await this.sendWithSelectedSkill(input, enqueue, threadId) : enqueue()
+    return this.waitForDesktopImageInput(task)
   }
 
   async reportGroupDeliveryChange(taskId: string, change: GroupDeliveryChange, outcome: BotWorkOutcomeReport) {
     const task = this.workToolSource(taskId)
-    const work = this.boardLifecycle.workForSettlement(task)
-    if (work && (work.completionPolicy !== "chat_continuous" || (task.origin.kind === "schedule" && task.origin.taskWakeup)))
-      this.reportBoardOutcome(taskId, outcome)
+    const result = this.reportBoardOutcome(taskId, outcome)
+    if (result.groupNotification) return result
     return this.considerGroupChange(task, change, outcome)
   }
 
@@ -3129,7 +3445,7 @@ export class LocalBotHost {
         const owner = this.store.getBot(this.store.im.continuationOwner(task))
         const decision = async () => {
           const message = await review(owner, change, run.controller.signal, run.lastGroupUpdate)
-          if (message && !run.controller.signal.aborted && !hasQuestion() && this.store.im.groupReplyAllowed(task) &&
+          if (message && !run.controller.signal.aborted && !hasQuestion() &&
               this.store.im.confirmedGroupUpdate(task, { ...change, summary: message })) run.lastGroupUpdate = message
         }
         // Optional publication failure must not stop the originating work or its final report.
@@ -3159,17 +3475,36 @@ export class LocalBotHost {
     return this.store.boardTimeline(botIdentifier(workId), beforeId)
   }
 
+  canUpdateWork(taskId: string): boolean {
+    const run = this.active.get(taskId)
+    return !!run?.task.workId && !run.controller.signal.aborted &&
+      workUpdateAccess(run.task, this.store.workUpdateBoard(run.task.workId)) === "report"
+  }
+
+  private requireWorkUpdateTarget(task: BotTask, status?: BotWorkOutcomeReport["status"]) {
+    const work = task.workId ? this.store.boardSettlementWork(task.workId, task.botId) : undefined
+    const access = workUpdateAccess(task, work, status === "complete_request")
+    if (!work || access === "none") throw new WorkUpdateUnavailable()
+    if (status && access === "comment") throw new WorkUpdateUnavailable(true)
+    return work
+  }
+
+  private workRecordReceipt(task: BotTask) {
+    const bindingId = groupDeliveryBindingId(task)
+    return bindingId && this.imGateway.publicationMode(bindingId) === "key_updates"
+      ? { recorded: true, groupNotification: "not_sent" as const }
+      : { recorded: true }
+  }
+
   addBoardComment(taskId: string, input: { requestKey: string; body: string }) {
     const task = this.workToolSource(taskId)
-    const work = this.boardLifecycle.workForSettlement(task)
-    if (!task.workId || !work || work.featureSlug || !["user", "work", "schedule"].includes(task.origin.kind))
-      throw new BotError("CONFLICT", "当前执行无法发布任务评论")
+    const work = this.requireWorkUpdateTarget(task)
     this.store.addBoardBotComment(work, task, input.requestKey, input.body)
     const run = this.active.get(taskId)!
     run.boardComment = true
     this.store.savePendingWorkUpdate(taskId, { boardOutcome: run.boardOutcome, boardComment: true })
     this.changed()
-    return { recorded: true }
+    return this.workRecordReceipt(task)
   }
 
   updateWorkProgress(taskId: string, input: Omit<BotWorkOutcomeReport, "status"> & {
@@ -3186,21 +3521,16 @@ export class LocalBotHost {
         throw new BotError("INVALID_INPUT", "仅答疑时只需提供摘要和可选正文，汇报进展请指定状态")
       return this.addBoardComment(taskId, { requestKey: key, body })
     }
-    if (deliveryChange && (task.spaceId || !(task.mockSource?.transport === "im" && !task.mockSource.personal || task.origin.groupReplySource)))
+    if (deliveryChange && !groupDeliveryBindingId(task))
       throw new BotError("CONFLICT", "本任务不能汇报群交付变化")
     const report = { ...fields, status, ...(status === "in_progress" && fields.waitingOn ? { waitingExternal: true } : {}) }
     const result = this.reportBoardOutcome(taskId, report, { key, body })
-    return deliveryChange ? this.considerGroupChange(task, deliveryChange, report) : result
+    return deliveryChange && !result.groupNotification ? this.considerGroupChange(task, deliveryChange, report) : result
   }
 
   reportBoardOutcome(taskId: string, report: BotWorkOutcomeReport, note?: PendingWorkUpdate["updateNote"]) {
     const task = this.workToolSource(taskId)
-    const work = this.boardLifecycle.workForSettlement(task)
-    if (!task.workId || !work || (work.featureSlug && report.status !== "complete_request") ||
-        !["user", "work", "schedule"].includes(task.origin.kind) ||
-        (work.completionPolicy === "chat_continuous" &&
-        !(task.origin.kind === "schedule" && task.origin.taskWakeup)))
-      throw new BotError("CONFLICT", "任务状态已变化，本轮上报已失效")
+    const work = this.requireWorkUpdateTarget(task, report.status)
     if (report.waitingExternal && report.status !== "in_progress")
       throw new BotError("INVALID_INPUT", "等待外部条件时请上报进行中状态")
     if (report.status === "complete_request" && work.completionPolicy !== "auto_on_criteria")
@@ -3222,12 +3552,12 @@ export class LocalBotHost {
     run.boardOutcome = report
     run.updateNote = note
     this.store.savePendingWorkUpdate(taskId, { boardOutcome: report, updateNote: note, boardComment: run.boardComment })
-    return { recorded: true }
+    return this.workRecordReceipt(task)
   }
 
   needsWorkUpdate(taskId: string): boolean {
     const run = this.active.get(taskId)
-    return !!run && !run.controller.signal.aborted && !run.boardOutcome && !run.boardComment
+    return !!run && !run.boardOutcome && !run.boardComment && this.canUpdateWork(taskId)
   }
 
   isQuietTaskWakeup(taskId: string): boolean {
@@ -3312,7 +3642,8 @@ export class LocalBotHost {
       .find(run => run.question)
     const question = asking?.question
     if (asking && question && !question.kind && canAnswerWorkRequest(question, asking.task)) {
-      const route = botInteractionRoutes.queuedGroup(question.threadId) ?? botInteractionRoutes.get(question.threadId)
+      const route = botInteractionRoutes.addressedQuestion(question.threadId, question.requestId) ??
+        botInteractionRoutes.queuedGroup(question.threadId) ?? botInteractionRoutes.forQuestion(question.threadId)
       const proof = asking.task.mockSource ?? asking.task.origin.groupReplySource
       const nativeBindingId = !route && !work.spaceId && proof?.transport === "im" && !proof.personal &&
         this.store.im.groupReplyAllowed(asking.task) ? proof.bindingId : undefined
@@ -3321,6 +3652,7 @@ export class LocalBotHost {
         bindingId: route?.durableBindingId ?? nativeBindingId,
         payload: question })) {
         this.runtime.bindWorkUserInputResponse?.(question.requestId, response => {
+          if (this.active.get(asking.task.id)?.imWait) return false
           const accepted = this.store.resolveLiveWorkUserInput(response)
           if (accepted) this.changed()
           return accepted
@@ -3338,18 +3670,16 @@ export class LocalBotHost {
           blocked: { kind, requestId: question?.requestId,
             reason: question ? question.questions[0]?.question.slice(0, 500) || "等待你的回答" : browser!.instruction, sinceAt: now }
         })
-    } else if (work.boardStatus !== "in_progress")
+    } else if (work.boardStatus !== "in_progress" && !this.active.get(task.id)?.keepDesktopQuestion)
       this.store.transitionBoardStatusWithCas(workId, work.boardEpoch, work.boardStatus, "in_progress")
   }
   changeWorkControl(input: BotWorkControlInput): BotWorkItem {
     this.requireRunning()
-    this.store.changeWorkControl(input)
-    this.applyWorkControlStops()
-    this.finishWorkControlHandoffs()
+    const work = this.store.changeWorkControl(input)
+    this.finishWorkControlHandoffs(work.threadId)
     this.changed()
     // Reconsider the existing inbox on return; no new task or request is created.
     if (input.action === "return") {
-      const work = this.store.getWork(input.botId, input.workId)
       for (const run of this.active.values())
         if (run.task.threadId === work.threadId) this.onSteeringReady(run.task.id)
     }
@@ -3367,27 +3697,39 @@ export class LocalBotHost {
     this.wake()
     return receipt
   }
-  private readonly appliedWorkControlStops = new Set<string>()
-  private applyWorkControlStops(): void {
-    if (!this.recoveryReady) return
+  private readonly appliedWorkControlStops = new Map<string, Set<string>>()
+  private finishWorkControlHandoffs(requestedThread?: string): void {
+    const recovering = new Set<string>()
     const stops = this.store.workControlStops()
     const pending = new Set(stops.map(stop => stop.operationId))
-    for (const id of this.appliedWorkControlStops)
+    for (const id of this.appliedWorkControlStops.keys())
       if (!pending.has(id)) this.appliedWorkControlStops.delete(id)
     for (const stop of stops) {
-      if (this.appliedWorkControlStops.has(stop.operationId)) continue
-      for (const id of stop.taskIds) this.cancel(id, false)
-      this.appliedWorkControlStops.add(stop.operationId)
+      const applied = this.appliedWorkControlStops.get(stop.operationId) ?? new Set<string>()
+      const remaining = stop.taskIds.filter(id => !applied.has(id))
+      if (!remaining.length) continue
+      // Cancelling a dispatcher can also cancel its peers' workflows and commands.
+      // Wait for the exact stop sources, including completed owners, before applying it.
+      if (this.recovery && !this.recovery.ready([stop.threadId, ...stop.sourceThreads],
+        stop.threadId === requestedThread)) {
+        // Revoke live leases now. Recovered workflows and queued sources still need full cleanup.
+        for (const id of remaining) this.abortActiveRun(id)
+        recovering.add(stop.threadId)
+        continue
+      }
+      for (const id of remaining) {
+        this.cancel(id, false)
+        applied.add(id)
+      }
+      this.appliedWorkControlStops.set(stop.operationId, applied)
     }
-  }
-  private finishWorkControlHandoffs(): void {
-    if (!this.recoveryReady) return
-    this.applyWorkControlStops()
     const activeThreads = new Set([
+      ...recovering,
       ...[...this.active.values()].map(run => run.task.threadId),
       ...[...this.commandCancellations.values()].map(run => run.threadId)
     ])
-    if (this.store.finishWorkControlHandoffs(activeThreads)) {
+    if (this.store.finishWorkControlHandoffs(activeThreads, threadId =>
+      !this.recovery || this.recovery.ready([threadId], threadId === requestedThread))) {
       this.changed()
       this.wake()
     }
@@ -3427,7 +3769,8 @@ export class LocalBotHost {
   }
   async assertConversationLinkIdle(threadId: string, deletingWork?: { botId: string; workId: string }) {
     this.requireRunning()
-    await this.recovery
+    await this.recovery?.waitFor(threadId)
+    this.requireRunning()
     if (deletingWork) {
       const work = this.getWorkForDeletion(deletingWork.botId, deletingWork.workId)
       if (work.threadId !== threadId || work.conversation?.origin !== "existing")
@@ -3458,9 +3801,9 @@ export class LocalBotHost {
     this.store.markUnread(kind, id)
     this.changed()
   }
-  exchange(botId: string, taskId: string, groupId?: string, workId?: string, imConversationId?: string) {
+  exchange(botId: string, taskId: string, groupId?: string, workId?: string, imConversationId?: string, projectMainThreadId?: string) {
     this.requireRunning()
-    return this.store.exchange(botId, taskId, groupId, workId, imConversationId)
+    return this.store.exchange(botId, taskId, groupId, workId, imConversationId, projectMainThreadId)
   }
   exchangeHistory(
     botId: string,
@@ -3468,22 +3811,27 @@ export class LocalBotHost {
     groupId?: string,
     before?: string,
     workId?: string,
-    imConversationId?: string
+    imConversationId?: string,
+    projectMainThreadId?: string
   ) {
     this.requireRunning()
-    return this.store.exchangeHistory(botId, taskId, groupId, before, workId, imConversationId)
+    return this.store.exchangeHistory(botId, taskId, groupId, before, workId, imConversationId, projectMainThreadId)
   }
   messageOrigins(botId: string, messageIds: string[], groupId?: string, workId?: string) {
     this.requireRunning()
     return this.store.messageOrigins(botId, messageIds, groupId, workId)
   }
+  projectMessageOrigins(botId: string, messageIds: string[], threadId: string) {
+    this.requireRunning()
+    return this.store.projectMessageOrigins(botId, messageIds, threadId)
+  }
   imMessageOrigins(botId: string, messageIds: string[], imConversationId: string) {
     this.requireRunning()
     return this.store.messageOrigins(botId, messageIds, undefined, undefined, false, imConversationId)
   }
-  requestReceipts(botId: string, checks: BotRequestCheck[], workId?: string) {
+  requestReceipts(botId: string, checks: BotRequestCheck[], workId?: string, projectMainThreadId?: string) {
     this.requireRunning()
-    return this.store.requestReceipts(botId, checks, workId)
+    return this.store.requestReceipts(botId, checks, workId, projectMainThreadId)
   }
   markRead(kind: BotReadKind, id: string, throughVersion: number): void {
     this.requireRunning()
@@ -3518,14 +3866,7 @@ export class LocalBotHost {
     }
     for (const id of previous?.memberIds ?? []) {
       if (group.memberIds.includes(id)) continue
-      const threadId = `group-${group.id}-${id}`
-      const peers = this.store.stopConversationPeers(id, threadId)
-      for (const task of this.store.pendingTasksForThread(threadId)) this.cancelSingleTask(task.id)
-      for (const task of peers.tasks) this.cancelSingleTask(task.id, false)
-      this.store.suppressCommands(threadId)
-      this.cancelWorkflows([...peers.workflows, ...this.store.suppressConversationWorkflows(threadId)])
-      if (peers.commandIds.length)
-        void Promise.resolve(this.runtime.cancelBackgroundCommands?.(peers.commandIds)).catch(this.reportError)
+      this.stopThreadRuns(id, botGroupMemberThread(group.id, id), this.store.pendingConversationTasks(id, group.id), group.id)
       try {
         void Promise.resolve(this.runtime.removeGroupMemberBrowser?.(group.id, id)).catch(
           this.reportError
@@ -3533,7 +3874,6 @@ export class LocalBotHost {
       } catch (error) {
         this.reportError(error)
       }
-      void Promise.resolve(this.runtime.cancelBackground?.(threadId)).catch(this.reportError)
     }
     this.changed()
     this.wake()
@@ -3574,54 +3914,131 @@ export class LocalBotHost {
       (!this.store.hasDirectUserRequest(taskId) && !this.store.profileContinuationRequest(taskId))
     )
       throw new BotError("CONFLICT", "请从私人主对话选择交办群聊")
-    const bot = this.getBot(task.botId)
-    const bots = new Map(
-      this.store
-        .listBots()
-        .filter((item) => item.hostId === bot.hostId && !item.archived && !item.deleting)
-        .map((item) => [item.id, item])
-    )
-    return [
-      ...this.store
-        .groups()
-        .filter(
-          (group) =>
-            !group.deleting && group.hostId === bot.hostId && group.memberIds.includes(bot.id)
-        )
-        .map((group) => ({
-          id: group.id,
-          source: "app" as const,
-          name: group.name,
-          description: group.memberIds
-            .map((id) => bots.get(id)?.name)
-            .filter(Boolean)
-            .join("、"),
-          available: true
-        })),
-      ...this.store.imGateway
-        .groupConversations()
-        .filter((group) => group.state === "active" && bots.has(group.botId))
-        .map((group) => ({
-          id: group.id,
-          source: "zhaohu" as const,
-          name: group.title,
-          description: bots.get(group.botId)!.name,
-          available: group.connected
-        }))
-    ]
+    return privateAppGroupTargets(this.getBot(task.botId), this.store.groups(), this.store.listBots())
+  }
+
+  private checkGroupMentions(refs: string[]) {
+    if (!validMentionRefs(refs)) throw new BotError("INVALID_INPUT", "请选择有效且不重复的招乎群成员。")
+    if (!botInteractionRoutes.members?.supported()) throw new BotError("CONFLICT", IM_GROUP_MENTIONS_UNAVAILABLE)
+  }
+
+  /** A supplied ID can verify the instruction's frozen group, never select another one. */
+  private mentionDestination(taskId: string, groupId?: string) {
+    this.requireRunning()
+    const run = this.active.get(taskId)
+    if (!run || run.controller.signal.aborted) throw new BotError("CONFLICT", "当前对话已结束。")
+    const task = this.store.getTask(taskId)
+    const proof = this.store.mentionTarget(task)
+    if (!proof || (groupId !== undefined && groupId !== proof.bindingId) || task.state !== "running")
+      throw new BotError("CONFLICT", "只能在已授权的当前招乎群中选择成员。")
+    // Keep the original delivery grant. The instruction and its directory proofs
+    // can change independently when a new user input joins the physical run.
+    const reply = run.replyContext ??= { source: this.store.replyInstructionSource(task), candidates: new Map<string, ReplyCandidate>() }
+    return { task, id: proof.bindingId, version: proof.grantVersion, reply }
+  }
+
+  async searchGroupMembers(taskId: string, groupId: string | undefined, keyword: string, offset: number, businessRole?: string) {
+    const members = botInteractionRoutes.members
+    if (!members?.supported()) throw new BotError("CONFLICT", IM_GROUP_MENTIONS_UNAVAILABLE)
+    const { id, reply } = this.mentionDestination(taskId, groupId)
+    const page = await members.search(id, keyword, offset, businessRole)
+    const target = this.mentionDestination(taskId, id)
+    if (target.reply !== reply) throw new BotError("CONFLICT", "本轮指令已变化，请重新查询群成员。")
+    const legacy = target.task.threadContext?.mode === "reuse_bot_thread"
+    const manual = this.store.im.manualWork(id, target.task.workId)
+    // Browsing the roster must preserve the last targeted lookup. Only an
+    // explicit name or role filter can replace the reason a candidate matched.
+    const browsing = !businessRole && !keyword.trim()
+    for (const member of page.members) {
+      if (browsing && reply.candidates.has(member.memberRef)) continue
+      reply.candidates.set(member.memberRef, legacy
+        ? { legacyLabels: memberLabels(member), manual }
+        : { businessRole: businessRole?.trim(), manual })
+    }
+    const sender = reply.source && this.store.im.replySender(reply.source)?.memberRef
+    return !sender ? page : { ...page, members: page.members.map(member =>
+      member.memberRef === sender ? { ...member, isSender: true } : member) }
+  }
+
+  private verifiedMembers(target: ReturnType<LocalBotHost["mentionDestination"]>, refs: string[]) {
+    const { id, version, task, reply } = target
+    const current = this.imGateway.groupMembers(id, version, refs, Date.now() - GROUP_MEMBER_FRESHNESS_MS)
+    const manual = this.store.im.manualWork(id, task.workId)
+    return refs.map(ref => {
+      const proof = reply.candidates.get(ref)
+      const member = current.get(ref)
+      if (manual && !proof?.manual)
+        throw new BotError("CONFLICT", "请在已授权的当前招乎群重新查询成员。")
+      if (!proof || (!proof.legacyLabels && !member) ||
+          (proof.businessRole && !member?.businessRoles?.includes(proof.businessRole)))
+        throw new BotError("INVALID_INPUT", "请先使用 bot_search_group_members 在本群重新核实提醒对象。")
+      return { ref, labels: proof.legacyLabels ?? memberLabels(member) }
+    })
+  }
+
+  /** Questions own their recipients. They never borrow or consume a pending final @. */
+  questionMentions(taskId: string, refs: string[]) {
+    this.checkGroupMentions(refs)
+    const target = this.mentionDestination(taskId)
+    const names = this.verifiedMembers(target, refs).map(m => m.labels[0])
+    const route = this.imGateway.binding(target.id)
+    if (!route?.binding.conversationKey || route.binding.version !== target.version)
+      throw new BotError("CONFLICT", "当前招乎群已断开。")
+    return { route, names, isCurrent: () => {
+      const run = this.active.get(taskId)
+      if (!run || run.controller.signal.aborted || run.replyContext !== target.reply) return false
+      const current = this.store.mentionTarget(this.store.getTask(taskId))
+      return current?.bindingId === target.id && current.grantVersion === target.version
+    } }
+  }
+
+  /** Selection only. The completed reply or its reviewed work result owns delivery. */
+  setReplyMentions(taskId: string, refs?: string[], includeSender = false): number {
+    const target = this.mentionDestination(taskId)
+    const { task, id, version, reply } = target
+    const { candidates } = reply
+    let selected: string[] | undefined
+    const labels: string[] = []
+    try {
+      if (typeof includeSender !== "boolean" ||
+          (refs === undefined ? !includeSender : !Array.isArray(refs) || (refs.length > 0 && !validMentionRefs(refs))))
+        throw new BotError("INVALID_INPUT", "请选择有效且不重复的招乎群成员。")
+      const alreadyMentioned = this.store.im.desktopMentionRefs(task)
+      const recipients = new Set<string>()
+      for (const member of this.verifiedMembers(target, refs ?? [])) {
+        if (alreadyMentioned.has(member.ref)) continue
+        recipients.add(member.ref)
+        labels.push(...member.labels)
+      }
+      if (includeSender) {
+        const sender = reply.source && this.store.im.replySender(reply.source)?.memberRef
+        if (!sender) throw new BotError("CONFLICT", "本轮没有可核实的招乎发信人。")
+        // The authenticated event supplies the recipient. The local name, if
+        // known, is for rendering only and must never be used for addressing.
+        if (!recipients.has(sender)) {
+          const label = candidates.get(sender)?.legacyLabels ??
+            memberLabels(this.store.imGateway.groupMember(id, version, sender))
+          labels.push(...label)
+          recipients.add(sender)
+        }
+      }
+      const verified = [...recipients]
+      if (verified.length) this.checkGroupMentions(verified)
+      selected = verified
+    } finally {
+      // A failed replacement retires the previous selection. A rejected first
+      // attempt in manual mode must not suppress the original requester's receipt.
+      if (selected || !this.store.im.manualWork(id, task.workId) || this.store.im.hasReplySelection(task.id))
+        this.store.im.setReplyMentions(task, selected ?? [], selected?.length ? [...new Set(labels)] : [])
+    }
+    return selected.length
   }
 
   publishGroupMessage(taskId: string, callId: string, text: string, targetGroupId?: string, source: "app" | "zhaohu" = "app") {
     this.requireRunning()
     const run = this.active.get(taskId)
     if (!run || run.controller.signal.aborted) throw new BotError("CONFLICT", "当前群任务已结束")
-    if (source === "zhaohu") {
-      if (!targetGroupId) throw new BotError("INVALID_INPUT", "请选择交办的招乎群")
-      const receipt = this.store.handoffImGroup(taskId,callId,targetGroupId,text)
-      this.changed()
-      this.wake()
-      return receipt
-    }
+    if (source !== "app") throw new BotError("CONFLICT", "请在对应的招乎群会话中发送消息。")
     const receipt =
       targetGroupId === undefined
         ? this.store.publishGroupMessage(taskId, callId, text)
@@ -3660,7 +4077,7 @@ export class LocalBotHost {
     const budgets = bots.map(bot => {
       try {
         const endpoint = this.store.attachmentEndpoint!(bot, work, images > 0)
-        return this.store.attachmentTextBudget!(endpoint, images, userTextChars)
+        return this.store.attachmentTextBudget!(endpoint, images, userTextChars, work?.id)
       } catch {
         // Import remains usable while the model catalog is unavailable. Send checks the actual audience.
         return DEFAULT_ATTACHMENT_TOTAL_CHARS
@@ -3739,7 +4156,8 @@ export class LocalBotHost {
     if (fresh && obsolete) this.cancel(obsolete)
     this.changed()
     for (const run of this.active.values()) {
-      if (botTaskGroupId(run.task) !== input.groupId || run.controller.signal.aborted) continue
+      if (botTaskGroupId(run.task) !== input.groupId || run.controller.signal.aborted ||
+          !usesBotGroupMemberThread(run.task)) continue
       if (
         run.task.origin.kind === "notification" &&
         run.task.origin.notificationKind === "command"
@@ -3765,7 +4183,9 @@ export class LocalBotHost {
     message: string,
     key: string,
     outputFiles: string[] = [],
-    routineRequest?: { userQuote: string; schedule: BotScheduleInput }
+    routineRequest?: { userQuote: string; schedule: BotScheduleInput },
+    feedbackForTaskId?: string,
+    requireUserReview = false
   ): BotTask {
     this.requireRunning()
     if (
@@ -3773,7 +4193,9 @@ export class LocalBotHost {
       this.store.taskRootCancelled(this.store.getTask(taskId))
     )
       throw new BotError("CONFLICT", "任务已停止，不能继续交办")
-    const task = this.store.delegate(taskId, target, message, key, outputFiles, undefined, undefined, routineRequest)
+    if (feedbackForTaskId && (routineRequest || botTaskGroupId(this.store.getTask(taskId))))
+      throw new BotError("CONFLICT", "仅可补充当前私聊的协作请求")
+    const task = this.store.delegate(taskId, target, message, key, outputFiles, feedbackForTaskId, undefined, routineRequest, requireUserReview)
     this.changed()
     this.steerUserMessage(task)
     this.wake()
@@ -3785,12 +4207,31 @@ export class LocalBotHost {
     return this.store.peerHandoff(task.id)
   }
 
+  hasPendingPeerDelivery(task: BotTask): boolean {
+    return this.store.hasPendingPeerDelivery(task)
+  }
+
   recordPeerDelivery(taskId: string, files: BotDeliveredFile[], outputBindings?: Record<string, string>, forwardedOutputs?: Record<string, string>): void {
     this.requireRunning()
     const run = this.active.get(taskId)
     if (!run || run.controller.signal.aborted)
       throw new BotError("CONFLICT", "任务已停止，无法记录交付附件")
     this.store.recordPeerDelivery(taskId, files, outputBindings, forwardedOutputs)
+  }
+
+  findSchedule(id: string) {
+    return this.store.findSchedule(id)
+  }
+
+  async saveProjectSchedule(botId: string, input: BotScheduleInput, binding: BotDesktopWorkScheduleBinding) {
+    if (!binding.projectMainThreadId || binding.imConversationId)
+      throw new BotError("INVALID_INPUT", "项目例行任务缺少有效的主会话")
+    const project = this.requireProjectThread(botId, binding.projectMainThreadId)
+    // A new dedicated work inherits the project directory. Existing work keeps its own.
+    const workspace = binding.workId ? undefined : await this.resolveNewWorkspace(
+      { botId, audience: `space:${project.spaceId}` }, { kind: "project", projectId: project.projectId }
+    )
+    return this.saveSchedule(botId, input, undefined, undefined, { ...binding, workspace })
   }
 
   saveSchedule(
@@ -3852,9 +4293,12 @@ export class LocalBotHost {
     target?: CreateBotWorkInput["workspace"]): Promise<BotSchedule> {
     const task = this.workToolSource(source.taskId)
     const selected = this.skillForDispatch(task, source)
+    const current = this.store.namedSkillRequest(task)
+    if (source.namedSkill && current.requestId !== source.namedSkill.requestId)
+      throw new BotError("CONFLICT", "用户请求已更新，请按最新要求处理")
     return this.saveScopedWorkSchedule(input, {
       source, workId, explicitSkill: { name: selected.name, path: selected.path },
-      delivery: admittedWorkDelivery(this.store.namedSkillRequest(task).request, source.delivery ?? {})
+      delivery: source.delivery ?? {}
     }, target)
   }
 
@@ -3863,8 +4307,17 @@ export class LocalBotHost {
     const task = this.workToolSource(execution.source.taskId)
     if (execution.workId && target) throw new BotError("CONFLICT", "定时续办会沿用原任务的目录")
     const scope = { botId: task.botId, audience: botTaskAudience(task) }
-    const workspace = target ? await this.resolveNewWorkspace(scope, target) : undefined
+    // A fresh scheduled assignment has no current work directory to inherit.
+    const project = !execution.workId && task.spaceId && !task.workId && !task.mockSource
+      ? this.requireDesktopProjectThread(task.botId, task.threadId) : undefined
+    const request = target ?? (project ? { kind: "project" as const, projectId: project.projectId } : undefined)
+    const workspace = request ? await this.resolveNewWorkspace(scope, request) : undefined
     this.workToolSource(execution.source.taskId)
+    if (project) {
+      this.requireDesktopProjectThread(task.botId, task.threadId, project.projectId)
+      if (workspace?.kind !== "project" || workspace.projectId !== project.projectId)
+        throw new BotError("CONFLICT", "例行任务需要使用当前项目的工作目录。")
+    }
     if (workspace?.kind === "project") this.assertProjectWritable(scope, workspace.projectId)
     return this.saveSchedule(task.botId, input, undefined, task.mockSource ? task.id : undefined, { ...execution, workspace })
   }
@@ -3934,6 +4387,7 @@ export class LocalBotHost {
       })
       .filter(Number.isFinite)
     if (this.schedulePublicationRetryAt !== undefined) due.push(this.schedulePublicationRetryAt - Date.now())
+    if (this.combinedReviewAt !== undefined) due.push(this.combinedReviewAt - this.store.boardTimestamp())
     if (!due.length) return
     // A rejected queue insertion backs off; no hot retry loop at an expired deadline.
     const delay = Math.max(1000, Math.min(86_400_000, ...due))
@@ -3999,8 +4453,10 @@ export class LocalBotHost {
       !this.store.getBot(input.id).archived &&
       this.runtime.hasPendingCoordinator
     ) {
-      if (!this.recoveryReady) throw new BotError("CONFLICT", "后台状态正在恢复，请稍后再归档。")
-      if (this.runtime.hasPendingCoordinator(this.store.notificationThreadIds(input.id)))
+      const threads = this.store.notificationThreadIds(input.id)
+      if (this.recovery && !this.recovery.ready(threads, true))
+        throw new BotError("CONFLICT", "后台状态正在恢复，请稍后再归档。")
+      if (this.runtime.hasPendingCoordinator(threads))
         throw new BotError("CONFLICT", "请先处理此 Bot 的后台执行和待通知结果，再归档。")
     }
     const bot = this.store.update(input)
@@ -4021,8 +4477,10 @@ export class LocalBotHost {
     // Check the original Team owner before the durable deletion fence prevents
     // its linked conversation from consuming results or stopping background work.
     if (!this.store.getBot(id).deleting && this.runtime.hasPendingCoordinator) {
-      if (!this.recoveryReady) throw new BotError("CONFLICT", "后台状态正在恢复，请稍后再删除。")
-      if (this.runtime.hasPendingCoordinator(this.store.notificationThreadIds(id)))
+      const threads = this.store.notificationThreadIds(id)
+      if (this.recovery && !this.recovery.ready(threads, true))
+        throw new BotError("CONFLICT", "后台状态正在恢复，请稍后再删除。")
+      if (this.runtime.hasPendingCoordinator(threads))
         throw new BotError("CONFLICT", "请先处理此 Bot 的后台执行和待通知结果，再删除。")
     }
     const threads = this.store.beginDeletion(id, expectedVersion)
@@ -4275,9 +4733,9 @@ export class LocalBotHost {
     }
   }
 
-  messageReply(botId: string, messageId: string, workId?: string) {
+  messageReply(botId: string, messageId: string, workId?: string, projectMainThreadId?: string) {
     this.requireRunning()
-    return this.store.messageReply(botId, messageId, workId)
+    return this.store.messageReply(botId, messageId, workId, false, projectMainThreadId)
   }
 
   messageReactions(target: BotReactionTarget, messageIds: string[]) {
@@ -4305,9 +4763,8 @@ export class LocalBotHost {
   setBotMessageReaction(taskId: string, emoji: string, present: boolean) {
     this.workToolSource(taskId)
     const before = this.store.revision()
-    const result = this.store.setBotMessageReaction(taskId, emoji, present)
-    if (result.revision !== before)
-      this.changed({ reactionTarget: { kind: "bot", botId: this.store.getTask(taskId).botId } })
+    const { target, ...result } = this.store.setBotMessageReaction(taskId, emoji, present)
+    if (result.revision !== before) this.changed({ reactionTarget: target })
     return result
   }
 
@@ -4324,9 +4781,9 @@ export class LocalBotHost {
     return this.store.discardUnacceptedFileJob(botId, groupId, id, workId, snapshot)
   }
 
-  retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string): FileAttachment {
+  retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string, projectMainThreadId?: string): FileAttachment {
     this.requireRunning()
-    return this.store.retainInputFile(botId, attachment, snapshotPath, workId)
+    return this.store.retainInputFile(botId, attachment, snapshotPath, workId, undefined, undefined, projectMainThreadId)
   }
 
   async acceptedBrowserInputPath(
@@ -4392,10 +4849,10 @@ export class LocalBotHost {
     this.store.acceptDesktopImageInput(taskId)
     this.changed()
   }
-  cancelQueuedImageInput(botId: string, check: BotRequestCheck, workId?: string): boolean {
+  cancelQueuedImageInput(botId: string, check: BotRequestCheck, workId?: string, projectMainThreadId?: string): boolean {
     this.requireRunning()
     const before = this.store.revision()
-    const removed = this.store.cancelQueuedImageInput(botId, check, workId)
+    const removed = this.store.cancelQueuedImageInput(botId, check, workId, projectMainThreadId)
     if (before !== this.store.revision()) {
       this.changed()
       this.wake()
@@ -4464,7 +4921,11 @@ export class LocalBotHost {
       }
     }
     return input.explicitSkill
-      ? this.sendWithSelectedSkill(input, () => this.assertDesktopWorkInputControl(input))
+      ? this.sendWithSelectedSkill(input, () => {
+          this.assertDesktopWorkInputControl(input)
+          return this.send(input)
+        }, input.skillDraftFromMain && input.skillDraftSourceThreadId !== this.getBot(input.botId).threadId
+          ? input.skillDraftSourceThreadId : undefined)
       : this.send(input)
   }
 
@@ -4475,41 +4936,32 @@ export class LocalBotHost {
     if (input.skillDraftFromMain || input.skillDraftSourceThreadId !== undefined) {
       const bot = this.getBot(input.botId)
       if (!input.explicitSkill || input.skillDraftFromMain !== true ||
-          input.skillDraftSourceThreadId !== bot.threadId || work.parentThreadId !== bot.threadId ||
-          work.botId !== bot.id || work.source || work.audienceKey !== "desktop" ||
-          (work.conversation && work.conversation.state !== "bound"))
+          !input.skillDraftSourceThreadId || work.botId !== bot.id ||
+          !this.matchesSkillSource(work, input.skillDraftSourceThreadId === bot.threadId ? undefined : input.skillDraftSourceThreadId))
         throw new BotError("CONFLICT", "技能草稿的主对话来源或任务目标已变化，请在原主对话重新选择。")
       return
     }
+    const blocked = botWorkInputBlockedReason(work)
+    if (blocked) throw new BotError("CONFLICT", blocked)
     if (work.source || !isLocalBotWork(work)) return
-    if (work.userControl?.stopping)
-      throw new BotError("CONFLICT", "正在停止原任务，草稿已保留。")
-    if (!input.supplementRunId && (work.boardStatus === "in_review" ||
-        (work.boardStatus === "blocked" && work.blockedInfo?.kind === "user_input"))) return
-    if (!work.userControl)
-      throw new BotError("CONFLICT", "此任务由 Bot 管理，请先获取控制权，或在主 Bot 对话补充要求。草稿已保留。")
     if (input.supplementRunId)
       throw new BotError("CONFLICT", "这条补充来自旧版输入框，草稿已保留。请核对后重新发送。")
   }
 
-  private async sendWithSelectedSkill(input: SendBotMessageInput, beforeSend: () => void): Promise<BotTask> {
+  private async sendWithSelectedSkill(input: SendBotMessageInput, enqueue: () => BotTask, projectMainThreadId?: string): Promise<BotTask> {
     this.requireRunning()
     if (!input.explicitSkill) throw new BotError("INVALID_INPUT", "请选择技能")
     if (input.inputFileIds?.length) {
-      const files = this.store.desktopInputFiles(input.botId, input.inputFileIds, input.skillDraftFromMain ? undefined : input.workId)
+      const files = this.store.desktopInputFiles(input.botId, input.inputFileIds, input.skillDraftFromMain ? undefined : input.workId, undefined, projectMainThreadId)
       if (input.attachmentSubmission?.parts) assertBotParts(input.attachmentSubmission, files, input.message)
       else if (retainedInputFileIds(files, input.message).length !== files.length)
         throw new BotError("INVALID_INPUT", "技能草稿附件与保留版本不一致，请重新选择")
       await verifyInputFiles(files, AbortSignal.timeout(30_000))
     }
-    beforeSend()
-    return this.send(input)
+    return enqueue()
   }
 
   private steerUserMessage(task: BotTask): void {
-    // Automatic results wait for the conversation lease. Never inject or yield
-    // the active user turn, even when its runtime is ready to accept steer.
-    if (task.origin.kind === "work_result" || botFrozenScope(task) || (task.origin.kind === "group" && task.origin.groupInputFiles)) return
     if (task.state === "queued" && task.origin.kind === "user" && !task.workId && !task.mockSource) {
       const introduction = [...this.active.values()].find(({ task: activeTask }) =>
         activeTask.origin.kind === "introduction" &&
@@ -4526,18 +4978,10 @@ export class LocalBotHost {
         )
       )) return
     }
+    // An accepted attachment may dismiss the greeting but still needs its own
+    // turn for permissions and model routing. Never inject it into an active run.
+    if (task.origin.kind === "work_result" || botFrozenScope(task) || (task.origin.kind === "group" && task.origin.groupInputFiles)) return
     if (task.origin.kind === "user" && task.origin.explicitSkill && !task.workId) return
-    const controlToken = task.workId ? this.store.workDispatchToken(task.id) : "bot"
-    if (controlToken === null) return
-    const stillAllowed = () => {
-      if (!task.workId) return true
-      if (this.store.workDispatchToken(task.id) !== controlToken) return false
-      // Each IM event has its own permit. A follow-up cannot borrow the first event's lease.
-      if (task.mockSource?.transport === "im") {
-        try { this.mockExecution(task) } catch { return false }
-      }
-      return true
-    }
     const peerFeedback = task.origin.kind === "bot" && Boolean(task.origin.feedbackForTaskId)
     if (
       task.state !== "queued" ||
@@ -4545,6 +4989,18 @@ export class LocalBotHost {
         !(task.origin.kind === "work" && botTaskAcceptsUserInput(task)) && !isImWorkReply(task))
     )
       return
+    const family = botTaskWorkFamily(task)
+    const controlToken = family ? this.store.workDispatchToken(task.id) : "bot"
+    if (controlToken === null) return
+    const stillAllowed = () => {
+      if (!family) return true
+      if (this.store.workDispatchToken(task.id) !== controlToken) return false
+      // Each IM event has its own permit. A follow-up cannot borrow the first event's lease.
+      if (task.mockSource?.transport === "im") {
+        try { this.mockExecution(task) } catch { return false }
+      }
+      return true
+    }
     const groupId = task.origin.kind === "group" ? task.origin.groupId : undefined
     // Forwarded context must not dismiss a background receipt's question or
     // preempt its model turn. It stays in the existing queue until lease release.
@@ -4604,6 +5060,7 @@ export class LocalBotHost {
         if (!stillAllowed()) return false
         if (this.store.getTask(task.id).state !== "queued") return false
         if (!this.store.injectIntoRun(task.id, run.task.id)) return false
+        if (isImGroupReplyInput(task)) run.replyContext = { source: task.mockSource, candidates: new Map() }
         if (run.task.workId && (task.origin.kind === "user" || task.origin.kind === "work")) {
           run.boardOutcome = run.updateNote = run.boardComment = undefined
         }
@@ -4751,6 +5208,21 @@ export class LocalBotHost {
     }
   }
 
+  private abortActiveRun(taskId: string): void {
+    const active = this.active.get(taskId)
+    if (!active || active.controller.signal.aborted) return
+    // Persist the notification's Stop decision before cleanup, without
+    // claiming its tools have already stopped. Restart must not retry it.
+    try {
+      this.store.stopRunCommands(active.task.threadId, [...active.launchedCommands])
+      if (active.task.origin.kind === "notification" && ["workflow", "coordinator"].includes(active.task.origin.notificationKind))
+        this.recordNotificationTerminal(active.task.id, { outcome: "error", code: "cancelled" })
+    } finally {
+      if (active.task.workId) this.store.recordWorkModelBoundary(active.task.id, undefined, [])
+      active.controller.abort()
+    }
+  }
+
   private cancelSingleTask(taskId: string, notifyQueuedCaller = true): void {
     if (this.commandCancellations.has(taskId)) return
     const task = this.store.getTask(taskId)
@@ -4759,18 +5231,8 @@ export class LocalBotHost {
     const active =
       this.active.get(taskId) ?? [...this.active.values()].find((run) => run.steered.has(taskId))
     this.cancelWorkflows(this.store.suppressTaskWorkflows(active?.task.id ?? taskId))
-    if (active) {
-      // Persist the notification's Stop decision before cleanup, without
-      // claiming its tools have already stopped. Restart must not retry it.
-      try {
-        this.store.stopRunCommands(task.threadId, [...active.launchedCommands])
-        if (active.task.origin.kind === "notification" && ["workflow", "coordinator"].includes(active.task.origin.notificationKind))
-          this.recordNotificationTerminal(active.task.id, { outcome: "error", code: "cancelled" })
-      } finally {
-        if (active.task.workId) this.store.recordWorkModelBoundary(active.task.id, undefined, [])
-        active.controller.abort()
-      }
-    } else if (task.state === "queued") {
+    if (active) this.abortActiveRun(active.task.id)
+    else if (task.state === "queued") {
       const commands = this.store.continuationCommandIds(task.id, true)
       if (commands.length && this.runtime.cancelCommands) {
         // Keep the source pending and excluded from dispatch until physical cleanup and its receipt settle.
@@ -4804,7 +5266,7 @@ export class LocalBotHost {
         this.commandCancellations.set(task.id, { threadId: task.threadId, done })
         return
       }
-      if ((task.origin.kind === "work_result" && task.origin.review?.phase === "review") ||
+      if ((task.origin.kind === "work_result" && (task.origin.review?.phase === "review" || task.origin.review?.phase === "confirm")) ||
           this.store.taskCheckpoint(taskId) || task.mockSource?.transport === "im" ||
           (notifyQueuedCaller && ((task.origin.kind === "bot" && (task.origin.expectsReply || task.origin.upstreamTaskId)) ||
           (task.origin.kind === "notification" && task.origin.notificationKind === "workflow"))))
@@ -4875,10 +5337,12 @@ export class LocalBotHost {
       const work = this.getWork(botId, workId)
       // The button was shown using an idle foreground snapshot. Never stop a
       // reply that was accepted before that click reached the Host.
-      if (!work.userControl || work.userControl.stopping ||
+      if (!isLocalBotWork(work) || (work.source && work.source.transport !== "im") || work.userControl?.stopping ||
           [...this.active.values()].some(({ task }) => task.threadId === work.threadId) ||
           this.store.pendingWorkFamily(botId, workId, true).some(task =>
-            task.workId === workId && task.threadId === work.threadId && task.origin.kind === "user"))
+            task.workId === workId && task.threadId === work.threadId &&
+            (task.origin.kind === "user" || task.origin.kind === "mock" ||
+              (task.origin.kind === "work" && task.origin.dispatch === "follow_up" && !this.store.taskCheckpoint(task.id)))))
         throw new BotError("CONFLICT", "任务状态已变化，请根据当前状态重试")
     }
     this.stopConversationRuns(botId, groupId, workId, "conversation")
@@ -4909,7 +5373,7 @@ export class LocalBotHost {
     const threadId = workId
       ? this.getWork(botId, workId).threadId
       : groupId
-        ? `group-${groupId}-${botId}`
+        ? botGroupMemberThread(groupId, botId)
         : bot.threadId
     if (workId && scope === "conversation") this.store.stopWorkConversationReview(botId, workId)
     // Read the inbox now, rather than a possibly stale renderer snapshot.
@@ -4917,16 +5381,28 @@ export class LocalBotHost {
     const pending = workId
       ? this.store.pendingWorkFamily(botId, workId, scope === "conversation")
       : this.store.pendingConversationTasks(botId, groupId)
-    const peers = this.store.stopConversationPeers(botId, threadId)
-    const workflowCleanup = this.cancelWorkflows([
+    const result = this.stopThreadRuns(botId, threadId, pending, groupId, workId)
+    if (revision !== this.store.revision()) {
+      this.changed()
+      this.wake()
+    }
+    return result
+  }
+
+  private stopThreadRuns(botId: string, threadId: string, pending: BotTask[], groupId?: string, workId?: string) {
+    // Capture every launcher before suppressing pending receipts or retiring peer branches.
+    const threads = groupId ? this.store.groupMemberThreads(groupId, botId, pending) : [threadId]
+    const peers = this.store.stopConversationPeers(botId, threadId, groupId)
+    const workflows = [
       ...peers.workflows,
-      ...this.store.suppressConversationWorkflows(threadId, workId)
-    ])
+      ...threads.flatMap(id => this.store.suppressConversationWorkflows(id, workId))
+    ]
+    const workflowCleanup = this.cancelWorkflows(workflows)
     for (const task of pending) this.cancelSingleTask(task.id, !workId)
     // The stopped branch reports once through its owner, not each unstarted descendant.
     for (const task of peers.tasks) this.cancelSingleTask(task.id, false)
-    this.store.suppressCommands(threadId)
-    const cleanup = [Promise.resolve(this.runtime.cancelBackground?.(threadId))]
+    for (const id of threads) this.store.suppressCommands(id)
+    const cleanup = threads.map(id => Promise.resolve(this.runtime.cancelBackground?.(id)))
     if (workflowCleanup) cleanup.push(workflowCleanup)
     const commandIds = [...new Set([
       ...peers.commandIds,
@@ -4934,11 +5410,12 @@ export class LocalBotHost {
     ])]
     if (commandIds.length) cleanup.push(Promise.resolve(this.runtime.cancelBackgroundCommands?.(commandIds)))
     for (const job of cleanup) void job.catch(this.reportError)
-    if (revision !== this.store.revision()) {
-      this.changed()
-      this.wake()
+    const affectedTasks = [...pending, ...peers.tasks]
+    return {
+      cleanup,
+      taskIds: new Set(affectedTasks.map(task => task.id)),
+      affectedThreads: new Set([...threads, ...affectedTasks.map(task => task.threadId), ...workflows.map(run => run.threadId)])
     }
-    return { cleanup, taskIds: new Set([...pending, ...peers.tasks].map(task => task.id)) }
   }
 
   hasActiveRuns(): boolean {
@@ -4964,16 +5441,24 @@ export class LocalBotHost {
   retireWorkflow(run: WorkflowRunReference): void {
     this.store.retireWorkflow(run)
     this.changed()
+    // A peer's durable acknowledgement can release a handoff on its owner's thread.
+    this.wake()
   }
 
-  refreshWorkflows(threadId: string): Promise<void> {
+  refreshWorkflows(threadId: string, options?: { startup: boolean }): Promise<void> {
+    const pending = this.reconcileWorkflowThread(threadId)
+    // A failed refresh cannot release startup's thread fence. Live broadcasts are best effort.
+    return options?.startup ? pending : pending.catch(this.reportError)
+  }
+
+  private reconcileWorkflowThread(threadId: string): Promise<void> {
     const existing = this.workflowRefresh.get(threadId)
     if (existing) return existing
     if (this.stopping || !this.runtime.reconcileWorkflows) return Promise.resolve()
     const refs = this.store.workflowReferences(threadId)
     if (!refs.length) return Promise.resolve()
     const pending = Promise.resolve().then(() => this.runtime.reconcileWorkflows!(refs))
-      .catch(this.reportError).finally(() => { this.workflowRefresh.delete(threadId) })
+      .finally(() => { this.workflowRefresh.delete(threadId) })
     this.workflowRefresh.set(threadId, pending)
     return pending
   }
@@ -5022,16 +5507,22 @@ export class LocalBotHost {
     ) {
       this.lastHistoryMaintenance = Date.now()
       try {
-        this.store.pruneTaskHistory()
+        this.store.pruneTaskHistory(this.runtime.scheduledFeatureOperationIds?.())
       } catch (error) {
         // Optional housekeeping failure must not turn a valid task into a failed run.
         this.reportError(error)
       }
     }
-    if (this.store.flushReplies()) this.wake()
+    let nextReview: number | undefined
+    const wakeAt = (at: number) => { nextReview = Math.min(nextReview ?? at, at) }
+    if (this.store.flushReplies(wakeAt)) this.wake()
     this.store.advanceGroupDiscussions()
     // Retiring stale group posts can free capacity without dispatching a task.
-    if (this.store.hasPendingCommandNotifications() && this.store.flushReplies()) this.wake()
+    if (this.store.hasPendingCommandNotifications() && this.store.flushReplies(wakeAt)) this.wake()
+    if (nextReview !== this.combinedReviewAt) {
+      this.combinedReviewAt = nextReview
+      this.armSchedules()
+    }
     this.finishWorkControlHandoffs()
     for (const run of this.active.values()) {
       const { task, controller } = run
@@ -5076,6 +5567,11 @@ export class LocalBotHost {
       if (!this.store.groupPeerCanRun(task)) {
         // Retain the assignment while keeping its content out of a private or replaced thread.
         this.store.transition(task.id, "cancelled", "原群协作连接已变化，请在原任务中查看。")
+        this.changed()
+        continue
+      }
+      if (!this.store.canStartPeerRepair(task)) {
+        this.store.transition(task.id, "cancelled", "原任务已变化，已跳过本次补修。")
         this.changed()
         continue
       }
@@ -5252,6 +5748,8 @@ export class LocalBotHost {
     let finalText: string | undefined
     let files: BotDeliveredFile[] | undefined
     let dispatchAcknowledged = false
+    let peerDelivery: PeerWorkDelivery | undefined
+    let collaborationExecution: CollaborationExecution | undefined
     let explicitGroupMessages = false
     let publicContribution = false
     let waitingCount = 0
@@ -5292,6 +5790,8 @@ export class LocalBotHost {
         reason = result.error ?? null
         finalText = result.result
         dispatchAcknowledged = result.dispatchAcknowledged === true
+        peerDelivery = result.peerDelivery
+        collaborationExecution = result.collaborationExecution
         files = result.files
         explicitGroupMessages = result.explicitGroupMessages === true
         publicContribution = result.publicContribution === true
@@ -5306,8 +5806,10 @@ export class LocalBotHost {
         await nextTurn
         nextTurn = this.settlementYield()
       }
-      const parked = this.stopping && controller.signal.aborted && task.workId &&
-        this.store.requeueRestartableWork(task.id)
+      const parked = controller.signal.aborted && task.workId && (
+        (this.stopping && this.store.requeueRestartableWork(task.id)) ||
+        (this.active.get(task.id)?.keepDesktopQuestion && this.store.parkDesktopQuestion(task.workId, task.id))
+      )
       if (controller.signal.aborted) {
         deferredCheckpoint = undefined
         state = this.stopping ? "interrupted" : "cancelled"
@@ -5335,6 +5837,17 @@ export class LocalBotHost {
         }
       }
       try {
+        let promoted = false
+        if (!parked && state === "completed" && collaborationExecution && !controller.signal.aborted) {
+          try {
+            this.store.promoteCollaboration(task.id, collaborationExecution)
+            promoted = true // The executor still owes the original reply.
+          } catch (error) {
+            state = "failed"
+            reason = error instanceof Error ? error.message : "协作转入独立执行失败"
+            finalText = undefined
+          }
+        }
         // These messages were consumed by this exact graph, not separate queued runs.
         // Unconsumed messages stay queued and run normally after the lease releases.
         const retrying = retryPublication && !controller.signal.aborted &&
@@ -5342,7 +5855,7 @@ export class LocalBotHost {
         let quietBoardCheck = false
         if (deferredCheckpoint)
           this.store.deferTask(task.id, deferredCheckpoint, deferredFiles, consumedCommandIds)
-        else if (!retrying && !parked) {
+        else if (!retrying && !parked && !promoted) {
           const run = this.active.get(task.id)
           const boardOutcome = run?.boardOutcome
           const verification = state === "completed" && boardOutcome?.status === "complete_request"
@@ -5380,6 +5893,7 @@ export class LocalBotHost {
             dispatchAcknowledged,
             {
               quietCheck: quietBoardCheck,
+              peerDelivery, accepted: run?.acceptedSubmissions,
               settle: source => this.boardLifecycle.settle(source, state, this.store.boardTimestamp(), boardOutcome, {
                 attachments: run?.boardFiles,
                 updateNote: run?.boardComment ? undefined : run?.updateNote,
@@ -5393,7 +5907,7 @@ export class LocalBotHost {
         }
         try {
           const acknowledgementOnly = state === "completed" && dispatchAcknowledged && !files?.length && !publicContribution
-          if (!parked && !deferredCheckpoint && !quietBoardCheck && !acknowledgementOnly &&
+          if (!parked && !promoted && !deferredCheckpoint && !quietBoardCheck && !acknowledgementOnly &&
               !(task.origin.kind === "work_result" && task.origin.review) &&
               !(task.workId && this.store.workResultReviewActiveForExecution(task.id))) {
             if (publicContribution) this.runtime.onSettled?.(task, state, finalText, files, true)
@@ -5415,6 +5929,7 @@ export class LocalBotHost {
 
   private releaseRun(task: BotTask, lease: BotRunLease): void {
     this.active.delete(task.id)
+    this.featureTurns.stops.delete(task.id)
     try {
       lease.release()
     } catch (error) {
@@ -5540,7 +6055,7 @@ export class LocalBotHost {
           [...this.commandCancellations.values()].map((run) => run.done),
           [...this.workflowCleanup],
           [...this.workflowRefresh.values()],
-          [this.recovery],
+          this.recovery ? [this.recovery.drain()] : [],
           this.mockDelivering ? [this.mockDelivering] : [],
           backgroundStops.map((stop) => Promise.resolve(stop))
         )

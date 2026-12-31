@@ -224,6 +224,7 @@ export interface SubagentTranscriptBlobExportResult {
 
 // Stream events from agent
 export type StreamEvent =
+  | import("../types").IPCStreamEvent
   | { type: "message"; message: Message }
   | { type: "tool_call"; toolCall: ToolCall }
   | { type: "tool_result"; toolResult: ToolResult }
@@ -681,6 +682,8 @@ export interface ScheduledTask {
   prompt: string
   taskType: ScheduledTaskType // "action" = agent 执行操作, "reminder" = 暖心提醒
   modelId: string | null
+  /** Older schedules lack provenance and retain the global routing policy. */
+  modelSource?: "user" | "conversation"
   workDir: string | null
   imDeliveryContext: ScheduledTaskImDeliveryContext | null
   frequency: ScheduledTaskFrequency
@@ -703,6 +706,7 @@ export interface ScheduledTaskUpsert {
   prompt: string
   taskType?: ScheduledTaskType
   modelId: string | null
+  modelSource?: ScheduledTask["modelSource"]
   workDir: string | null
   imDeliveryContext?: ScheduledTaskImDeliveryContext | null
   frequency: ScheduledTaskFrequency
@@ -755,6 +759,7 @@ export interface BuiltinRobotFeatureBindingStatus {
 
 export interface BuiltinRobotThreadGrantStatus {
   kind: "thread"
+  subjectKind?: "design"
   grantId: string
   threadId: string
   title: string
@@ -782,6 +787,7 @@ export interface BuiltinRobotRemoteAccessOverview {
   routeAvailable: boolean
   routeReason: string | null
   activeRoute: BuiltinRobotRouteStatus | null
+  designConversations?: Array<{ id: string; workspacePath: string; title: string }>
   threadGrants: BuiltinRobotThreadGrantStatus[]
   featureGrants: BuiltinRobotFeatureGrantStatus[]
 }
@@ -1265,13 +1271,16 @@ export interface UserInputRequest {
   requestId: string
   threadId: string
   /** A host-created, desktop-only choice bound to one Bot conversation operation. */
-  kind?: "bot_conversation_action" | "bot_result_confirmation"
+  kind?: "bot_conversation_action" | "bot_result_confirmation" | "design_skill_question"
   questions: UserInputQuestion[]
   autoResolutionMs?: number
   createdAt: string
+  designBinding?: { sessionId: string; runId: string; windowId: number }
 }
 
 export type UserInputAnswer =
+  /** A blank field in a submitted question card. A wholly skipped request uses ignored. */
+  | { type: "skipped"; questionId: string }
   | {
       type: "options"
       questionId: string
@@ -1296,6 +1305,7 @@ export interface UserInputResponse {
   answers: Record<string, UserInputAnswer>
   submittedAt?: string
   ignored?: boolean
+  designBinding?: { sessionId: string; runId: string; windowId: number }
 }
 
 /**
@@ -1334,6 +1344,7 @@ export interface SkillMetadata {
   compatibility?: string | null
   metadata?: Record<string, string>
   allowedTools?: string[]
+  capabilities?: import("../shared/design-skill-capabilities").DesignSkillCapabilities
 }
 
 export type SkillPluginCatalogKind = "skills" | "plugins" | "disabled"

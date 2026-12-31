@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto"
-import { lstat, mkdir, realpath, rename, rm, open } from "node:fs/promises"
-import { basename, join } from "node:path"
+import { realpath } from "node:fs/promises"
+import { basename } from "node:path"
 import type { BrowserContext, Page, Locator, Dialog, Download } from "playwright"
-import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
+import { AsyncKeyedLock, AsyncKeyedLockCapacityError } from "../ipc/async-keyed-lock"
 import {
   BotError,
   botGroupBrowserScope,
@@ -10,10 +10,20 @@ import {
   type BotBrowserPreviewMode,
   type BotBrowserState
 } from "../../shared/bots/contracts"
-import { resolveBotWorkspaceFile } from "./workspace-file"
-import type { BotBrowserEngine } from "./browser-engine"
+import type { BOT_BROWSER_ACTIONS } from "../agent/bot-tool-admission"
+import { waitForAbort } from "../utils/wait-for-abort"
+import { BOT_PAGE_CREATION_TIMEOUT_MS, BOT_SCREENSHOT_TIMEOUT_MS, type BotBrowserEngine } from "./browser-engine"
+import {
+  prepareBrowserUpload,
+  publishBrowserScreenshot,
+  saveBrowserDownload,
+  type BrowserFileAccess,
+  type BrowserScreenshot,
+  type BrowserUpload,
+  type BotBrowserFileLock
+} from "./browser-files"
 import { browserResources } from "../browser/core/browser-resources"
-import { OwnedPageAutomation } from "../browser/automation/owned-page"
+import { OwnedPageAutomation, PageChangedDuringObservation } from "../browser/automation/owned-page"
 import { closeReadOnlyBrowserPage, isReadOnlyBrowserPage, restorableBrowserUrl, type WorkBrowserTab, type WorkBrowserTabStorage } from "./browser-page-release"
 
 export type BotBrowserRole =
@@ -26,27 +36,7 @@ export type BotBrowserRole =
   | "tab"
   | "menuitem"
 export interface BotBrowserAction {
-  action:
-    | "observe"
-    | "navigate"
-    | "click"
-    | "fill"
-    | "press"
-    | "scroll"
-    | "screenshot"
-    | "close"
-    | "upload"
-    | "dialog"
-    | "request_help"
-    | "hover"
-    | "drag"
-    | "select"
-    | "fill_form"
-    | "wait"
-    | "evaluate"
-    | "read_page"
-    | "read_wps_document"
-    | "back"
+  action: (typeof BOT_BROWSER_ACTIONS)[number]
   textOffset?: number
   maxTextChars?: number
   pageId?: string
@@ -87,6 +77,7 @@ interface OwnedPage {
   automation: OwnedPageAutomation
   viewed?: boolean
   dialog?: Dialog
+  alerts: string[]
   pendingInput?: Promise<void>
   keepOpen?: boolean
   clicked?: boolean
@@ -97,8 +88,16 @@ interface OwnedPage {
   previewUntil?: number
   documentVersion: number
   frameRevision: number
+  revoked?: boolean
+  withFiles?: BotBrowserFileLock
+  uploads?: Set<BrowserUpload>
   activeDownloads: number
   downloads: Array<{ file: string; state: "saving" | "saved" | "failed" }>
+}
+
+interface RevokedPage {
+  timer?: ReturnType<typeof setTimeout>
+  closing?: PromiseWithResolvers<void>
 }
 
 interface DeliveredPages {
@@ -115,8 +114,10 @@ interface DeliveredPages {
 
 const MAX_OPEN_PAGES_PER_SCOPE = 6
 const MAX_OPEN_BOT_PAGES = 24
+const MAX_ACTION_WAITERS = 16
+const REVOKED_PAGE_CLOSE_TIMEOUT_MS = 5_000
 
-export type BotBrowserFileLock = (operation: () => Promise<string>) => Promise<string>
+export type { BotBrowserFileLock } from "./browser-files"
 export interface BotBrowserHelp {
   generation: number
   instruction: string
@@ -137,30 +138,44 @@ export class BotBrowserActionError extends Error {
 
 /** Dedicated profile and exact Page ownership. No shared workbench CDP target discovery. */
 export class BotBrowserService {
-  private readonly lock = new AsyncKeyedLock({
-    maxWaitersPerKey: 16,
-    maxWaitersTotal: 16,
-    label: "Bot browser"
-  })
+  private readonly lock = new AsyncKeyedLock()
   private readonly retiredBots = new Set<string>()
   private readonly retiredGroups = new Set<string>()
   private readonly pages = new Map<string, OwnedPage>()
+  // Revoked native pages count toward the global limit but cannot be selected.
+  private readonly revokedPages = new Map<OwnedPage, RevokedPage>()
   private lastPageOrder = 0
   private frameRevision = 0
   private tabCache?: { scope: string; tabs: WorkBrowserTab[] }
   private readonly delivered = new Map<string, DeliveredPages>()
-  private starting: Promise<BrowserContext> | undefined
-  private creating: Promise<OwnedPage> | undefined
+  private starting?: { context: Promise<BrowserContext>; controller: AbortController }
+  private readonly opening = new Map<AbortController, string>()
+  // Engines with external tabs need to distinguish their native page events from ours.
+  private readonly unconfirmed = new Set<Promise<Page>>()
+  private readonly created = new WeakSet<Page>()
   private context: BrowserContext | undefined
   private engine: BotBrowserEngine | undefined
   private human: {
     botId: string
     pageId?: string
     status: "requesting" | "active"
-    instruction?: string
     generation: number
-    helpSkipped?: boolean
+    visiblePages: Set<Page>
+    controller: AbortController
+    revoked?: boolean
+    help?: {
+      /** The original target stays fixed even when the user switches tabs. */
+      pageId: string
+      instruction: string
+      /** Only a lease created by request_help belongs to its waiting callers. */
+      waiters?: number
+      skipped?: boolean
+    }
   } | null = null
+  private readonly requesting = new Map<string, NonNullable<BotBrowserService["human"]>>()
+  private handoff(scope: string) {
+    return this.human?.botId === scope ? this.human : this.requesting.get(scope)
+  }
   private generation = 0
   private readonly scopeGenerations = new Map<string, number>()
 
@@ -172,12 +187,17 @@ export class BotBrowserService {
     }
     return generation
   }
-  private withScopeLock<T>(botId: string, operation: () => Promise<T>): Promise<T> {
+  // Apply backpressure to callers of the same resource. Cleanup and control
+  // transitions join the same FIFO even when all ordinary wait slots are full.
+  private withScopeLock<T>(botId: string, operation: () => Promise<T>, signal?: AbortSignal, lifecycle = false): Promise<T> {
+    const key = `scope:${botId}`
+    if (!lifecycle && this.lock.waitingCountForKey(key) >= MAX_ACTION_WAITERS)
+      return Promise.reject(new AsyncKeyedLockCapacityError(key, "key", "Bot browser"))
     // Include scopes whose first page is still being created in deletion barriers.
     this.scopeGeneration(botId)
     this.cancelIdleRelease()
     this.activeOperations++
-    return this.lock.withKey(`scope:${botId}`, operation).finally(() => {
+    return this.lock.withKey(key, operation, signal).finally(() => {
       this.activeOperations--
       this.scheduleIdleRelease()
     })
@@ -187,10 +207,27 @@ export class BotBrowserService {
   private releasing?: Promise<void>
   private activeOperations = 0
   private readonly returned = new Set<() => void>()
-  private readonly downloads = new Map<Download, Promise<void>>()
+  private readonly downloads = new Map<Download, { scope: string; controller: AbortController; done: Promise<void> }>()
+  private readonly uploadCleanup = new Set<Promise<void>>()
+
+  private releasePageResources(entry: OwnedPage): void {
+    const revoked = this.revokedPages.get(entry)
+    if (revoked) {
+      clearTimeout(revoked.timer)
+      this.revokedPages.delete(entry)
+      revoked.closing?.resolve()
+    }
+    if (!entry.uploads) return
+    for (const file of entry.uploads) {
+      const cleanup = file.release()
+      this.uploadCleanup.add(cleanup)
+      void cleanup.finally(() => this.uploadCleanup.delete(cleanup))
+    }
+    entry.uploads.clear()
+  }
   constructor(
     private readonly startEngine: () => Promise<BotBrowserEngine>,
-    private readonly workspace?: (botId: string) => string,
+    private readonly workspace?: (botId: string) => string | Promise<string>,
     private readonly personalAudience?: (viewer: string, scope: string) => boolean,
     private readonly idleTimeoutMs = 30_000,
     private readonly deliveryGraceMs = 5 * 60_000,
@@ -231,7 +268,7 @@ export class BotBrowserService {
     onDelivered?: (start: () => void) => () => void): void {
     if (this.stopping || !scope.startsWith("work-") || this.delivered.get(scope)?.publicationId === publicationId) return
     this.forgetDelivery(scope)
-    if (this.human?.botId === scope) return
+    if (this.handoff(scope)) return
     const pages = [...this.pages.values()].filter(entry => entry.botId === scope && !entry.keepOpen && !entry.clicked && !entry.page.isClosed())
     if (!pages.length) return
     const delivery: DeliveredPages = { publicationId, pages, eligible }
@@ -273,7 +310,7 @@ export class BotBrowserService {
 
   private async releaseDeliveredPages(scope: string, delivery: DeliveredPages, snapshotOnly = false): Promise<void> {
     await this.withScopeLock(scope, async () => {
-      const current = () => this.delivered.get(scope) === delivery && this.human?.botId !== scope && (snapshotOnly || !this.stopping)
+      const current = () => this.delivered.get(scope) === delivery && !this.handoff(scope) && (snapshotOnly || !this.stopping)
       const open = (entry: OwnedPage) => this.pages.get(entry.id) === entry && !entry.keepOpen && !entry.clicked && !entry.page.isClosed()
       if (!current()) return
       const temporarilyBusy = (entry: OwnedPage) => entry.activeDownloads > 0 || (entry.previewUntil ?? 0) > Date.now()
@@ -326,7 +363,7 @@ export class BotBrowserService {
         delivery.waitingForDownload = delivery.pages.some(entry => entry.activeDownloads > 0)
       }
       await Promise.allSettled(closing)
-    })
+    }, undefined, true)
   }
 
   private cancelIdleRelease(): void {
@@ -335,7 +372,7 @@ export class BotBrowserService {
   }
 
   private isIdle(): boolean {
-    return !!this.engine && !this.stopping && !this.starting && !this.creating &&
+    return !!this.engine && !this.stopping && !this.starting && !this.opening.size &&
       !this.activeOperations && !this.pages.size && !this.downloads.size && !this.human
   }
 
@@ -358,25 +395,35 @@ export class BotBrowserService {
     if (!engine) return this.releasing ?? Promise.resolve()
     this.engine = undefined
     this.context = undefined
+    this.unconfirmed.clear()
     const release = Promise.resolve().then(() => engine.close()).finally(() => {
+      for (const entry of this.revokedPages.keys()) this.releasePageResources(entry)
       if (this.releasing === release) this.releasing = undefined
     })
     this.releasing = release
     return release
   }
 
-  private async start(): Promise<BrowserContext> {
+  private async start(signal: AbortSignal): Promise<BrowserContext> {
     this.cancelIdleRelease()
-    if (this.releasing) await this.releasing
+    if (this.releasing) await waitForAbort(this.releasing, signal)
+    signal.throwIfAborted()
     if (this.stopping) throw new BotError("STOPPING", "浏览器正在退出")
     if (this.context) return this.context
-    if (this.starting) return this.starting
-    const pending = (async () => {
-      const engine = await this.startEngine(),
-        context = engine.context
-      if (this.stopping) {
-        await engine.close()
-        throw new BotError("STOPPING", "浏览器正在退出")
+    if (this.starting && !this.starting.controller.signal.aborted) return waitForAbort(this.starting.context, signal)
+    // The native singleton outlives individual waiters. Even with no remaining
+    // waiters, keep a launch joinable until its deadline, then rely on idle
+    // release for an engine that started successfully without opening a page.
+    const controller = new AbortController()
+    const expiry = setTimeout(() => controller.abort(new BotError("CONFLICT", "浏览器启动超时")), BOT_PAGE_CREATION_TIMEOUT_MS)
+    const pending = Promise.resolve().then(() => {
+      controller.signal.throwIfAborted()
+      return this.startEngine()
+    }).then(engine => {
+      const context = engine.context
+      if (this.stopping || controller.signal.aborted) {
+        if (this.engine !== engine) void engine.close().catch(() => {})
+        throw new BotError("CONFLICT", "浏览器启动已取消")
       }
       this.engine = engine
       this.context = context
@@ -384,12 +431,13 @@ export class BotBrowserService {
         if (this.context !== context) return
         const entry = [...this.pages.values()].find((candidate) => candidate.page === page)
         const claim = this.human
+        if (claim?.generation === generation) claim.visiblePages.delete(page)
         if (
           !entry ||
           !claim ||
           claim.botId !== entry.botId ||
           claim.generation !== generation ||
-          claim.instruction
+          claim.help
         )
           return
         const release = () => {
@@ -399,7 +447,7 @@ export class BotBrowserService {
             this.human === claim &&
             claim.status === "active" &&
             claim.pageId === entry.id &&
-            !claim.instruction
+            !claim.help
           )
             void this.giveBack(entry.botId, generation).catch(() => {})
         }
@@ -440,42 +488,44 @@ export class BotBrowserService {
         this.cancelIdleRelease()
         void this.releaseEngine().catch(() => {})
         for (const scope of this.delivered.keys()) this.forgetDelivery(scope)
+        for (const entry of this.pages.values()) this.releasePageResources(entry)
         this.pages.clear()
         this.human = null
+        this.cancelOpenings(() => true)
         this.generation++
         this.scopeGenerations.clear()
         for (const wake of this.returned) wake()
       })
       context.on("page", (page) => {
-        // Manually opened tabs have no opener; they belong to the current human lease.
-        void page
-          .opener()
-          .then(async (opener) => {
-            if (engine.isContentPage && !(await engine.isContentPage(page))) return
-            // Parent-created targets register their exact owner before the human-tab fallback.
-            if (!opener) await this.creating?.catch(() => undefined)
-            if (this.context !== context) return
-            if ([...this.pages.values()].some((item) => item.page === page)) return
-            const owner = opener
-              ? [...this.pages.values()].find((item) => item.page === opener)?.botId
-              : this.human?.botId
-            if (owner && !page.isClosed()) this.register(owner, page)
-            else if (opener) await page.close().catch(() => {})
-          })
-          .catch(() => {})
+        // Capture the lease and all possible creators at event time, before opener()
+        // yields. A slow response must never donate a page to a later human lease.
+        const claim = this.human
+        const possibleCreators = claim && !engine.managesNewTabs ? [...this.unconfirmed] : []
+        void page.opener().then(async opener => {
+          if (!opener && (!claim || engine.managesNewTabs)) return
+          if (engine.isContentPage && !(await engine.isContentPage(page))) return
+          if (!opener && possibleCreators.length) await Promise.all(possibleCreators)
+          if (this.context !== context || page.isClosed() || this.created.has(page) ||
+              [...this.pages.values()].some(item => item.page === page)) return
+          const owner = opener
+            ? [...this.pages.values()].find(item => item.page === opener && !item.revoked)?.botId
+            : this.human === claim ? claim?.botId : undefined
+          if (owner) this.register(owner, page)
+          else if (opener) await page.close().catch(() => {})
+        }).catch(() => {})
       })
       return context
-    })()
-    this.starting = pending
-    try {
-      return await pending
-    } finally {
-      if (this.starting === pending) this.starting = undefined
+    })
+    const context = waitForAbort(pending, controller.signal).finally(() => {
+      clearTimeout(expiry)
+      if (this.starting?.controller === controller) this.starting = undefined
       this.scheduleIdleRelease()
-    }
+    })
+    this.starting = { controller, context }
+    return waitForAbort(context, signal)
   }
 
-  private register(botId: string, page: Page, saved?: WorkBrowserTab): OwnedPage {
+  private register(botId: string, page: Page, saved?: WorkBrowserTab, withFiles?: BotBrowserFileLock): OwnedPage {
     if (this.isRetired(botId)) {
       void page.close().catch(() => {})
       throw new BotError("NOT_FOUND", "Bot 已删除")
@@ -491,11 +541,13 @@ export class BotBrowserService {
       saved,
       botId,
       page,
-      keepOpen: this.human?.botId === botId,
+      keepOpen: this.human?.botId === botId && this.human.visiblePages.size > 0,
       documentVersion: 0,
       frameRevision: ++this.frameRevision,
+      withFiles: withFiles ?? this.firstOpenPage(botId)?.withFiles,
       activeDownloads: 0,
       downloads: [],
+      alerts: [],
       automation: new OwnedPageAutomation(page, revision)
     }
     this.cancelIdleRelease()
@@ -503,11 +555,11 @@ export class BotBrowserService {
     const activity = () => { entry.frameRevision = ++this.frameRevision }
     page.on("load", activity)
     page.on("framenavigated", activity)
+    const changed = () => { entry.documentVersion++ }
+    page.on("framenavigated", changed)
+    page.on("frameattached", changed)
+    page.on("framedetached", changed)
     if (botId.startsWith("work-")) {
-      const changed = () => { entry.documentVersion++ }
-      page.on("framenavigated", changed)
-      page.on("frameattached", changed)
-      page.on("framedetached", changed)
       // A result reached by submitting a form cannot be reconstructed with a GET.
       page.on("request", request => {
         if (request.method() !== "GET" && request.isNavigationRequest()) entry.keepOpen = true
@@ -525,17 +577,19 @@ export class BotBrowserService {
           if (entry.pendingGet && entry.pendingGet === page.url()) entry.clicked = false
           entry.pendingGet = undefined
         }
-        if (entry.saved && !entry.restoring && frame === page.mainFrame() && page.url() !== entry.saved.url)
+        if (!entry.revoked && entry.saved && !entry.restoring && frame === page.mainFrame() && page.url() !== entry.saved.url)
           this.forgetTab(botId, entry.id)
       })
     }
     page.on("close", () => {
+      this.releasePageResources(entry)
       if (this.pages.get(entry.id) !== entry) return
       if (entry.saved && !entry.retainOnClose && !this.stopping) {
         try { this.forgetTab(botId, entry.id) }
         catch { console.warn("[BotBrowser] Could not remove a closed tab from the task") }
       }
       this.pages.delete(entry.id)
+      this.human?.visiblePages.delete(page)
       if (this.delivered.has(botId) && !this.hasOpenPages(botId)) this.forgetDelivery(botId)
       if (
         this.human?.botId === botId &&
@@ -548,20 +602,34 @@ export class BotBrowserService {
       this.scheduleIdleRelease()
     })
     page.on("popup", (popup) => {
-      if (this.pages.get(entry.id) !== entry || page.isClosed()) {
+      if (entry.revoked || this.pages.get(entry.id) !== entry || page.isClosed()) {
         void popup.close().catch(() => {})
         return
       }
       try {
         const child = this.register(botId, popup)
         if (entry.keepOpen || entry.clicked) child.keepOpen = true
-        if (this.human?.botId === botId && this.human.status === "active")
+        if (this.human?.status === "active" && this.human.visiblePages.has(page))
           void this.takeOver(botId, child.id).catch(() => {})
       } catch {
         /* Capacity rejection already closes this popup. */
       }
     })
     page.on("dialog", (dialog) => {
+      if (entry.revoked || this.pages.get(entry.id) !== entry) {
+        void dialog.dismiss().catch(() => {})
+        return
+      }
+      // Only an alert has no decision. Keep the notice local to the originating tab.
+      if (dialog.type() === "alert" && !this.human?.visiblePages.has(page)) {
+        if (entry.alerts.length === 4) entry.alerts.shift()
+        entry.alerts.push(dialog.message().slice(0, 500))
+        entry.automation.markChanged()
+        void dialog.accept().catch(() => {
+          // A closing page can retire the dialog before CDP receives the acknowledgment.
+        })
+        return
+      }
       entry.dialog = dialog
       if (entry.retainOnClose && dialog.type() === "beforeunload") {
         entry.retainOnClose = false
@@ -572,24 +640,25 @@ export class BotBrowserService {
       if (entry.dialog === dialog) entry.dialog = undefined
     })
     page.on("download", (download) => {
-      if (this.stopping || !this.workspace || this.downloads.size >= 4) {
+      if (entry.revoked || this.pages.get(entry.id) !== entry || this.stopping || !this.workspace || this.downloads.size >= 4) {
         void download.cancel().catch(() => {})
         return
       }
       entry.activeDownloads++
-      const pending = this.saveDownload(entry, download).finally(() => {
+      const controller = new AbortController()
+      const pending = this.saveDownload(entry, download, controller).finally(() => {
         entry.activeDownloads--
         this.downloads.delete(download)
         const delivery = this.delivered.get(botId)
-        if (delivery?.waitingForDownload) this.armDeliveredPages(botId, delivery, 0)
+        if (!entry.revoked && delivery?.waitingForDownload) this.armDeliveredPages(botId, delivery, 0)
         this.scheduleIdleRelease()
       })
-      this.downloads.set(download, pending)
+      this.downloads.set(download, { scope: botId, controller, done: pending })
     })
     return entry
   }
 
-  private async saveDownload(entry: OwnedPage, download: Download): Promise<void> {
+  private async saveDownload(entry: OwnedPage, download: Download, controller: AbortController): Promise<void> {
     const filename = `${randomUUID().slice(0, 8)}-${
       download
         .suggestedFilename()
@@ -602,37 +671,34 @@ export class BotBrowserService {
     }
     entry.downloads.push(record)
     if (entry.downloads.length > 20) entry.downloads.shift()
-    let temporary: string | undefined
-    const timeout = setTimeout(() => {
-      void download.cancel().catch(() => {})
-    }, 120_000)
+    const { signal } = controller
+    const cancel = () => { void download.cancel().catch(() => {}) }
+    signal.addEventListener("abort", cancel, { once: true })
+    const timeout = setTimeout(() => controller.abort(), 120_000)
     try {
-      const workspace = await realpath(this.workspace!(entry.botId)),
-        directory = join(workspace, "downloads")
-      await mkdir(directory, { recursive: true })
-      if ((await lstat(directory)).isSymbolicLink()) throw new Error("下载目录不能是链接")
-      const destination = join(directory, filename)
-      // Match file-copy.ts: publish the complete file with one same-directory rename.
-      temporary = join(directory, `.${randomUUID()}.part`)
-      await download.saveAs(temporary)
-      if ((await lstat(temporary)).size > 100 * 1024 * 1024) throw new Error("下载文件超过 100 MiB")
-      await rename(temporary, destination)
+      await saveBrowserDownload(download, filename, async () => {
+        if (this.stopping || this.isRetired(entry.botId) || entry.revoked)
+          throw new BotError("CONFLICT", "下载授权已变化")
+        return realpath(await this.workspace!(entry.botId))
+      }, signal, entry.withFiles)
       record.state = "saved"
     } catch {
       record.state = "failed"
     } finally {
+      await waitForAbort(download.delete(), signal).catch(() => {})
+      signal.removeEventListener("abort", cancel)
       clearTimeout(timeout)
-      if (temporary) await rm(temporary, { force: true }).catch(() => {})
-      await download.delete().catch(() => {})
     }
   }
 
   private requirePageSlot(scope: string, createdPage?: Page): void {
-    const owned = [...this.pages.values()].filter(entry => entry.botId === scope).length
+    const owned = [...this.pages.values()].filter(entry => entry.botId === scope).length +
+      [...this.opening.values()].filter(owner => owner === scope).length
     let message: string
     if (owned >= MAX_OPEN_PAGES_PER_SCOPE)
       message = `当前同时打开的网页已达上限（${MAX_OPEN_PAGES_PER_SCOPE} 个），请先关闭一个暂时不用的网页。`
-    else if (this.pages.size >= MAX_OPEN_BOT_PAGES)
+    // A revoked tab still consumes a native slot, but never a new member's quota.
+    else if (this.pages.size + this.opening.size + this.revokedPages.size >= MAX_OPEN_BOT_PAGES)
       message = `所有 Bot 同时打开的网页已达上限（${MAX_OPEN_BOT_PAGES} 个），请先关闭一个暂时不用的网页。`
     else return
 
@@ -641,18 +707,40 @@ export class BotBrowserService {
     throw new BotError("CONFLICT", message)
   }
 
-  private async page(botId: string, pageId?: string, newTab = false, loadSavedUrl = true): Promise<OwnedPage> {
-    // Creation stays serialized: native page events use the single `creating` promise
-    // to distinguish a Bot-created target from a manually opened human tab.
-    const entry = await this.lock.withKey("pages", () => this.resolvePage(botId, pageId, newTab, loadSavedUrl))
+  private async page(
+    botId: string,
+    pageId?: string,
+    newTab = false,
+    loadSavedUrl = true,
+    signal?: AbortSignal,
+    withFiles?: BotBrowserFileLock
+  ): Promise<OwnedPage> {
+    // Existing pages already have an owner and need no creation admission.
+    signal?.throwIfAborted()
+    const current = pageId ? this.pages.get(pageId) : newTab ? undefined : this.firstOpenPage(botId)
+    const entry = current && current.botId === botId && !current.revoked &&
+      !current.page.isClosed() && !this.isRetired(botId)
+      ? current
+      : await this.resolvePage(botId, pageId, newTab, loadSavedUrl, signal, withFiles)
+    if (withFiles) entry.withFiles = withFiles
     // Never hold the global creation lock while waiting for a restored site's network.
     if (entry.restoring) {
       try { await entry.restoring } finally { entry.restoring = undefined }
     }
+    signal?.throwIfAborted()
+    if (entry.revoked || this.pages.get(entry.id) !== entry || entry.page.isClosed())
+      throw new BotError("CONFLICT", "页面已关闭，请重新观察")
     return entry
   }
 
-  private async resolvePage(botId: string, pageId: string | undefined, newTab: boolean, loadSavedUrl: boolean): Promise<OwnedPage> {
+  private async resolvePage(
+    botId: string,
+    pageId: string | undefined,
+    newTab: boolean,
+    loadSavedUrl: boolean,
+    signal?: AbortSignal,
+    withFiles?: BotBrowserFileLock
+  ): Promise<OwnedPage> {
     if (this.isRetired(botId)) throw new BotError("NOT_FOUND", "Bot 或群聊已删除")
     let saved: WorkBrowserTab | undefined
     if (pageId) {
@@ -671,10 +759,54 @@ export class BotBrowserService {
       if (loadSavedUrl) saved = this.savedTabs(botId)[0]
     }
     if (saved && !restorableBrowserUrl(saved.url)) throw new BotError("INVALID_INPUT", "此网页地址无法重新打开")
-    this.requirePageSlot(botId)
-    await this.start()
-    const creating = this.engine!.createPage().then(page => {
-      const entry = this.register(botId, page, saved)
+    const generation = this.scopeGeneration(botId)
+    const controller = new AbortController()
+    const deadline = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+    const timeout = setTimeout(() => controller.abort(
+      new BotError("CONFLICT", "浏览器新建页面超时（30 秒）")
+    ), BOT_PAGE_CREATION_TIMEOUT_MS)
+    try {
+      // Only reserve capacity under the global key. Native startup and target
+      // creation can stall independently and must never hold the admission lock.
+      await this.lock.withKey("pages", async () => {
+        if (this.stopping || this.scopeGeneration(botId) !== generation)
+          throw new BotError("CONFLICT", "浏览器控制权已改变，请重新操作")
+        this.requirePageSlot(botId)
+        this.opening.set(controller, botId)
+      }, deadline)
+      const context = await this.start(deadline)
+      deadline.throwIfAborted()
+      if (this.context !== context || !this.engine)
+        throw new BotError("CONFLICT", "浏览器已关闭，请重新打开")
+      const engine = this.engine
+      // Install the event fence before invoking createPage, which can emit
+      // context.page synchronously, long before the exact Page is returned.
+      const native = Promise.resolve().then(() => {
+        deadline.throwIfAborted()
+        return engine.createPage()
+      }).then(page => {
+        this.created.add(page)
+        return page
+      }).finally(() => this.unconfirmed.delete(native))
+      if (!engine.managesNewTabs) this.unconfirmed.add(native)
+      // A late native result can only retire its own still-unclaimed Page.
+      // Never infer an identity from URL, event order, or the active tab.
+      const claimed = (page: Page) => [...this.pages.values()].some(entry => entry.page === page)
+      const discard = (page: Page) => {
+        if (!page.isClosed() && !claimed(page)) void page.close({ runBeforeUnload: false }).catch(() => {})
+      }
+      const page = await waitForAbort(native, deadline).catch(error => {
+        if (deadline.aborted) void native.then(discard).catch(() => {})
+        throw error
+      })
+      this.opening.delete(controller)
+      if (this.context !== context || deadline.aborted || this.scopeGeneration(botId) !== generation ||
+          page.isClosed() || claimed(page)) {
+        discard(page)
+        deadline.throwIfAborted()
+        throw new BotError("CONFLICT", "浏览器控制权已改变，请重新操作")
+      }
+      const entry = this.register(botId, page, saved, withFiles)
       if (saved && loadSavedUrl) {
         entry.restoring = page.goto(saved.url, { waitUntil: "domcontentloaded" }).then(() => {}).catch(async cause => {
           // Preserve the original link for a deliberate retry. Polling never retries navigation.
@@ -682,16 +814,12 @@ export class BotBrowserService {
           await page.close().catch(() => {})
           throw cause
         })
-        // Page creation may still be crossing the global lock when navigation rejects.
         void entry.restoring.catch(() => {})
       }
       return entry
-    })
-    this.creating = creating
-    try {
-      return await creating
     } finally {
-      if (this.creating === creating) this.creating = undefined
+      clearTimeout(timeout)
+      this.opening.delete(controller)
       this.scheduleIdleRelease()
     }
   }
@@ -700,7 +828,7 @@ export class BotBrowserService {
     signal.throwIfAborted()
     if (this.stopping) throw new BotError("STOPPING", "浏览器正在退出")
     if (this.isRetired(botId)) throw new BotError("NOT_FOUND", "Bot 或群聊已删除")
-    if (this.human?.botId === botId || generation !== this.scopeGeneration(botId))
+    if (this.handoff(botId) || generation !== this.scopeGeneration(botId))
       throw new BotError("CONFLICT", "浏览器控制权已改变，请等待用户归还，再重新观察页面")
   }
 
@@ -742,8 +870,10 @@ export class BotBrowserService {
     this.returned.add(returned)
     // The native UI and the Bot's dialog action both emit dialogclosed. Waiting
     // for the user is unbounded; each resumed script segment has its own deadline.
-    entry.page.on("dialog", pause)
-    entry.page.on("dialogclosed", resume)
+    const pauseForDecision = () => { if (entry.dialog) pause() }
+    const resumeAfterDecision = () => { if (timer === undefined) resume() }
+    entry.page.on("dialog", pauseForDecision)
+    entry.page.on("dialogclosed", resumeAfterDecision)
     resume()
     try {
       const running = Promise.resolve().then(operation).then(
@@ -753,8 +883,8 @@ export class BotBrowserService {
       await Promise.race([running, deadline])
     } finally {
       pause()
-      entry.page.off("dialog", pause)
-      entry.page.off("dialogclosed", resume)
+      entry.page.off("dialog", pauseForDecision)
+      entry.page.off("dialogclosed", resumeAfterDecision)
       this.returned.delete(returned)
     }
   }
@@ -763,8 +893,10 @@ export class BotBrowserService {
   private async waitForInput(entry: OwnedPage): Promise<void> {
     if (!entry.pendingInput || entry.dialog) return
     let dialogOpened!: () => void
-    const dialog = new Promise<void>((resolve) => { dialogOpened = resolve })
-    entry.page.once("dialog", dialogOpened)
+    const dialog = new Promise<void>((resolve) => {
+      dialogOpened = () => { if (entry.dialog) resolve() }
+    })
+    entry.page.on("dialog", dialogOpened)
     try {
       await Promise.race([entry.pendingInput, dialog])
     } finally {
@@ -822,34 +954,32 @@ export class BotBrowserService {
         throw new BotError("CONFLICT", "请先观察此 Bot 的页面，再请求用户接管")
       if (this.human && this.human.botId !== botId)
         throw new BotError("CONFLICT", "请先归还另一 Bot 的浏览器，再继续此任务")
-      // An existing manual lease becomes help without changing its identity. The
-      // first help instruction wins, including concurrent duplicate requests.
-      if (!this.human) await this.takeOver(botId, entry.id, instruction)
+      // An existing manual lease becomes help without changing its identity.
+      const existing = this.handoff(botId)
+      if (!existing) await this.takeOver(botId, entry.id, instruction, signal)
       else {
-        if (this.human.status !== "active")
+        if (existing.status !== "active")
           throw new BotError("CONFLICT", "浏览器控制权正在切换，请刷新后重试")
-        if (!this.human.instruction) {
-          const claim = this.human
-          claim.instruction = instruction
+        if (!existing.help) {
+          existing.help = { pageId: entry.id, instruction }
           try {
-            if (claim.pageId !== entry.id) await this.takeOver(botId, entry.id)
+            if (existing.pageId !== entry.id) await this.takeOver(botId, entry.id)
           } catch (error) {
-            if (this.human === claim) claim.instruction = undefined
+            if (this.human === existing) existing.help = undefined
             throw error
           }
         }
       }
-      // Reuse the existing abortable control wait. After return, observe instead of replaying input.
-      return this.act(
-        botId, { action: "observe", pageId: entry.id }, signal, waiting,
-        withBrowserFileLock, helpChanged
-      )
+      const request = this.human?.help
+      if (request?.pageId !== entry.id || request.instruction !== instruction)
+        throw new BotError("CONFLICT", "另一项浏览器协助正在进行，请在归还后重新观察页面")
     }
-    if (this.human?.botId === botId) {
-      const handoff = this.human
-      const help = handoff.instruction
-        ? { generation: handoff.generation, instruction: handoff.instruction }
-        : undefined
+    const handoff = this.handoff(botId)
+    if (handoff) {
+      // Other browser actions wait for control, but do not participate in the user's decision.
+      const request = action.action === "request_help" ? handoff.help : undefined
+      const help = request && { generation: handoff.generation, instruction: request.instruction }
+      if (request?.waiters !== undefined) request.waiters++
       waiting(true)
       if (help) helpChanged?.(true, help)
       try {
@@ -859,6 +989,7 @@ export class BotBrowserService {
             signal.removeEventListener("abort", abort)
           }
           const done = () => {
+            if (this.handoff(botId) === handoff) return
             cleanup()
             resolve()
           }
@@ -873,15 +1004,22 @@ export class BotBrowserService {
       } finally {
         waiting(false)
         if (help) helpChanged?.(false, help)
+        if (request?.waiters !== undefined) {
+          request.waiters--
+          if (signal.aborted && !request.waiters) await this.releaseCancelledHelp(handoff)
+        }
       }
-      const skippedNote = handoff.helpSkipped
+      if (this.stopping) throw new BotError("STOPPING", "浏览器正在退出")
+      if (handoff.revoked) throw new BotError("CONFLICT", "浏览器授权已变化，浏览器协助已取消")
+      const skippedNote = request?.skipped
         ? "The user skipped your browser help request without confirming the requested step. Treat that step as declined, do not assume it happened, and do not immediately ask for the same step again. Continue without it when possible; otherwise explain what is blocked and wait for the user."
         : undefined
       // Old targets are stale after takeover. Return fresh evidence without replaying the requested input.
-      const target = action.pageId ? this.pages.get(action.pageId) : undefined
+      const targetId = request?.pageId ?? action.pageId
+      const target = targetId ? this.pages.get(targetId) : undefined
       if (target && target.botId !== botId) throw new BotError("CONFLICT", "页面不属于此 Bot")
       const helpTargetClosed =
-        handoff.instruction && action.pageId && (!target || target.page.isClosed())
+        handoff.help && targetId && (!target || target.page.isClosed())
       if (
         helpTargetClosed ||
         ![...this.pages.values()].some((entry) => entry.botId === botId && !entry.page.isClosed())
@@ -889,14 +1027,14 @@ export class BotBrowserService {
         this.check(signal, this.scopeGeneration(botId), botId)
         if (this.isRetired(botId)) throw new BotError("NOT_FOUND", "Bot 或群聊已删除")
         const pages = helpTargetClosed
-          ? await this.lock.withKey("browser", () => this.pageList(botId))
+          ? await this.lock.withKey("browser", () => this.pageList(botId), signal)
           : []
         this.check(signal, this.scopeGeneration(botId), botId)
         return JSON.stringify({
-          closed: action.pageId ?? null,
+          closed: targetId ?? null,
           pages,
           control: "bot",
-          ...(handoff.helpSkipped ? { helpSkipped: true } : {}),
+          ...(request?.skipped ? { helpSkipped: true } : {}),
           note: [
             skippedNote,
             "The browser page was closed during human control. No replacement page was opened and no action was replayed. Do not assume the requested user action was completed. Report what remains unfinished unless you can verify completion. Reopen only if the current user request allows it."
@@ -914,7 +1052,7 @@ export class BotBrowserService {
       return JSON.stringify({
         ...observed,
         control: "bot",
-        ...(handoff.helpSkipped ? { helpSkipped: true } : {}),
+        ...(request?.skipped ? { helpSkipped: true } : {}),
         note: [
           observed.note,
           skippedNote,
@@ -926,21 +1064,84 @@ export class BotBrowserService {
     }
     const generation = this.scopeGeneration(botId)
     this.check(signal, generation, botId)
-    if ((action.action === "upload" || action.action === "screenshot") && withBrowserFileLock) {
-      // Acquire file access before the browser for both uploads and screenshot writes.
-      this.cancelIdleRelease()
-      this.activeOperations++
-      try {
-        return await withBrowserFileLock(() => {
-          this.check(signal, generation, botId)
-          return this.act(botId, action, signal, waiting, undefined, helpChanged, resolveRetainedUpload)
-        })
-      } finally {
-        this.activeOperations--
-        this.scheduleIdleRelease()
-      }
+    if (action.action !== "upload" && action.action !== "screenshot")
+      return this.withScopeLock(botId, async () => {
+        const result = await this.actOnPage(botId, action, generation, signal, withBrowserFileLock)
+        if (typeof result !== "string") throw new Error("Unexpected browser transfer")
+        return result
+      }, signal)
+    if (action.action === "upload" && (!this.workspace || !action.fileId || (!action.ref && !action.name)))
+      throw new BotError(
+        "INVALID_INPUT",
+        "上传需要 fileId（当前工作目录内的文件路径，保留子目录）和附件控件的 ref 或精确标签 name。直接调用 upload，无需先点击文件选择按钮。"
+      )
+
+    // One deadline across browser and file admission. Do not time out a human
+    // handoff above or release a physical writer before its cleanup finishes.
+    const screenshot = action.action === "screenshot"
+    const timeout = new AbortController()
+    const timer = setTimeout(() => timeout.abort(new BotError("CONFLICT", screenshot
+      ? "浏览器截图超时（60 秒），请重新观察页面后再试。"
+      : "浏览器上传超时，请核实页面结果，勿重复提交。")), screenshot ? BOT_SCREENSHOT_TIMEOUT_MS : 120_000)
+    const transferSignal = AbortSignal.any([signal, timeout.signal])
+    const access: BrowserFileAccess = {
+      signal: transferSignal,
+      check: () => this.check(transferSignal, generation, botId),
+      workspace: async () => realpath(await this.workspace!(botId)),
+      withFiles: withBrowserFileLock ?? (fn => fn())
     }
-    return this.withScopeLock(botId, async () => {
+    this.cancelIdleRelease()
+    this.activeOperations++
+    let upload: BrowserUpload | undefined
+    try {
+      let verifyTarget: ((entry: OwnedPage | undefined) => void) | undefined
+      let target = action
+      if (!screenshot) {
+        const original = action.pageId ? this.pages.get(action.pageId) : this.firstOpenPage(botId)
+        if (!original || original.botId !== botId || original.revoked || original.page.isClosed())
+          throw new BotError("CONFLICT", "页面已关闭或不属于此 Bot，请重新观察")
+        const version = original.documentVersion
+        const url = original.page.url()
+        // Pin the document before preparing the file, including implicit targets.
+        // Waiting in the page queue can cross a reload even at the exact same URL.
+        verifyTarget = entry => {
+          if (entry !== original || entry.revoked || entry.page.isClosed() ||
+              entry.documentVersion !== version || entry.page.url() !== url)
+            throw new BotError("CONFLICT", "上传时网页已变化，请重新确认目标控件。")
+        }
+        target = { ...action, pageId: original.id }
+        upload = await prepareBrowserUpload(access, action.fileId!, resolveRetainedUpload)
+      }
+      const workspace = screenshot && this.workspace ? await waitForAbort(access.workspace(), transferSignal) : undefined
+      access.check()
+      const result = await this.withScopeLock(botId, () => {
+        verifyTarget?.(this.pages.get(target.pageId!))
+        return this.actOnPage(botId, target, generation, transferSignal, withBrowserFileLock,
+          upload && verifyTarget ? { file: upload, verifyTarget } : undefined)
+      }, transferSignal)
+      if (typeof result === "string") return result
+      return await publishBrowserScreenshot(access, workspace!, result)
+    } catch (error) {
+      transferSignal.throwIfAborted()
+      throw error
+    } finally {
+      clearTimeout(timer)
+      if (upload?.state === "prepared") await upload.release()
+      this.activeOperations--
+      this.scheduleIdleRelease()
+    }
+  }
+
+  /** No workspace access while holding the browser scope. */
+  private async actOnPage(
+    botId: string,
+    action: BotBrowserAction,
+    generation: number,
+    signal: AbortSignal,
+    withFiles?: BotBrowserFileLock,
+    prepared?: { file: BrowserUpload; verifyTarget(entry: OwnedPage): void }
+  ): Promise<string | BrowserScreenshot> {
+    const run = async (): Promise<string | BrowserScreenshot> => {
       this.check(signal, generation, botId)
       const url = action.action === "navigate" ? new URL(action.url ?? "") : undefined
       if (url && (!["http:", "https:"].includes(url.protocol) || url.username || url.password))
@@ -962,9 +1163,10 @@ export class BotBrowserService {
           note: "This task has no open pages. Other tasks have separate tabs. Use navigate to open a page."
         })
       }
-      const entry = await this.page(botId, targetId, action.newTab, action.action !== "navigate"),
+      const entry = await this.page(botId, targetId, action.newTab, action.action !== "navigate", signal, withFiles),
         page = entry.page
       this.check(signal, generation, botId)
+      prepared?.verifyTarget(entry)
       if (action.action !== "observe" && action.action !== "read_page")
         entry.frameRevision = ++this.frameRevision
       if (!["observe", "wait", "scroll", "screenshot", "read_page"].includes(action.action))
@@ -987,8 +1189,21 @@ export class BotBrowserService {
         const check = () => {
           this.check(signal, generation, botId)
           if (entry.dialog) throw new BotError("CONFLICT", "页面有待处理弹窗，请先处理弹窗")
-          if (page.isClosed() || this.pages.get(entry.id) !== entry)
+          if (entry.revoked || page.isClosed() || this.pages.get(entry.id) !== entry)
             throw new BotError("CONFLICT", "页面已关闭，请重新观察")
+        }
+        const reply = (body: object) => JSON.stringify(
+          entry.alerts.length ? { ...body, alerts: entry.alerts.splice(0) } : body
+        )
+        const observe = async (cursor?: string) => {
+          try {
+            return await entry.automation.observe(cursor)
+          } catch (error) {
+            if (cursor || !(error instanceof PageChangedDuringObservation)) throw error
+            // Retry only the read. Never replay an input or reuse a stale cursor.
+            check()
+            return entry.automation.observe()
+          }
         }
         const run = async (name: string, args: Record<string, unknown>) => {
           const operation = async () => {
@@ -1005,7 +1220,7 @@ export class BotBrowserService {
               "CONFLICT",
               `操作未执行：页面有待处理的 ${entry.dialog.type()} 弹窗 ${JSON.stringify(entry.dialog.message())}。仅按用户授权调用 dialog 处理；不要通过点击、按键或导航绕过。`
             )
-          return JSON.stringify({
+          return reply({
             pageId: entry.id,
             dialog: { type: entry.dialog.type(), message: entry.dialog.message() },
             note: "A dialog is blocking the page. Use dialog action only as authorized by the user's task."
@@ -1013,34 +1228,16 @@ export class BotBrowserService {
         }
         if (action.action === "screenshot") {
           if (!this.workspace) throw new BotError("CONFLICT", "当前任务的工作目录不可用")
-          const directory = await realpath(this.workspace(botId))
           check()
+          const version = entry.documentVersion
           const url = page.url()
-          const image = await this.engine!.capturePage(page, action.fullPage ? "fullPagePng" : "png")
+          const image = await this.engine!.capturePage(page, action.fullPage ? "fullPagePng" : "png", signal)
           check()
-          if (page.url() !== url) throw new BotError("CONFLICT", "截图时网页已跳转，请重新观察后截图")
+          if (page.url() !== url || entry.documentVersion !== version)
+            throw new BotError("CONFLICT", "截图时网页已跳转，请重新观察后截图")
           if (image.length < 24 || image.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a")
             throw new BotError("CONFLICT", "未取得网页 PNG，请重新截图")
-          const file = `网页截图-${randomUUID()}.png`
-          const temporary = join(directory, `.${file}.part`)
-          const destination = join(directory, file)
-          const handle = await open(temporary, "wx", 0o600)
-          let published = false
-          try {
-            try {
-              await handle.writeFile(image)
-            } finally {
-              await handle.close()
-            }
-            check()
-            await rename(temporary, destination)
-            published = true
-            check()
-            return JSON.stringify({ pageId: entry.id, file, mimeType: "image/png", size: image.length })
-          } catch (error) {
-            await rm(published ? destination : temporary, { force: true }).catch(() => {})
-            throw error
-          }
+          return { pageId: entry.id, image, ...(entry.alerts.length ? { alerts: entry.alerts.splice(0) } : {}) }
         }
         if (action.action === "dialog") {
           const dialog = entry.dialog
@@ -1059,25 +1256,34 @@ export class BotBrowserService {
           }
           await this.waitForInput(entry)
         } else if (action.action === "upload") {
-          if (!this.workspace || !action.fileId || (!action.ref && !action.name))
-            throw new BotError(
-              "INVALID_INPUT",
-              "上传需要 fileId（当前工作目录内的文件路径，保留子目录）和附件控件的 ref 或精确标签 name。直接调用 upload，无需先点击文件选择按钮。"
-            )
-          const retained = await resolveRetainedUpload?.(action.fileId)
-          const file = retained ?? await resolveBotWorkspaceFile(this.workspace(botId), action.fileId, {
-            allowAbsolute: true
-          })
-          if ((await lstat(file)).size > 100 * 1024 * 1024)
-            throw new BotError("INVALID_INPUT", "上传文件不能超过 100 MiB")
+          if (!prepared) throw new BotError("CONFLICT", "未取得上传文件")
+          const { file, verifyTarget } = prepared
           const target = action.ref
             ? entry.automation.locator(action.ref)
             : page.getByLabel(action.name!, { exact: true })
           if ((await target.count()) !== 1)
             throw new BotError("CONFLICT", "文件选择控件不唯一，请重新观察")
-          this.check(signal, generation, botId)
-          await this.input(entry, () => target.setInputFiles(file))
-          upload = { filename: basename(file), state: "attached" }
+          check()
+          await this.input(entry, async () => {
+            check()
+            verifyTarget(entry)
+            // A dialog or cancellation can return control before Chromium
+            // finishes. The actual input operation owns the path until then.
+            file.state = "attaching"
+            try {
+              await target.setInputFiles(file.path)
+              file.state = "attached"
+              upload = { filename: basename(file.path), state: "attached" }
+            } finally {
+              if (file.state !== "attached" || page.isClosed() ||
+                  (this.pages.get(entry.id) !== entry && !this.revokedPages.has(entry))) {
+                await file.release()
+              } else {
+                entry.uploads ??= new Set()
+                entry.uploads.add(file)
+              }
+            }
+          })
         } else if (action.action === "navigate") {
           entry.automation.invalidate()
           await this.input(entry, () => page.goto(url!.href, { waitUntil: "domcontentloaded" }))
@@ -1142,7 +1348,7 @@ export class BotBrowserService {
           if (version !== entry.documentVersion || url !== page.url())
             throw new BotError("CONFLICT", "读取时网页已跳转，请重新读取")
           const end = offset + result.text.length
-          return JSON.stringify({ pageId: entry.id, url, title, ...result, textOffset: offset,
+          return reply({ pageId: entry.id, url, title, ...result, textOffset: offset,
             ...(end < result.totalChars ? { nextTextOffset: end } : {}) })
         } else if (action.action === "read_wps_document") {
           let document: Awaited<ReturnType<BotBrowserEngine["readWpsDocument"]>> | undefined
@@ -1155,7 +1361,7 @@ export class BotBrowserService {
             check()
           })
           check()
-          return JSON.stringify({ pageId: entry.id, url: page.url(), ...document })
+          return reply({ pageId: entry.id, url: page.url(), ...document })
         } else if (action.action === "evaluate") {
           await run("browser_evaluate", {
             function: action.function,
@@ -1168,9 +1374,9 @@ export class BotBrowserService {
             throw new BotError("INVALID_INPUT", "请使用页面观察中的角色和名称定位")
           const target: Locator = page.getByRole(action.role, { name: action.name, exact: true })
           if ((await target.count()) !== 1) {
-            const observation = await entry.automation.observe()
+            const observation = await observe()
             check()
-            return JSON.stringify({
+            return reply({
               ok: false,
               pageId: entry.id,
               url: page.url(),
@@ -1187,15 +1393,15 @@ export class BotBrowserService {
           await page.mouse.wheel(0, action.direction === "up" ? -600 : 600)
         } else if (action.action === "close") {
           await page.close({ runBeforeUnload: false })
-          return JSON.stringify({ closed: entry.id })
+          return reply({ closed: entry.id })
         }
         this.check(signal, generation, botId)
         if (entry.dialog)
-          return JSON.stringify({
+          return reply({
             pageId: entry.id,
             dialog: { type: entry.dialog.type(), message: entry.dialog.message() }
           })
-        const observation = await entry.automation.observe(action.cursor)
+        const observation = await observe(action.cursor)
         // Like the original recorder, identify native file inputs rather than infer their
         // type from ARIA's button role. Only labels/constraints, never selected file paths.
         const fileInputs = await page.locator('input[type="file"]').evaluateAll((elements) => ({
@@ -1225,7 +1431,7 @@ export class BotBrowserService {
         // target before returning its observation instead of advancing the shared lease.
         if (page.isClosed() || this.pages.get(entry.id) !== entry)
           throw new BotError("CONFLICT", "页面已关闭，请重新观察")
-        return JSON.stringify({
+        return reply({
           pageId: entry.id,
           url: page.url(),
           generation,
@@ -1269,7 +1475,10 @@ export class BotBrowserService {
             .catch(() => {})
         else signal.removeEventListener("abort", abort)
       }
-    })
+    }
+    return action.action === "screenshot" || action.action === "upload"
+      ? waitForAbort(run(), signal)
+      : run()
   }
 
   private inAudience(audience: string, owner: string): boolean {
@@ -1325,7 +1534,10 @@ export class BotBrowserService {
   }
   /** Exact owner only. Unlink checks must not select a target, capture pixels, or open pages. */
   hasOpenPages(scope: string): boolean {
-    return this.firstOpenPage(scope) !== undefined
+    if (this.firstOpenPage(scope)) return true
+    // Permanent deletion must still see a native close pending cleanup.
+    return this.isRetired(scope) && [...this.revokedPages.keys()].some(entry =>
+      entry.botId === scope && !entry.page.isClosed())
   }
   private rememberViewed(entry: OwnedPage): void {
     for (const page of this.pages.values())
@@ -1373,7 +1585,7 @@ export class BotBrowserService {
     const pages = await this.pageList(audience, true)
     let captureError: string | undefined
     let image: Buffer | null = null
-    if (mode !== "status" && engine && selected && !selected.restoring &&
+    if (mode !== "status" && engine && selected && !selected.restoring && !selected.revoked &&
         !selected.dialog && !selected.page.isClosed()) {
       try {
         image = mode === "thumbnail"
@@ -1386,11 +1598,12 @@ export class BotBrowserService {
     // Capturing holds no operation lock: a target can close or be retired meanwhile.
     if (this.isRetired(botId)) throw new BotError("NOT_FOUND", "Bot 或群聊已删除")
     const current =
-      selected && !selected.restoring && this.pages.get(selected.id) === selected && !selected.page.isClosed()
+      selected && !selected.restoring && !selected.revoked && this.pages.get(selected.id) === selected && !selected.page.isClosed()
         ? selected
         : undefined
     const savedIds = new Set(this.savedTabs(audience).map(tab => tab.id))
     const delivery = this.delivered.get(botId)
+    const handoff = this.handoff(botId)
     return {
       pages: pages.filter((page) => this.pages.has(page.id) || savedIds.has(page.id)),
       pageId: current?.id ?? null,
@@ -1399,10 +1612,10 @@ export class BotBrowserService {
         delivered: Boolean(current.saved && delivery?.confirmed && delivery.pages.includes(current) &&
           !current.dialog && !current.activeDownloads && !current.pendingInput && current.frameRevision === revision)
       } : {}),
-      generation: this.human?.botId === botId ? this.human.generation : this.scopeGenerations.get(botId) ?? this.generation,
+      generation: handoff?.generation ?? this.scopeGenerations.get(botId) ?? this.generation,
       control:
-        this.human?.botId === botId
-          ? this.human.status === "active"
+        handoff
+          ? handoff.status === "active"
             ? "human"
             : "requesting"
           : this.human
@@ -1414,63 +1627,129 @@ export class BotBrowserService {
           : null,
       ...(current && !current.dialog && captureError ? { captureError } : {}),
       dialogPending: Boolean(current?.dialog),
-      helpInstruction: this.human?.botId === botId ? this.human.instruction : undefined
+      helpInstruction: this.human?.botId === botId ? this.human.help?.instruction : undefined
     }
   }
 
-  async takeOver(botId: string, pageId?: string, instruction?: string): Promise<void> {
+  private async releaseCancelledHelp(claim: NonNullable<BotBrowserService["human"]>) {
+    const release = async () => {
+      if (this.human === claim && claim.status === "active" && claim.help?.waiters === 0 &&
+          !claim.visiblePages.size) await this.giveBack(claim.botId, claim.generation)
+    }
+    // showPage may still roll back visibility. Let cancellation finish now and
+    // recheck outside the lock, which giveBack needs to acquire itself.
+    if (this.lock.has("browser"))
+      void this.lock.withKey("browser", async () => {}).then(release).catch(() => {})
+    else await release()
+  }
+
+  private async showPage(entry: OwnedPage, claim: NonNullable<BotBrowserService["human"]>) {
+    const visible = claim.visiblePages.has(entry.page)
+    claim.visiblePages.add(entry.page)
+    try {
+      await this.engine!.show(entry.page, claim.generation, claim.help?.instruction)
+      entry.keepOpen = true
+    } catch (error) {
+      if (!visible) claim.visiblePages.delete(entry.page)
+      throw error
+    }
+  }
+
+  // The scope orders page actions. Only changing the visible native window needs
+  // the shared control lock. Never re-open a page after its owner has returned it.
+  private presentHumanPage(entry: OwnedPage, claim: NonNullable<BotBrowserService["human"]>) {
+    const check = () => {
+      if (
+        this.stopping ||
+        this.human !== claim ||
+        claim.status !== "active" ||
+        claim.botId !== entry.botId ||
+        this.scopeGenerations.get(entry.botId) !== claim.generation ||
+        entry.revoked ||
+        this.pages.get(entry.id) !== entry ||
+        entry.page.isClosed()
+      )
+        throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
+    }
+    return this.lock.withKey("browser", async () => {
+      check()
+      await this.showPage(entry, claim)
+      check()
+      claim.pageId = entry.id
+      this.rememberViewed(entry)
+      return entry.id
+    })
+  }
+
+  async takeOver(botId: string, pageId?: string, instruction?: string, signal?: AbortSignal): Promise<void> {
     botId = this.viewOwner(botId, pageId)
     this.forgetDelivery(botId)
     if (this.stopping) throw new BotError("STOPPING", "浏览器正在退出")
     if (this.human && this.human.botId !== botId)
       throw new BotError("CONFLICT", "请先归还另一 Bot 的浏览器")
+    if (this.requesting.has(botId)) throw new BotError("CONFLICT", "浏览器控制权正在切换，请稍候")
     if (this.human) {
       const claim = this.human
       if (claim.status !== "active")
         throw new BotError("CONFLICT", "浏览器已由你接管或正在切换，请稍候")
       // Reopen the user's current target without replacing the lease or waking the model.
-      await this.withScopeLock(botId, () => this.lock.withKey("browser", async () => {
-        if (this.stopping || this.human !== claim || claim.status !== "active")
-          throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
-        const targetId = pageId ?? claim.pageId
-        if (!targetId) throw new BotError("CONFLICT", "当前接管页面已关闭，请明确选择页面")
-        const entry = await this.page(botId, targetId)
-        entry.keepOpen = true
-        await this.engine!.show(entry.page, claim.generation, claim.instruction)
-        if (this.stopping || this.human !== claim || claim.status !== "active")
-          throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
-        claim.pageId = entry.id
-        this.rememberViewed(entry)
-      }))
+      await this.withScopeLock(
+        botId,
+        async () => {
+          if (this.stopping || this.human !== claim || claim.status !== "active")
+            throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
+          const targetId = pageId ?? claim.pageId
+          if (!targetId) throw new BotError("CONFLICT", "当前接管页面已关闭，请明确选择页面")
+          const entry = await this.page(botId, targetId)
+          await this.presentHumanPage(entry, claim)
+        },
+        signal,
+        true
+      )
       return
     }
-    const claim = {
+    const claim: NonNullable<BotBrowserService["human"]> = {
       botId,
       pageId,
-      status: "requesting" as "requesting" | "active",
-      instruction,
+      status: "requesting",
+      visiblePages: new Set<Page>(),
+      controller: new AbortController(),
       generation: ++this.generation
     }
     this.scopeGenerations.set(botId, claim.generation)
     for (const entry of this.pages.values())
       if (entry.botId === botId) entry.automation.invalidate()
-    this.human = claim
+    // Invalidate this scope's old actions immediately, without reserving the
+    // one native control lease while its operation or first page is pending.
+    this.requesting.set(botId, claim)
+    const pending = signal ? AbortSignal.any([signal, claim.controller.signal]) : claim.controller.signal
     try {
-      await this.withScopeLock(botId, () => this.lock.withKey("browser", async () => {
-        if (this.stopping || this.human !== claim || claim.status !== "requesting")
-          throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
-        const entry = await this.page(botId, pageId ?? this.viewedPage(botId)?.id)
-        entry.keepOpen = true
-        await this.engine!.show(entry.page, claim.generation, claim.instruction)
-        if (this.stopping || this.human !== claim || entry.page.isClosed())
-          throw new BotError("CONFLICT", "浏览器已关闭，请重新打开")
-        claim.pageId = entry.id
-        claim.status = "active"
-        this.rememberViewed(entry)
-      }))
+      await this.withScopeLock(botId, async () => {
+        pending.throwIfAborted()
+        const entry = await this.page(botId, pageId ?? this.viewedPage(botId)?.id, false, true, pending)
+        await this.lock.withKey("browser", async () => {
+          if (this.stopping || this.human || this.requesting.get(botId) !== claim ||
+              this.pages.get(entry.id) !== entry || entry.revoked || entry.page.isClosed())
+            throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
+          this.requesting.delete(botId)
+          this.human = claim
+          // A queued request must never take control silently after this user returns.
+          for (const other of this.requesting.values())
+            other.controller.abort(new BotError("CONFLICT", "请先归还另一 Bot 的浏览器"))
+          // A help request reserves the page. The help card opens it on user action.
+          if (instruction) claim.help = { pageId: entry.id, instruction, waiters: 0 }
+          else await this.showPage(entry, claim)
+          if (this.stopping || this.human !== claim || entry.page.isClosed())
+            throw new BotError("CONFLICT", "浏览器已关闭，请重新打开")
+          claim.pageId = entry.id
+          claim.status = "active"
+          this.rememberViewed(entry)
+        }, pending)
+      }, pending, true)
     } catch (error) {
-      if (this.human === claim) {
-        this.human = null
+      if (this.human === claim || this.requesting.get(botId) === claim) {
+        if (this.human === claim) this.human = null
+        this.requesting.delete(botId)
         for (const wake of this.returned) wake()
         this.scheduleIdleRelease()
       }
@@ -1488,7 +1767,7 @@ export class BotBrowserService {
     const claim = this.human
     if (outcome !== undefined && outcome !== "skipped")
       throw new BotError("INVALID_INPUT", "浏览器归还方式无效")
-    if (outcome === "skipped" && !claim.instruction)
+    if (outcome === "skipped" && !claim.help)
       throw new BotError("CONFLICT", "当前没有可跳过的浏览器协助请求")
     claim.status = "requesting"
     try {
@@ -1502,7 +1781,7 @@ export class BotBrowserService {
       throw error
     }
     if (this.human === claim) {
-      if (outcome === "skipped") claim.helpSkipped = true
+      if (outcome === "skipped" && claim.help) claim.help.skipped = true
       this.human = null
       for (const entry of this.pages.values())
         if (entry.botId === botId) entry.automation.invalidate()
@@ -1530,17 +1809,15 @@ export class BotBrowserService {
       (expectedGeneration !== undefined && claim.generation !== expectedGeneration)
     )
       throw new BotError("CONFLICT", "请先接管此 Bot 的浏览器")
-    await this.lock.withKey("browser", async () => {
+    await this.withScopeLock(botId, async () => {
       if (this.human !== claim || claim.status !== "active")
         throw new BotError("CONFLICT", "浏览器控制权已改变")
       const entry = await this.page(botId, pageId)
+      if (this.human !== claim || claim.status !== "active" || this.stopping)
+        throw new BotError("CONFLICT", "浏览器控制权已改变")
       entry.keepOpen = true
       await entry.page.goto(url.href, { waitUntil: "domcontentloaded" })
-      if (this.human === claim && claim.status === "active") {
-        await this.engine!.show(entry.page, claim.generation, claim.instruction)
-        claim.pageId = entry.id
-        this.rememberViewed(entry)
-      }
+      await this.presentHumanPage(entry, claim)
     })
   }
   async operateAsHuman(
@@ -1568,7 +1845,7 @@ export class BotBrowserService {
       (action.action === "new" ? action.pageId !== undefined : !action.pageId)
     )
       throw new BotError("INVALID_INPUT", "浏览器操作或页面无效")
-    return this.lock.withKey("browser", async () => {
+    return this.withScopeLock(botId, async () => {
       check()
       const entry =
         action.action === "new"
@@ -1586,12 +1863,7 @@ export class BotBrowserService {
         )
         if (!next) return null
         check()
-        next.keepOpen = true
-        await this.engine!.show(next.page, expectedGeneration, claim!.instruction)
-        check()
-        claim!.pageId = next.id
-        this.rememberViewed(next)
-        return next.id
+        return this.presentHumanPage(next, claim!)
       }
       if (entry.dialog)
         throw new BotError("CONFLICT", "页面有待处理弹窗，请先处理弹窗")
@@ -1600,12 +1872,7 @@ export class BotBrowserService {
         await entry.page.goForward({ waitUntil: "domcontentloaded" })
       else if (action.action === "reload")
         await entry.page.reload({ waitUntil: "domcontentloaded" })
-      check()
-      await this.engine!.show(entry.page, expectedGeneration, claim!.instruction)
-      check()
-      claim!.pageId = entry.id
-      this.rememberViewed(entry)
-      return entry.id
+      return this.presentHumanPage(entry, claim!)
     })
   }
   private isRetired(scope: string): boolean {
@@ -1619,12 +1886,7 @@ export class BotBrowserService {
   async removeGroup(groupId: string): Promise<void> {
     const prefix = `group-${groupId}`
     this.retiredGroups.add(prefix)
-    const owners = new Set(
-      [...this.pages.values()]
-        .filter((entry) => entry.botId.startsWith(`${prefix}--`))
-        .map((entry) => entry.botId)
-    )
-    for (const owner of owners) await this.removeBot(owner)
+    await this.clearPages(owner => owner.startsWith(`${prefix}--`))
   }
   async removeBot(botId: string): Promise<void> {
     this.retiredBots.add(botId)
@@ -1637,30 +1899,101 @@ export class BotBrowserService {
     const scope = botGroupBrowserScope(groupId, botId)
     return this.clearPages((owner) => owner === scope)
   }
+  /** Rebinding the original Bot can reuse its main thread, never its old pages or control lease. */
+  releaseProject(scope: string): Promise<void> {
+    return this.clearPages(owner => owner === scope)
+  }
+
+  private cancelOpenings(belongs: (scope: string) => boolean): void {
+    const error = new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
+    for (const [controller, scope] of this.opening) if (belongs(scope)) controller.abort(error)
+    for (const [scope, claim] of this.requesting) {
+      if (!belongs(scope)) continue
+      claim.revoked = true
+      this.requesting.delete(scope)
+      claim.controller.abort(error)
+    }
+  }
+
+  private closeRevokedPage(entry: OwnedPage, delay = 1_000): Promise<void> {
+    const revoked = this.revokedPages.get(entry)
+    const engine = this.engine
+    if (!revoked || this.stopping || !engine) return Promise.resolve()
+    // Join even a timed-out close. Playwright can still be waiting for the
+    // close event, so only a real rejection permits a fresh native attempt.
+    if (revoked.closing) return revoked.closing.promise
+    clearTimeout(revoked.timer)
+    const closing = revoked.closing = Promise.withResolvers<void>()
+    revoked.timer = setTimeout(() => {
+      try {
+        if (entry.page.isClosed() || (engine === this.engine && engine.destroyRevokedPage?.(entry.page)))
+          this.releasePageResources(entry)
+        else closing.reject(new BotError("CONFLICT", "浏览器页面关闭超时，请稍后重试"))
+      } catch (error) {
+        closing.reject(error)
+      }
+    }, REVOKED_PAGE_CLOSE_TIMEOUT_MS)
+    revoked.timer.unref?.()
+    void Promise.resolve().then(() => {
+      if (!this.revokedPages.has(entry) || entry.page.isClosed()) return
+      void entry.dialog?.dismiss().catch(() => {})
+      return entry.page.close({ runBeforeUnload: false })
+    }).then(() => this.releasePageResources(entry), error => {
+      if (entry.page.isClosed()) return this.releasePageResources(entry)
+      clearTimeout(revoked.timer)
+      revoked.closing = undefined
+      closing.reject(error)
+      if (!this.revokedPages.has(entry) || this.stopping || engine !== this.engine) return
+      revoked.timer = setTimeout(() => {
+        void this.closeRevokedPage(entry, Math.min(delay * 2, 30_000)).catch(() => {})
+      }, delay)
+      revoked.timer.unref?.()
+    })
+    return closing.promise
+  }
+
   private async clearPages(belongs: (scope: string) => boolean): Promise<void> {
     for (const scope of this.delivered.keys()) if (belongs(scope)) this.forgetDelivery(scope)
+    this.cancelOpenings(belongs)
+    const cleanup: Promise<void>[] = []
     if (this.human && belongs(this.human.botId)) {
+      this.human.revoked = true
+      // Hide the old lease before another window can be shown.
+      const engine = this.engine
+      if (engine && this.human.visiblePages.size)
+        cleanup.push(this.lock.withKey("browser", async () => {
+          if (engine === this.engine) await engine.hide()
+        }))
       this.human = null
-      for (const wake of this.returned) wake()
     }
+    for (const wake of this.returned) wake()
     const owners = new Set([
       ...this.scopeGenerations.keys(),
       ...[...this.pages.values()].map(entry => entry.botId)
     ].filter(belongs))
-    for (const owner of owners) await this.withScopeLock(owner, () => this.lock.withKey("browser", async () => {
-      // FIFO puts this cleanup after in-flight operations and before a rejoined member's new ones.
-      // Keep entries until close succeeds so a failed native close remains available for cleanup retry.
-      for (const entry of this.pages.values()) {
-        if (entry.botId !== owner) continue
-        entry.automation.invalidate()
-        await entry.dialog?.dismiss().catch(() => {})
-        await entry.page.close({ runBeforeUnload: false })
-        this.pages.delete(entry.id)
-      }
-    }))
+    for (const owner of owners) this.scopeGenerations.set(owner, ++this.generation)
+    for (const entry of this.pages.values()) {
+      if (!belongs(entry.botId)) continue
+      entry.revoked = true
+      entry.automation.invalidate()
+      this.pages.delete(entry.id)
+      this.revokedPages.set(entry, {})
+    }
+    for (const download of this.downloads.values()) if (belongs(download.scope)) download.controller.abort()
+    // Drain earlier actions in order. The caller still gets the native close
+    // outcome, but a rejoined member never queues behind an old page's cleanup.
+    for (const owner of owners) {
+      const barrier = this.withScopeLock(owner, async () => {}, undefined, true)
+      cleanup.push(barrier)
+      for (const entry of this.revokedPages.keys())
+        if (entry.botId === owner) cleanup.push(barrier.then(() => this.closeRevokedPage(entry)))
+    }
+    for (const result of await Promise.allSettled(cleanup)) if (result.status === "rejected") throw result.reason
   }
   async close(): Promise<void> {
     this.stopping = true
+    this.cancelOpenings(() => true)
+    this.starting?.controller.abort()
     // Allow an already confirmed result to save its links on immediate quit. A slow
     // site or an in-flight operation must not hold up application shutdown indefinitely.
     const saving = [...this.delivered.values()].flatMap(delivery => delivery.saving ?? [])
@@ -1677,12 +2010,11 @@ export class BotBrowserService {
     this.generation++
     this.human = null
     for (const wake of this.returned) wake()
-    await this.starting?.catch(() => undefined)
-    await Promise.all(
-      [...this.downloads.keys()].map((download) => download.cancel().catch(() => {}))
-    )
+    for (const download of this.downloads.values()) download.controller.abort()
     await this.releaseEngine()
-    await Promise.allSettled(this.downloads.values())
+    await Promise.allSettled([...this.downloads.values()].map(download => download.done))
+    for (const entry of this.pages.values()) this.releasePageResources(entry)
     this.pages.clear()
+    await Promise.allSettled(this.uploadCleanup)
   }
 }

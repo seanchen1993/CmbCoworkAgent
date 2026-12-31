@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { ComposerFileJobs, fileJobId, holdsFileJob, orderedComposerFileRows, readComposerPaste, workspaceCandidateInput } from "./composer-file-jobs"
+import { browserFileBudgetError, ComposerFileJobs, fileJobId, holdsFileJob, orderedComposerFileRows, readComposerPaste, workspaceCandidateInput } from "./composer-file-jobs"
+import { DEFAULT_ATTACHMENT_BUDGET_POLICY } from "../../../shared/attachment-budget-policy"
 import { searchWorkspaceMentionFiles } from "../features/mentions/at-file-mention-index"
 import { workspaceMentionDraftView } from "../features/mentions/atFileAttachments"
 import type { FileInfo } from "../types"
@@ -49,6 +50,55 @@ it("does not start a file job if the editor rejects replacement of a saving atom
   expect(await jobs.add([upload("new.txt")], undefined, () => false)).toEqual([])
   expect(jobs.snapshot()).toEqual([])
   expect(api.reserveJobs).not.toHaveBeenCalled()
+})
+
+it("preserves the host attachment id returned by the job and reports async publish failures", async () => {
+  const { jobs, api, files, budget } = fixture()
+  const errors: Error[] = []
+  const retract = vi.fn()
+  jobs.configure({
+    scope: { kind: "thread", threadId: "thread", workspacePath: "W:/work" },
+    key: "current",
+    budget: () => budget,
+    publish: async () => { throw new Error("设计会话保存失败") },
+    retract,
+    onError: (_id, error) => errors.push(error)
+  })
+  api.runJob.mockResolvedValueOnce({
+    filename: "host.txt", filePath: "", attachmentId: "host-attachment", content: "host",
+    size: 1, mimeType: "text/plain", truncated: false
+  } as FileAttachment)
+  await jobs.add([upload("host.txt")])
+  expect(files()).toEqual([])
+  expect(retract).toHaveBeenCalledOnce()
+  expect(jobs.snapshot()[0]).toMatchObject({ state: "failed", error: "设计会话保存失败", canRetry: true })
+  expect(errors.map(error => error.message)).toEqual(["设计会话保存失败"])
+})
+
+it("keeps a staged attachment id when publishing succeeds", async () => {
+  const { jobs, api, files } = fixture()
+  api.runJob.mockResolvedValueOnce({
+    filename: "host.txt", filePath: "", attachmentId: "host-attachment", content: "host",
+    size: 1, mimeType: "text/plain", truncated: false
+  } as FileAttachment)
+  await jobs.add([upload("host.txt")])
+  expect(files()[0]).toMatchObject({ attachmentId: "host-attachment" })
+  expect(fileJobId(files()[0])).toBe(jobs.snapshot()[0].id)
+})
+
+it("allows a new attachment while a failed row remains visible", async () => {
+  const { jobs, api, files } = fixture()
+  api.reserveJobs.mockRejectedValueOnce(new Error("首次附件失败"))
+
+  await jobs.add([upload("failed.txt")])
+  expect(jobs.snapshot()[0]).toMatchObject({ state: "failed", filename: "failed.txt" })
+
+  await jobs.add([upload("next.txt")])
+  expect(jobs.snapshot()).toEqual([
+    expect.objectContaining({ state: "failed", filename: "failed.txt" }),
+    expect.objectContaining({ state: "ready", filename: "next.txt" })
+  ])
+  expect(files()).toEqual([expect.objectContaining({ filename: "next.txt" })])
 })
 beforeEach(() => {
   const saved = new Map<string, string>()
@@ -362,6 +412,17 @@ describe("ordered composer file jobs", () => {
       expect(read).not.toHaveBeenCalled()
     }
   )
+
+  it("applies the image budget to the retained filename even when a stricter policy is active", () => {
+    const mib = 1024 * 1024
+    const policy = { ...DEFAULT_ATTACHMENT_BUDGET_POLICY, maxImageBytes: 5 * mib }
+    const check = (name: string, size: number) => browserFileBudgetError([{ name, size }], 0, policy)
+    expect(check("scan.JpG. ", 5 * mib)).toBeUndefined()
+    expect(check("scan.JpG. ", 5 * mib + 1)).toContain("单张图片不能超过 5 MiB")
+    expect(check("scan.JpG. ", 51 * mib)).toContain("单张图片不能超过 5 MiB")
+    expect(check("scan.jpg.txt. ", 50 * mib)).toBeUndefined()
+    expect(check("scan.jpg.txt. ", 50 * mib + 1)).toContain("单个文档不能超过 50 MiB")
+  })
 
   it("reserves exactly 100 MiB, reading current context without changing the draft identity", async () => {
     let modelId = "long"

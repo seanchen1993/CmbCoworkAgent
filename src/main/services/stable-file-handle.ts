@@ -50,9 +50,12 @@ export type StableBoundedReadFailure = "initial-too-large" | "grew-too-large" | 
 /** Structured failure from a bounded capability read so callers can preserve
  * their own domain-specific error/warning text without duplicating the I/O. */
 export class StableBoundedReadError extends Error {
+  readonly failure: StableBoundedReadFailure
+  readonly observedSize: number
+
   constructor(
-    readonly failure: StableBoundedReadFailure,
-    readonly observedSize: number
+    failure: StableBoundedReadFailure,
+    observedSize: number
   ) {
     super(
       failure === "initial-too-large"
@@ -61,6 +64,8 @@ export class StableBoundedReadError extends Error {
           ? `File grew beyond the read limit (${observedSize} bytes observed)`
           : "File changed while it was being read"
     )
+    this.failure = failure
+    this.observedSize = observedSize
     this.name = "StableBoundedReadError"
   }
 }

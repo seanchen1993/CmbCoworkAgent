@@ -220,7 +220,17 @@ export async function startPreparedManagedAgentRun(
   const { request, message: prepared, delivery: resolvedDelivery } = input
   const threadId = request.threadId
   const streamRequestId = request.streamRequestId
+  const requestChannel = resolveAgentStreamRequestChannel(`agent:stream:${threadId}`, streamRequestId)
   let streamStarted = false
+  let cancelled = false
+  const execution: AgentRunExecutionContext = {
+    source: "desktop",
+    ...context,
+    onRunCancelled: () => {
+      cancelled = true
+      context?.onRunCancelled?.()
+    }
+  }
   const startStream = () => {
     const persistedCount = upsertThreadMessages(threadId, [
       {
@@ -243,27 +253,29 @@ export async function startPreparedManagedAgentRun(
 
   let handle: Awaited<ReturnType<typeof startAgentRun>>
   try {
-    const features = botOperationId ? await import("../bots/feature-service") : undefined
-    if (features && botOperationId &&
-      (request.managedExecution === false || !features.useNativeManagedFeatureExecution(botOperationId))) {
-      handle = await features.startFeatureTurn(botOperationId, request, resolvedDelivery, context, startStream)
+    if (botOperationId) {
+      const features = await import("../bots/feature-service")
+      handle = await features.startFeatureTurn(botOperationId, request, resolvedDelivery, execution, startStream)
     } else {
       startStream()
-      handle = await startAgentRun(request, resolvedDelivery, context)
+      handle = await startAgentRun(request, resolvedDelivery, execution)
     }
   } catch (error) {
     if (!streamStarted) throw error
-    const requestChannel = resolveAgentStreamRequestChannel(
-      `agent:stream:${threadId}`,
-      streamRequestId
-    )
     resolvedDelivery.send(requestChannel, {
       type: "error",
       error: error instanceof Error ? error.message : String(error)
     })
     throw error
   }
-  void handle.completion.catch((error) => {
+  // A main-process stop does not abort the renderer's observer. Close only this
+  // request after cleanup, even if the same thread already has a new run.
+  void handle.completion.then(() => {
+    if (cancelled && streamStarted) resolvedDelivery.send(requestChannel, { type: "done" })
+  }).catch((error) => {
+    if (streamStarted) resolvedDelivery.send(requestChannel, {
+      type: "error", error: error instanceof Error ? error.message : String(error)
+    })
     console.error(`[AutoMode] Managed Agent run failed for thread ${handle.threadId}:`, error)
     emitAppAttention({
       kind: "task-error",
@@ -317,11 +329,9 @@ export async function prepareManagedHarnessSessionGrant(
   threadId: string
 ): Promise<void> {
   if (input.botOperationId) {
-    const { bindManagedFeatureSession, useNativeManagedFeatureExecution } = await import("../bots/feature-service")
-    if (!useNativeManagedFeatureExecution(input.botOperationId)) {
-      bindManagedFeatureSession(input, threadId, input.botOperationId)
-      return
-    }
+    const { bindManagedFeatureSession } = await import("../bots/feature-service")
+    bindManagedFeatureSession(input, threadId, input.botOperationId)
+    return
   }
   const grant = await materializeHarnessFeatureThreadGrant({
     projectId: input.projectId,

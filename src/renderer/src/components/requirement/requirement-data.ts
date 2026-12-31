@@ -1,3 +1,9 @@
+import type {
+  RequirementDesignSource,
+  RequirementPrdManifestDesignExtension,
+  RequirementPrdManifestFunctionDesignExtension
+} from "../../../../shared/requirement-design-source"
+
 export type RequirementModule = {
   moduleId: string
   name: string
@@ -8,7 +14,7 @@ export type RequirementModule = {
 
 export type NeedDesignChoice = "" | "0" | "1"
 
-export type RequirementPrdManifest = {
+export type RequirementPrdManifest = RequirementPrdManifestDesignExtension & {
   prd: {
     name: string
     status: "" | "init" | "draft" | "generated" | "published"
@@ -19,7 +25,7 @@ export type RequirementPrdManifest = {
     htmlFile: string
     htmlId: string
   }
-  functions: Array<{
+  functions: Array<RequirementPrdManifestFunctionDesignExtension & {
     id?: string
     fr: string
     name: string
@@ -34,6 +40,7 @@ export type RequirementPrdManifest = {
 
 export type RequirementRecord = {
   id: string
+  creationEntry?: "draft" | "local"
   allowedSkillNames?: string[]
   threadIds: string[]
   developmentThreadIds: string[]
@@ -43,6 +50,8 @@ export type RequirementRecord = {
   workspaceMissing: boolean
   coreFilesMissing: boolean
   coreFilesMissingReason: string | null
+  createdAt?: string
+  createdAtTimestamp?: number
   updatedAt: string
   updatedAtTimestamp?: number
   system: string
@@ -54,6 +63,7 @@ export type RequirementRecord = {
   initialDescription: string
   skillInstructions?: string
   backgroundUrls?: string[]
+  designSource?: RequirementDesignSource
   needDesign: NeedDesignChoice
   prdManifest: RequirementPrdManifest
   prd: "是" | "否"
@@ -61,6 +71,16 @@ export type RequirementRecord = {
   owner?: RequirementUser
   readOnly?: boolean
   functionCount?: number
+  functionTitles?: string[]
+  epicCode?: string
+  digitalProductName?: string
+  requirementType?: string
+  priority?: string
+}
+
+export function getAssignedRequirementSystem(requirement: Pick<RequirementRecord, "systemId" | "system">): string | null {
+  const name = requirement.system.trim()
+  return requirement.systemId.trim() && name && name !== "未分类需求" ? name : null
 }
 
 export type RequirementUser = {
@@ -115,6 +135,7 @@ export function fromPersistedRequirement(
   const abnormal = item.coreFilesMissing || item.workspaceMissing
   return {
     id: item.reqId,
+    creationEntry: item.creationEntry === "draft" ? "draft" : "local",
     allowedSkillNames: item.allowedSkillNames,
     threadIds: getRequirementThreadIds(item),
     developmentThreadIds: [...new Set(item.developmentThreadIds ?? [])],
@@ -124,6 +145,8 @@ export function fromPersistedRequirement(
     workspaceMissing: item.workspaceMissing,
     coreFilesMissing: item.coreFilesMissing,
     coreFilesMissingReason: item.coreFilesMissingReason,
+    createdAt: formatRequirementTime(item.createdAt),
+    createdAtTimestamp: Date.parse(item.createdAt),
     updatedAt: formatRequirementTime(item.updatedAt),
     updatedAtTimestamp: Date.parse(item.updatedAt),
     system: systemName,
@@ -141,6 +164,7 @@ export function fromPersistedRequirement(
     initialDescription: item.source.initialDescription ?? "",
     skillInstructions: item.source.skillInstructions ?? "",
     backgroundUrls: item.source.backgroundUrls ?? [],
+    designSource: item.source.design,
     needDesign: item.needDesign === "1" || item.needDesign === "0" ? item.needDesign : "",
     prdManifest: item.prdManifest,
     origin: "local",
@@ -182,27 +206,152 @@ export function isRequirementGenerated(requirement: RequirementRecord): boolean 
   return status === "generated" || status === "published"
 }
 
-function getRequirementUpdatedAtTimestamp(requirement: RequirementRecord): number {
-  if (
-    typeof requirement.updatedAtTimestamp === "number" &&
-    Number.isFinite(requirement.updatedAtTimestamp)
-  ) {
-    return requirement.updatedAtTimestamp
+export function getRequirementPrototypeStatus(
+  requirement: Pick<RequirementRecord, "prdManifest">,
+  designSessions: Record<string, { htmlId?: string; htmlFile?: string }> = {}
+): { hasPrototype: boolean; hasPrototypeDesignSession: boolean } {
+  const entries = [requirement.prdManifest.prd, ...requirement.prdManifest.functions, ...Object.values(designSessions)]
+  return {
+    hasPrototype: entries.some((entry) => Boolean(entry.htmlFile?.trim())),
+    hasPrototypeDesignSession: entries.some((entry) => Boolean(entry.htmlId?.trim()))
   }
-  const timestamp = Date.parse(requirement.updatedAt)
-  return Number.isFinite(timestamp) ? timestamp : 0
 }
 
-export function sortRequirementsByUpdatedAt(
-  requirements: RequirementRecord[]
+type RequirementTimeField = "createdAt" | "updatedAt"
+export type RequirementTimeSort = { field: RequirementTimeField; direction: "asc" | "desc" }
+export const DEFAULT_REQUIREMENT_TIME_SORT: RequirementTimeSort = { field: "updatedAt", direction: "desc" }
+
+export function sortRequirementsByTime(
+  requirements: RequirementRecord[],
+  field: RequirementTimeField = "updatedAt",
+  direction: "asc" | "desc" = "desc"
 ): RequirementRecord[] {
   return requirements
-    .map((requirement, index) => ({ requirement, index }))
+    .map((requirement) => {
+      const timestamp =
+        field === "createdAt" ? requirement.createdAtTimestamp : requirement.updatedAtTimestamp
+      const time = typeof timestamp === "number" && Number.isFinite(timestamp)
+        ? timestamp : Date.parse(requirement[field] ?? "")
+      return { requirement, time }
+    })
     .sort((left, right) => {
-      const timestampDifference =
-        getRequirementUpdatedAtTimestamp(right.requirement) -
-        getRequirementUpdatedAtTimestamp(left.requirement)
-      return timestampDifference || left.index - right.index
+      const leftValid = Number.isFinite(left.time)
+      const rightValid = Number.isFinite(right.time)
+      if (leftValid !== rightValid) return leftValid ? -1 : 1
+      return ((direction === "asc" ? 1 : -1) * (left.time - right.time)) || 0
     })
     .map(({ requirement }) => requirement)
+}
+
+export function sortRequirementsByUpdatedAt(requirements: RequirementRecord[]): RequirementRecord[] {
+  return sortRequirementsByTime(requirements)
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function normalizeNeedDesign(value: unknown): NeedDesignChoice {
+  if (value === "1" || value === "0") return value
+  return ""
+}
+
+function asText(value: unknown): string {
+  return typeof value === "string" ? value : ""
+}
+
+function normalizePrdStatus(value: unknown): RequirementPrdManifest["prd"]["status"] {
+  const status = asText(value).trim().toLowerCase()
+  return status === "init" || status === "draft" || status === "generated" || status === "published"
+    ? status
+    : ""
+}
+
+export function normalizeRequirementSpaceManifest(value: unknown): RequirementPrdManifest {
+  const parsed = asRecord(value) ?? {}
+  const prd = asRecord(parsed.prd) ?? {}
+  const functions = Array.isArray(parsed.functions) ? parsed.functions : []
+  const status = normalizePrdStatus(prd.status)
+  const designGenerationId = asText(parsed.designGenerationId)
+  const excluded = Array.isArray(parsed.excludedDesignChanges) ? parsed.excludedDesignChanges : undefined
+  return {
+    ...(designGenerationId && { designGenerationId }),
+    ...(excluded && { excludedDesignChanges: excluded.flatMap(value => {
+      const row = asRecord(value)
+      const pageKey = asText(row?.pageKey)
+      const changeId = asText(row?.changeId)
+      const reason = asText(row?.reason)
+      return pageKey && changeId && reason ? [{ pageKey, changeId, reason }] : []
+    }) }),
+    prd: {
+      name: asText(prd.name),
+      status,
+      description: asText(prd.description),
+      file: asText(prd.file),
+      needDesign: normalizeNeedDesign(prd.needDesign),
+      htmlFile: asText(prd.htmlFile),
+      htmlId: asText(prd.htmlId),
+      ...(asText(prd.prDetailUrl) ? { prDetailUrl: asText(prd.prDetailUrl) } : {})
+    },
+    functions: functions.map((item) => {
+      const functionInfo = asRecord(item) ?? {}
+      const id = asText(functionInfo.id)
+      const sourcePage = asText(functionInfo.sourcePage)
+      const prototypeDesignPageKey = asText(functionInfo.prototypeDesignPageKey)
+      const evidence = Array.isArray(functionInfo.designEvidence) ? functionInfo.designEvidence : undefined
+      return {
+        ...(id ? { id } : {}),
+        ...(sourcePage && { sourcePage }),
+        ...(prototypeDesignPageKey && { prototypeDesignPageKey }),
+        ...(evidence && { designEvidence: evidence.flatMap(value => {
+          const row = asRecord(value)
+          const pageKey = asText(row?.pageKey)
+          if (!pageKey) return []
+          const changeIds = Array.isArray(row?.changeIds)
+            ? row.changeIds.filter((id): id is string => typeof id === "string")
+            : undefined
+          return [{ pageKey, ...(changeIds && { changeIds }) }]
+        }) }),
+        fr: asText(functionInfo.fr),
+        name: asText(functionInfo.name),
+        description: asText(functionInfo.description),
+        file: asText(functionInfo.file),
+        htmlFile: asText(functionInfo.htmlFile),
+        htmlId: asText(functionInfo.htmlId),
+        needDesign: normalizeNeedDesign(functionInfo.needDesign),
+        keywords:
+          Array.isArray(functionInfo.keywords) &&
+          functionInfo.keywords.every((keyword) => typeof keyword === "string")
+            ? [...functionInfo.keywords]
+            : []
+      }
+    })
+  }
+}
+
+export function getRequirementSourceDocumentFiles<T extends { path: string; is_dir?: boolean }>(
+  files: readonly T[]
+): T[] {
+  return files.filter(file => {
+    const path = file.path.replace(/\\/g, "/").replace(/^\/+/, "")
+    return !file.is_dir && path.startsWith("source/") &&
+      path !== "source/design" && !path.startsWith("source/design/")
+  })
+}
+
+export async function deleteOwnedRequirementDesignSessions(
+  requirement: Pick<RequirementRecord, "designSource">,
+  sessionIds: Iterable<string>,
+  deleteSession: (sessionId: string) => Promise<unknown>
+): Promise<void> {
+  if (requirement.designSource) return
+  for (const sessionId of sessionIds) {
+    try {
+      await deleteSession(sessionId)
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("设计会话不存在")) throw error
+    }
+  }
 }

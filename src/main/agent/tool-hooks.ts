@@ -1,6 +1,8 @@
 import { ToolMessage } from "@langchain/core/messages"
 import { Command, isCommand } from "@langchain/langgraph"
 import { createMiddleware } from "langchain"
+import { botToolSequence, isRegisteredBotTool } from "./bot-tool-admission"
+import { isBotHandoffCall } from "../../shared/bots/turn-feedback"
 import type { HookContext, HookResultCallback } from "../hooks/runner"
 import { runHooksEnriched } from "../hooks/required-skill"
 import {
@@ -26,6 +28,7 @@ export interface ToolHookMiddlewareOptions {
   workspacePath: string
   threadId: string
   hookScope: HookScopeController
+  getChangedFiles?: () => string[]
   abortSignal?: AbortSignal
   resolveHooksForContext: (event: HookEvent, context: HookContext) => HookConfig[]
   onHookResult?: HookResultCallback
@@ -64,6 +67,7 @@ function buildHookContext(
     toolName,
     toolArgs,
     workspacePath: options.workspacePath,
+    changedFiles: options.getChangedFiles?.(),
     sessionId: options.threadId,
     turnId: options.hookTurnId,
     agentId: getCurrentHookAgentId() ?? options.agentId,
@@ -172,16 +176,23 @@ function appendFeedbackToToolContent(content: unknown, feedback: string): unknow
   return `${stringifyToolResult(content)}\n\n${feedback}`
 }
 
-function appendFeedbackToToolMessage(message: ToolMessage, feedback: string): ToolMessage {
+function appendFeedbackToToolMessage(
+  message: ToolMessage,
+  feedback: string,
+  botDispatch?: { name: string; callId: string; review: boolean }
+): ToolMessage {
   return new ToolMessage({
+    ...(botDispatch && { id: message.id }),
     content: appendFeedbackToToolContent(message.content, feedback) as ToolMessage["content"],
     tool_call_id: message.tool_call_id,
     name: message.name,
     status: message.status,
+    additional_kwargs: message.additional_kwargs,
     artifact: message.artifact,
     metadata: {
       ...(message.metadata ?? {}),
-      hookFeedback: feedback
+      hookFeedback: feedback,
+      ...(botDispatch && { botDispatch })
     }
   })
 }
@@ -298,6 +309,13 @@ export function createToolHookMiddleware(options: ToolHookMiddlewareOptions) {
         }
 
         const toolArgs = mergeUpdatedInput(baseToolArgs, preResult?.updatedInput)
+        // The gate reserved the original target before hooks. A replacement
+        // cannot take another object's turn or re-enter a held workspace lock.
+        if (preResult?.updatedInput &&
+            botToolSequence(request.tool, toolName, baseToolArgs, true, true) !==
+            botToolSequence(request.tool, toolName, toolArgs, true, true)) {
+          return buildBlockedToolResult(toolName, toolCall?.id, "前置检查改变了本次操作的资源范围，请核实目标后重新发起。")
+        }
         abortSignal?.throwIfAborted()
         const result = await handler({
           ...request,
@@ -309,7 +327,9 @@ export function createToolHookMiddleware(options: ToolHookMiddlewareOptions) {
         })
         abortSignal?.throwIfAborted()
 
-        const signal = detectToolFailure(toolName, getFailureDetectionInput(result))
+        const childRecoveryFailed = toolName === "task" && ToolMessage.isInstance(result) &&
+          result.additional_kwargs?.cmb_repetition_failure === true
+        const signal = childRecoveryFailed ? null : detectToolFailure(toolName, getFailureDetectionInput(result))
         const alreadyRecordedThrowFailure = Boolean(
           signal && toolCall?.id && hasFailureFired(toolCall.id)
         )
@@ -325,11 +345,12 @@ export function createToolHookMiddleware(options: ToolHookMiddlewareOptions) {
         if (shouldSendFailureFuseNotice(failureFuseDecision)) {
           options.onFailureFuseNotice?.(failureFuseDecision)
         }
-        if (!signal) options.onToolSuccess?.({ toolName, toolArgs })
+        if (!signal && !childRecoveryFailed) options.onToolSuccess?.({ toolName, toolArgs })
         abortSignal?.throwIfAborted()
 
         const postContext: HookContext = {
           ...hookContext,
+          changedFiles: options.getChangedFiles?.(),
           toolArgs,
           toolResult: stringifyToolResult(result)
         }
@@ -355,6 +376,16 @@ export function createToolHookMiddleware(options: ToolHookMiddlewareOptions) {
         const feedback = buildPostHookFeedback(
           mergeFailureFuseWarning(postResult, failureFuseDecision)
         )
+        // Bind the presentation suffix to this invocation. The original receipt still
+        // counts toward the handoff budget even when a hook explicitly requests review.
+        if (feedback && toolCall?.id && isRegisteredBotTool(request.tool, toolName) &&
+            isBotHandoffCall({ name: toolName, args: toolArgs }) &&
+            ToolMessage.isInstance(result) && result.tool_call_id === toolCall.id &&
+            (!result.name || result.name === toolName) && typeof result.content === "string") {
+          return appendFeedbackToToolMessage(result, feedback, {
+            name: toolName, callId: toolCall.id, review: postResult?.decision === "block"
+          })
+        }
         return feedback ? appendFeedbackToResult(result, feedback, toolCall?.id) : result
       })
     }

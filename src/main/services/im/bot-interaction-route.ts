@@ -12,13 +12,17 @@ export interface BotInteractionRoute {
   botEventId?: string
   botBindingRef?: string
   senderId?: string
+  senderName?: () => string | undefined
+  addressed?: { refs: string[]; names: string[]; groupName: string; taskId: string }
   isCurrent: () => boolean
+  /** Retain an in-flight question during a transport loss. Never authorizes an answer. */
+  isQuestionSuspended?: (requestId: string) => boolean
   featureBindingId?: string
   durableBindingId?: string
   spaceId?: string
   onQuestionDelivered?: (requestId: string) => void
   sendAppApprovalNotice?: (requestId: string) => boolean
-  sendQuestionText?: (deliveryId: string, text: string) => Promise<boolean>
+  sendQuestionText?: (deliveryId: string, text: string, refs?: string[]) => Promise<boolean>
   onQuestionUndeliverable?: (requestId: string) => void
   /** Present only on a project execution delegated from this Bot conversation. */
   featureGate?: {
@@ -42,13 +46,24 @@ export interface DurableImWorkInputs {
   reserveReference(requestId: string, reference: WorkInputImReference, answers?: UserInputResponse["answers"]): void
   recoverQuestion?(key: { requestId: string } | WorkInputImReference, principalId: string, conversationKey: string): RecoveredGroupQuestion | undefined
   answerRecovered?(response: UserInputResponse, principalId: string, conversationKey: string): boolean
-  sendText(bindingId: string, deliveryId: string, text: string, isCurrent: () => boolean): Promise<boolean>
+  sendText(bindingId: string, deliveryId: string, text: string, isCurrent: () => boolean, refs?: string[]): Promise<boolean>
 }
 interface ThreadRoutes {
   route?: BotInteractionRoute
   forQuestion?: () => BotInteractionRoute | undefined
 }
+interface GroupMembers {
+  supported: () => boolean
+  search: (bindingId: string, keyword: string, offset: number, businessRole?: string) => Promise<import("../../../shared/bots/im-mentions").BotImGroupMemberPage>
+}
+
 class BotInteractionRoutes {
+  members?: GroupMembers
+  setGroupMembers(handler: GroupMembers): () => void {
+    this.members = handler
+    return () => { if (this.members === handler) this.members = undefined }
+  }
+
   private bindingListeners = new Set<(bindingId: string, spaceId?: string) => void>()
   onBindingInvalidated(listener: (bindingId: string, spaceId?: string) => void): () => void {
     this.bindingListeners.add(listener)
@@ -62,6 +77,19 @@ class BotInteractionRoutes {
     this.workInputs = handler
     return () => { if (this.workInputs === handler) this.workInputs = undefined }
   }
+  // A single question can override the normal audience, never the thread's replies or approvals.
+  private readonly questions = new Map<string, BotInteractionRoute>()
+  addressQuestion(requestId: string, route: BotInteractionRoute): () => void {
+    if (route.kind !== "group" || !route.addressed || !route.isCurrent() || !this.enabled() ||
+        !this.members?.supported() || this.questions.has(requestId)) throw new Error("招乎群提问暂不可用，请检查本群连接。")
+    this.questions.set(requestId, route)
+    return () => { if (this.questions.get(requestId) === route) this.questions.delete(requestId) }
+  }
+  addressedQuestion(threadId: string, requestId: string): BotInteractionRoute | undefined {
+    const route = this.questions.get(requestId)
+    return route?.threadId === threadId ? route : undefined
+  }
+
   private routes = new Map<string, ThreadRoutes>()
   private connected: ((realm: string, principal: string) => boolean) | null = null
   setTransport(check: (realm: string, principal: string) => boolean): () => void {
@@ -134,8 +162,9 @@ export const botInteractionRoutes = new BotInteractionRoutes()
 /** A managed retry waits after its execution turn has ended. Scope its route to
  * the pending decision, not to a live runtime or to all future Feature turns. */
 class BotFeatureDecisionRoutes {
-  private routes = new Map<string, BotInteractionRoute>()
-  register(id: string, route: BotInteractionRoute): void {
+  // A Bot-owned decision without a channel must stay local, even if the thread has a native grant.
+  private routes = new Map<string, BotInteractionRoute | undefined>()
+  register(id: string, route: BotInteractionRoute | undefined): void {
     this.routes.set(id, route)
   }
   clear(): void {

@@ -44,7 +44,7 @@ export type BotReturnTarget = HarnessBoardReturn | {
   kind: "bots-board"
   scope: BotBoardScope
   projectId: string | null
-  tab: "tasks" | "overview" | "chat"
+  tab: "tasks" | "chat"
   preferences: BoardPreferences
 }
 export type BotConversationDestination = { kind: "work"; workId: string; botId: string; projectId?: string } |
@@ -62,11 +62,10 @@ export interface BotViewState {
   boardEnabled?: boolean
   boardScope: BotBoardScope
   boardProjectId: string | null
-  boardProjectTab: "tasks" | "overview" | "chat"
+  boardProjectTab: "tasks" | "chat"
   expandedBoardProjects: string[]
   selectedBoardWorkId: string | null
   boardSearch: string
-  hideChatOrigin: boolean
   activeProjectChatId: Record<string, string>
   returnTarget: BotReturnTarget | null
   destination: BotConversationDestination | null
@@ -83,6 +82,7 @@ export interface BotViewState {
   accentMode: "neutral" | "bot"
   sidebarWidth: number
   detailWidth: number
+  pinnedProjectIds?: string[]
   pinnedBotIds: string[]
   /** Optional mixed Bot/group order; older preferences retain their existing layout. */
   pinnedConversationIds?: string[]
@@ -137,7 +137,6 @@ export const DEFAULT_BOT_VIEW: BotViewState = {
   expandedBoardProjects: [],
   selectedBoardWorkId: null,
   boardSearch: "",
-  hideChatOrigin: false,
   activeProjectChatId: {},
   returnTarget: null,
   destination: null,
@@ -182,18 +181,14 @@ export function boardWorkConversation(work: BotBoardWorkItem, target: "execution
 export function boardPreferences(view: BotViewState): BoardPreferences {
   return {
     search: view.boardSearch,
-    hideChatOrigin: view.hideChatOrigin,
-    selectedWorkId: view.selectedBoardWorkId,
-    showClosedColumns: Boolean(view.showClosedBoardColumns)
+    selectedWorkId: view.selectedBoardWorkId
   }
 }
 
 export function boardPreferencesPatch(patch: Partial<BoardPreferences>): Partial<BotViewState> {
   return {
     ...(patch.search === undefined ? {} : { boardSearch: patch.search }),
-    ...(patch.hideChatOrigin === undefined ? {} : { hideChatOrigin: patch.hideChatOrigin }),
-    ...(patch.selectedWorkId === undefined ? {} : { selectedBoardWorkId: patch.selectedWorkId }),
-    ...(patch.showClosedColumns === undefined ? {} : { showClosedBoardColumns: patch.showClosedColumns })
+    ...(patch.selectedWorkId === undefined ? {} : { selectedBoardWorkId: patch.selectedWorkId })
   }
 }
 
@@ -252,7 +247,7 @@ export function enterBotsHubPatch(view: BotViewState | undefined): Partial<BotVi
   }
 }
 
-type PersistedBotViews = { hosts: Record<string, BotViewState> }
+type PersistedBotViews = { hosts: Record<string, BotViewState>; projectGuideSeen?: boolean }
 
 export function migrateBotViews(persisted: unknown): PersistedBotViews {
   const previous = persisted as { hosts?: Record<string, Partial<BotViewState>> } | undefined
@@ -291,8 +286,7 @@ export const clampBotPanelWidth = (kind: "sidebar" | "detail", width: number): n
       ? 264
       : 320
 
-interface BotViewStore {
-  hosts: Record<string, BotViewState>
+interface BotViewStore extends PersistedBotViews {
   newChatDrafts: Record<string, BotNewChatDraft>
   updateNewChat(hostId: string, draft: BotNewChatDraft | undefined): void
   update(hostId: string, patch: Partial<BotViewState>): void
@@ -300,7 +294,7 @@ interface BotViewStore {
 
 /** Conversation drafts/streams still belong to ThreadContext after the composer hands off. */
 export const useBotViewStore = create<BotViewStore>()((set, get, api) =>
-  persist<BotViewStore, [], [], Pick<BotViewStore, "hosts">>(
+  persist<BotViewStore, [], [], PersistedBotViews>(
     (persistedSet) => ({
       hosts: {},
       newChatDrafts: {},
@@ -337,7 +331,7 @@ export const useBotViewStore = create<BotViewStore>()((set, get, api) =>
       name: "cmb-bots-view-v1",
       version: 1,
       migrate: migrateBotViews,
-      partialize: (state) => ({ hosts: state.hosts })
+      partialize: ({ hosts, projectGuideSeen }) => ({ hosts, projectGuideSeen })
     }
   )(set, get, api)
 )

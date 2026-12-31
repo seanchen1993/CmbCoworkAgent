@@ -4,9 +4,21 @@ import { botTaskGroupId, usesBotAttachmentLayout, type BotDefinition, type BotTa
 import { projectVisibleChatSearchContent } from "../../../shared/chat-search-visible-content"
 import { projectMarkdownVisibleText } from "../../../shared/markdown-visible-text"
 import type { ThreadStateSummary } from "./thread-context"
-import { BOT_REPLY_FILES_PREFIX } from "../../../shared/bots/file-delivery"
+import { visiblePeerReply } from "../../../shared/bots/peer-reply"
 import { stripSkillUseBlockForDisplay } from "../../../shared/skill-use-block"
 import { botWorkResultLabel } from "../../../shared/bots/work-result"
+
+export const BOT_TASK_STATE_LABELS: Record<BotTask["state"], string> = {
+  queued: "等待执行",
+  running: "正在处理",
+  waiting_user: "等待你确认",
+  completed: "已完成",
+  failed: "执行失败",
+  cancelled: "已停止",
+  interrupted: "已中断",
+  superseded: "已由新消息接续",
+  outcome_unknown: "需要核对结果"
+}
 
 /** Background work outlives the launching Bot turn; reuse the Runtime's sidebar summary. */
 export function botConversationState(
@@ -103,9 +115,7 @@ export function botTaskPreview(task: BotTask): string {
       const end = text.indexOf("）。\n", prefix.length)
       if (end >= 0) text = text.slice(end + 3)
     }
-    const appendix = text.indexOf(BOT_REPLY_FILES_PREFIX)
-    if (appendix >= 0) text = text.slice(0, appendix)
-    text = `${task.origin.fromBotName ?? "其他 Bot"}：${text}`
+    text = `${task.origin.fromBotName ?? "其他 Bot"}：${visiblePeerReply(text, task.origin.replyFiles).message}`
   }
   return projectMarkdownVisibleText(text).text
 }

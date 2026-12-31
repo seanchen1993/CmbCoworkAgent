@@ -2,10 +2,17 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
 import initSqlJs from "sql.js"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
   readBrowserProfileImportData
 } from "../../../src/main/browser/chrome/browser-profile-importer"
+
+// The import must work without creating any scratch copy of the browser database.
+vi.mock("fs/promises", async (load) => ({
+  ...await load<typeof import("fs/promises")>(),
+  mkdtemp: vi.fn(async () => { throw new Error("No temp directory available") }),
+  copyFile: vi.fn(async () => { throw new Error("No temp file available") })
+}))
 
 function writeJson(filePath: string, value: unknown): void {
   writeFileSync(filePath, JSON.stringify(value), "utf8")

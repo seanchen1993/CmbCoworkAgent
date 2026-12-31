@@ -9,6 +9,22 @@ function storageWith(value: string | null): Pick<Storage, "getItem" | "setItem">
 }
 
 describe("sidebar pinning", () => {
+  it("keeps the sidebar available when the localStorage getter itself is blocked", () => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage")
+    try {
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        get: () => {
+          throw new Error("Storage access denied")
+        }
+      })
+      expect(readStoredStringSet("threads:collapsedProjects")).toEqual(new Set())
+    } finally {
+      if (previous) Object.defineProperty(globalThis, "localStorage", previous)
+      else Reflect.deleteProperty(globalThis, "localStorage")
+    }
+  })
+
   it("reads only string values from the persisted JSON array", () => {
     const storage = storageWith('["alpha", 1, null, "beta"]')
 

@@ -5,6 +5,7 @@ import { createAgent, createMiddleware } from "langchain"
 import { compatibilityToolMiddleware, projectLegacyWorkUpdates } from "./compatibility-tools"
 import { filterTaskSubagentTools } from "./runtime-tool-catalog"
 import { createBotWorkTools } from "../bots/work-tools"
+import { WorkUpdateUnavailable } from "../bots/work-update-policy"
 import type { LocalBotHost } from "../bots/host"
 
 const old = ["bot_work_comment_add", "bot_work_report_outcome"]
@@ -18,6 +19,38 @@ const receipts = calls.map(call => new ToolMessage({
 const followup = new HumanMessage("请继续")
 
 describe("Bot task update protocol", () => {
+  it.each([false, true])("keeps the catalog stable and returns a terminal receipt after a late update (legacy=%s)", async legacy => {
+    const task = { id: "task", workId: "work", ...(legacy ? { legacyWorkUpdates: true as const } : {}) }
+    const reject = vi.fn(() => { throw new WorkUpdateUnavailable() })
+    const host = {
+      workToolSource: () => ({ ...task, origin: { kind: "user" } }),
+      reportBoardOutcome: reject, updateWorkProgress: reject
+    }
+    const tools = createBotWorkTools(task, () => host as unknown as LocalBotHost, new AbortController().signal, undefined, true)
+      .filter(t => old.includes(t.name) || ["bot_work_update", "bot_work_set_followup"].includes(t.name))
+    const offered: string[][] = []
+    const agent = createAgent({
+      model: new FakeListChatModel({ responses: ["unused"] }), tools,
+      middleware: [...compatibilityToolMiddleware(tools), createMiddleware({
+        name: "changeWhileGenerating",
+        wrapModelCall(request) {
+          offered.push(request.tools.map(t => "name" in t ? String(t.name) : ""))
+          if (offered.length > 1) return new AIMessage("已在正文中回复")
+          return new AIMessage({ content: "", tool_calls: [{ name: legacy ? old[1] : "bot_work_update",
+            id: "late", args: { status: "in_review", summary: "已核对" } }] })
+        }
+      })] as const
+    })
+    const { messages } = await agent.invoke({ messages: [followup] })
+    const expected = ["bot_work_set_followup", ...(legacy ? old : ["bot_work_update"])]
+    expect(offered).toEqual([expected, expected])
+    expect(reject).toHaveBeenCalledOnce()
+    const receipt = messages.find(m => ToolMessage.isInstance(m) && m.tool_call_id === "late")
+    expect(JSON.parse(String(receipt?.content))).toMatchObject({
+      retryable: false, code: "WORK_UPDATE_UNAVAILABLE", action: "return_final_answer"
+    })
+  })
+
   it("projects completed old pairs only in outbound history, with the source graph unchanged", () => {
     const history = [assistant, receipts[1], receipts[0], followup]
     const before = JSON.stringify(history)

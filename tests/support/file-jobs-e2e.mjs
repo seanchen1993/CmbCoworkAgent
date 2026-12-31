@@ -85,10 +85,10 @@ async function verifyBitmapPaste(app, page, editor, png) {
       Object.defineProperty(event, "clipboardData", { value: transfer })
       window.bTrustedBitmap = event.isTrusted
     }, { capture: true, once: true }))
-    await app.evaluate(({ BrowserWindow }) => {
-      const win = BrowserWindow.getAllWindows().find(window => !window.isDestroyed() && window.isVisible())
-      win.webContents.paste()
-    })
+    // Target this exact renderer even if the test window is running offscreen.
+    const win = await app.browserWindow(page)
+    try { await win.evaluate(window => window.webContents.paste()) }
+    finally { await win.dispose() }
   }
   try {
     assert.equal(await page.evaluate(() => window.api.file.clipboardImage()), null)
@@ -261,7 +261,8 @@ async function verifyPendingDraftReload(page, threadId, title, project = false) 
   }
   await move(true)
   await page.reload({ waitUntil: "domcontentloaded" })
-  if (project) await page.getByRole("tab", { name: "项目模式" }).click()
+  if (project) await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+  if (project) await page.getByRole("option", { name: "项目模式", exact: true }).click()
   await page.getByText(title, { exact: true }).first().click()
   await chart.getByRole("button", { name: "重新选择 " + name }).waitFor()
   assert.equal(await editor.inputValue(), question + "LR")
@@ -527,7 +528,8 @@ export async function verifyProjectJobs({ page, workspacePath, requests, png, la
     return threads
   }, workspacePath)
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByRole("tab", { name: "项目模式" }).click()
+  await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+  await page.getByRole("option", { name: "项目模式", exact: true }).click()
   const guide = page.getByRole("button", { name: "知道了，不再提示" })
   await guide.waitFor({ timeout: 3000 }).catch(() => undefined)
   if (await guide.isVisible()) await guide.click()
@@ -565,7 +567,8 @@ export async function verifyProjectJobs({ page, workspacePath, requests, png, la
     if (large) assert.ok(JSON.stringify(content).includes("D1_LONG_BODY"))
     assert.ok(JSON.stringify(content.slice(image + 1)).includes(after))
   }
-  await page.getByRole("tab", { name: "对话模式" }).click()
+  await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+  await page.getByRole("option", { name: "对话模式", exact: true }).click()
   console.log("Both project composers opened from project mode, parsed a dropped report and delivered its row and figure on HTTP")
 }
 

@@ -144,6 +144,26 @@ describe("thread list metadata projection", () => {
     }
   })
 
+  it("retains the provisional marker in bounded metadata but excludes draft and requirement rows from ordinary sidebar pages", () => {
+    const database = new DatabaseSync(":memory:")
+    try {
+      createThreadsTable(database)
+      const insert = database.prepare("INSERT INTO threads (thread_id, created_at, updated_at, metadata) VALUES (?, ?, ?, ?)")
+      insert.run("provisional", 3, 3, JSON.stringify({ projectName: "x".repeat(8192),
+        workspacePath: "y".repeat(8192), productDraftInit: true }))
+      insert.run("requirement", 2, 2, JSON.stringify({ productDraftInit: false, requirementId: "req" }))
+      insert.run("chat", 1, 1, "{}")
+      const request = { type: "read-list-page" as const, requestId: 1, databasePath: ":memory:",
+        cancellationBuffer: new SharedArrayBuffer(4), limit: 3, byteBudget: 256 * 1024 }
+      const summary = readThreadSummaryPage(database, request)
+      expect(summary.threads[0].metadata?.productDraftInit).toBe(true)
+      expect(readThreadSummaryPage(database, { ...request, sidebar: { sort: "updated" } })
+        .threads.map(thread => thread.thread_id)).toEqual(["chat"])
+    } finally {
+      database.close()
+    }
+  })
+
   it("keeps IM session identity fields in the bounded list page", () => {
     const database = new DatabaseSync(temporaryDatabasePath("im-list.sqlite"))
     try {

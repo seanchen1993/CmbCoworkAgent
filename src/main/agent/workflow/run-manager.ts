@@ -1,3 +1,4 @@
+import type { AgentToolBatch } from "../../../shared/tool-phase"
 import { BrowserWindow, webContents, type WebContents } from "electron"
 import { mkdir, stat, writeFile } from "fs/promises"
 import { join, resolve } from "path"
@@ -208,7 +209,32 @@ const trackedAgentStreamWebContents = new Set<number>()
 // until the next super-step (values frames arrive only per super-step, so a multi-minute tool
 // call would otherwise show "waiting" the whole time). Just a ref swap per frame — the
 // cumulative snapshot is already alive in the run — and cleared when the agent finishes.
-const agentLatestSnapshot = new Map<string, { snapshot: unknown; label: string; startedAt: string }>()
+const agentLatestSnapshot = new Map<string, {
+  snapshot: unknown; label: string; startedAt: string; phases?: AgentToolBatch | null
+}>()
+
+// Use the same viewing interest as snapshots, without serializing the transcript
+// on every phase transition. Never attach live state to a persisted snapshot.
+function emitAgentPhases(
+  threadId: string, runId: string, agentIndex: number, startedAt: string,
+  phases: AgentToolBatch | null, viewer?: WebContents
+): void {
+  const key = agentStreamInterestKey(threadId, runId, agentIndex)
+  const latest = agentLatestSnapshot.get(key)
+  if (!latest || latest.startedAt !== startedAt) return
+  latest.phases = phases
+  const recipients = agentStreamInterest.get(key)
+  if (!recipients) return
+  for (const id of recipients) {
+    if (viewer && id !== viewer.id) continue
+    try {
+      const wc = viewer ?? webContents.fromId(id)
+      if (wc && !wc.isDestroyed()) wc.send(WORKFLOW_AGENT_STREAM_CHANNEL_PREFIX + threadId, {
+        runId, agentIndex, startedAt, phases
+      })
+    } catch { /* A closed viewer must not affect the run. */ }
+  }
+}
 
 /** Serialize ONE agent snapshot and send it to a single webContents (catch-up on open).
  * Best-effort + display-only: never throws, never touches the run. */
@@ -300,6 +326,7 @@ export function setWorkflowAgentStreamInterest(
     const latest = agentLatestSnapshot.get(key)
     if (latest) {
       sendAgentSnapshotTo(webContents, threadId, runId, agentIndex, latest.label, latest.startedAt, latest.snapshot)
+      if (latest.phases) emitAgentPhases(threadId, runId, agentIndex, latest.startedAt, latest.phases, webContents)
     }
   } else {
     const ids = agentStreamInterest.get(key)
@@ -353,7 +380,10 @@ function emitWorkflowAgentSnapshot(
   const interestKey = agentStreamInterestKey(parentThreadId, runId, agentIndex)
   // Remember the latest frame for catch-up on a LATER open (see setWorkflowAgentStreamInterest),
   // even when nobody is watching yet — a ref swap, no serialize/clone. Cleared on finish.
-  agentLatestSnapshot.set(interestKey, { snapshot, label, startedAt })
+  const previous = agentLatestSnapshot.get(interestKey)
+  agentLatestSnapshot.set(interestKey, {
+    snapshot, label, startedAt, phases: previous?.startedAt === startedAt ? previous.phases : undefined
+  })
   // Gate: do NOTHING further (no serialize, no clone, no send) unless a renderer is actively
   // viewing THIS agent. Just a Map.has — near-zero cost for everyone else.
   if (!agentStreamInterest.has(interestKey)) return
@@ -364,6 +394,8 @@ function emitWorkflowAgentSnapshot(
         // send ONLY to the webContents that registered interest for THIS agent — never a
         // getAllWindows() broadcast — so other windows (a different agent, pet/login
         // windows) never receive this agent's tool data or pay any IPC.
+        const current = agentLatestSnapshot.get(interestKey)
+        if (current && (current.startedAt !== startedAt || current.snapshot !== snapshot)) return
         const recipients = agentStreamInterest.get(interestKey)
         if (!recipients || recipients.size === 0) return
         const snapshotMessages = serializeWorkflowAgentSnapshotMessages(snapshot)
@@ -928,11 +960,14 @@ class WorkflowRunManager {
    * callers that cannot await. */
   async isBusyForThreadAsync(
     threadId: string,
-    workspacePath: string | undefined
+    workspacePath: string | undefined,
+    strict = false
   ): Promise<boolean> {
     if (this.isActive(threadId)) return true
     if (!workspacePath) return this.isActive(threadId)
-    const pending = await this.hasDeliverablePendingNotificationAsync(workspacePath, threadId)
+    const pending = strict
+      ? await this.hasDeliverablePendingNotificationExceptAsync(workspacePath, threadId, undefined, true)
+      : await this.hasDeliverablePendingNotificationAsync(workspacePath, threadId)
     return pending || this.isActive(threadId)
   }
 
@@ -1076,7 +1111,8 @@ class WorkflowRunManager {
   async hasDeliverablePendingNotificationExceptAsync(
     workspacePath: string,
     threadId: string,
-    except: { runId: string; startedAt: string } | undefined
+    except: { runId: string; startedAt: string } | undefined,
+    strict = false
   ): Promise<boolean> {
     const isCurrentDelivery = (runId: string, startedAt: string): boolean =>
       except !== undefined && runId === except.runId && startedAt === except.startedAt
@@ -1096,7 +1132,8 @@ class WorkflowRunManager {
       (await findUndeliveredTerminalRunAsync(
         workspacePath,
         threadId,
-        (run) => !isCurrentDelivery(run.runId, run.startedAt) && deliverableByRunId(run.runId)
+        (run) => !isCurrentDelivery(run.runId, run.startedAt) && deliverableByRunId(run.runId),
+        strict
       )) !== null
     )
   }
@@ -1258,6 +1295,11 @@ class WorkflowRunManager {
         const resumeToolStreamKeys = new Set(
           runStore.state.journal.map((item) => `${item.hash}_c${item.index}`)
         )
+        // Most gateways report tokens only at EOF. Early cancellation would
+        // bypass a hard budget by removing the very message it meters.
+        const subagentDeps = request.tokenBudget == null || !request.subagentDeps.repetitionChannels
+          ? request.subagentDeps
+          : { ...request.subagentDeps, repetitionChannels: undefined }
         const engineResult = await runWorkflowEngine({
           parsed: request.parsed,
           runStore,
@@ -1269,6 +1311,7 @@ class WorkflowRunManager {
           // agents instead of replaying the old model's cached result. (#1)
           defaultModelId: request.subagentDeps.defaultModelId,
           runExclusiveFileWrite: request.runExclusiveFileWrite,
+          meterDiscardedTokens: !!subagentDeps.repetitionChannels,
           subagentRunner: async (subRequest) => {
             // Display-only tool stream (best-effort; never affects the run): keep this
             // agent's latest "values" snapshot, broadcast it live while it's being
@@ -1305,7 +1348,8 @@ class WorkflowRunManager {
             const spawn = (
               worktreeIsolation?: WorkflowWorktreeIsolationBoundary
             ): Promise<WorkflowSubagentResult> =>
-              runWorkflowSubagent(request.subagentDeps, {
+              runWorkflowSubagent(subagentDeps, {
+                onDiscardedTokens: subRequest.onDiscardedTokens,
                 prompt: subRequest.prompt,
                 schema: subRequest.schema,
                 model: subRequest.model,
@@ -1324,6 +1368,9 @@ class WorkflowRunManager {
                 disallowedTools: subRequest.disallowedTools,
                 shellAccess: subRequest.shellAccess,
                 worktreeIsolation,
+                onPhases: subagentDeps.desktopAgentPhases && runStore.state.notificationOwner === "desktop"
+                  ? phases => emitAgentPhases(request.threadId, request.runId, subRequest.agentIndex, now, phases)
+                  : undefined,
                 onValues: (snapshot) => {
                   latestSnapshot = snapshot
                   emitWorkflowAgentSnapshot(

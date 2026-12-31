@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react"
+import { canRetryDmBinding } from "@/lib/bot-message-channels"
+import { botChannelPolicy } from "../../../../shared/bots/channel-policy"
+import { ImMentionLabels } from "./ImMentionLabels"
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import {
   ArrowRight,
+  ArrowRightLeft,
   ArrowUpRight,
   Check,
   ChevronDown,
@@ -10,15 +14,26 @@ import {
   Users
 } from "lucide-react"
 import "./bot-im-channel-dialog.css"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { BotImGroupMembers } from "./BotImGroupMembers"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
 import { usesBotMainThread, type BotGroupContextSelection, type BotImBinding, type BotImConversation, type BotImReplacement } from "../../../../shared/bots/im-channel"
 import type { BotMockFeedEntry } from "../../../../shared/bots/mock-channel"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
-import { BotGroupChatStart, groupStartDraft } from "./BotGroupChatStart"
+import {
+  ZhaohuGroupMethod, ZhaohuGroupName, ZhaohuGroupFooter,
+  ZhaohuGroupResult, type GroupCreationOutcome
+} from "./ZhaohuGroupCreation"
+import { ZhaohuGroupMembers } from "./ZhaohuGroupMembers"
+import { handleDirectoryEscape, useGroupInvitees } from "./use-group-invitees"
+import { useZhaohuGroupDraft } from "./use-zhaohu-group-draft"
+import { BotGroupChatStart } from "./BotGroupChatStart"
+import { groupStartDraft, useGroupStartSelection } from "./use-group-start-selection"
 import { BotImGroupConnection } from "./BotImGroupConnection"
-import { BotImGroupReceipt } from "./BotImGroupReceipt"
+import { BotImBindingReceipt } from "./BotImBindingReceipt"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { refreshBotImHistory } from "@/lib/bot-im-history"
+import { cn } from "@/lib/utils"
 
 const bindingLabels = {
   pending: "等待绑定",
@@ -43,10 +58,70 @@ const states: Record<string, string> = {
 }
 const button = "bot-im-connect-button"
 const zhaohuBotMention = "@CMBDevClaw Bot"
-const importListFormat = new Intl.ListFormat("zh-CN")
 function importSummary(history: boolean, workCount: number, workspace: boolean) {
   return [workCount ? `${workCount} 项任务` : "", history ? "私聊记录" : "", workspace ? "私聊工作空间" : ""]
     .filter(Boolean).join("、")
+}
+
+function bindingSection(binding: BotImBinding) {
+  if (binding.state === "revoked" || binding.state === "expired") return "history"
+  return binding.localError ? "failed" : binding.state
+}
+
+function BindingSections({ bindings, partial, currentLabel = "当前接入", onCollapseHistory, children }: {
+  bindings: BotImBinding[]
+  partial: boolean
+  currentLabel?: string
+  onCollapseHistory(): void
+  children(binding: BotImBinding): ReactNode
+}) {
+  const sections: Record<ReturnType<typeof bindingSection>, BotImBinding[]> = {
+    active: [], pending: [], failed: [], history: []
+  }
+  for (const binding of bindings) sections[bindingSection(binding)].push(binding)
+  const { active, pending, failed, history } = sections
+  // The gateway pages all states together. A partial page cannot establish a total.
+  const count = (n: number) => partial ? `已加载 ${n}` : n
+  const section = (label: string, items: BotImBinding[]) => (
+    <section className="bot-im-connect-section" aria-label={label}>
+      <h3>{label} <span>{count(items.length)}</span></h3>
+      {items.map(children)}
+    </section>
+  )
+  return <>
+    {section(currentLabel, active)}
+    {failed.length > 0 && section("需要处理", failed)}
+    {pending.length > 0 && section("待绑定指令", pending)}
+    {history.length > 0 && (
+      <details className="bot-im-connect-archive" onToggle={event => {
+        if (!event.currentTarget.open) onCollapseHistory()
+      }}>
+        <summary>
+          历史接入记录 <span>{count(history.length)}</span>
+          <ChevronDown size={14} aria-hidden="true" />
+        </summary>
+        {history.map(children)}
+      </details>
+    )}
+  </>
+}
+
+interface BindingOperation {
+  operationId: string
+  selection?: BotGroupContextSelection
+  replace?: BotImReplacement | null
+  label?: string
+}
+
+function readOperation(key: string): BindingOperation | null {
+  const saved = localStorage.getItem(key)
+  if (!saved) return null
+  try {
+    return JSON.parse(saved)
+  } catch {
+    localStorage.removeItem(key)
+    return null
+  }
 }
 
 export interface SpaceImDialogTarget {
@@ -55,10 +130,24 @@ export interface SpaceImDialogTarget {
   spaceId: string
   initialKind?: "group" | "dm"
   replaceBindingId?: string
+  syncedGroupName?: string
+  /** The project toolbar can open before the first project conversation. */
+  createGroup?: { threadId: string | null; initialCreate?: boolean; backLabel?: string; onConnected(): void }
   onBound?: () => void | Promise<void>
 }
 
-export function BotImChannelDialog({
+export function BotImChannelDialog(props: Parameters<typeof ChannelSetup>[0]) {
+  const [personal, setPersonal] = useState(false)
+  const group = props.group
+  const dedicated = group && !group.spaceProjectId && group.state === "active" &&
+    group.bindingVersion && group.threadId && !usesBotMainThread(group.contextMode)
+  if (personal && dedicated) return <ChannelSetup {...props} key={group.id + ":" + group.bindingVersion}
+    group={undefined} dmConversation={group} initialKind="dm" onOpenMain={undefined}
+    onClose={() => setPersonal(false)} />
+  return <ChannelSetup {...props} onPersonal={dedicated ? () => setPersonal(true) : undefined} />
+}
+
+function ChannelSetup({
   client,
   bot,
   onClose,
@@ -67,6 +156,9 @@ export function BotImChannelDialog({
   onOpenConversation,
   onOpenSettings,
   group,
+  dmConversation,
+  onPersonal,
+  initialKind,
   spaceProject
 }: {
   client: BotClient
@@ -77,10 +169,23 @@ export function BotImChannelDialog({
   onOpenConversation?(bindingId: string): void | Promise<void>
   onOpenSettings?(): void
   group?: BotImConversation
+  dmConversation?: BotImConversation
+  onPersonal?(): void
+  initialKind?: "group" | "dm"
   spaceProject?: SpaceImDialogTarget
 }) {
   const api = client.im!
+  const dmGroup = dmConversation && { id: dmConversation.id, version: dmConversation.bindingVersion! }
+  const syncGroup = dmConversation && botChannelPolicy(dmConversation.publicationMode).conversation ? dmConversation.title : spaceProject?.syncedGroupName
+  const dmNote = syncGroup
+    ? `App 和招乎私聊中的新消息、附件及 Bot 回复都会同步到「${syncGroup}」，群成员可见。`
+    : "招乎私聊和 App 共用本群的记录与任务。日常对话不会自动发群，群内回复可能参考这里的讨论。"
   const spaceGroup = spaceProject && (spaceProject.initialKind ?? "group") === "group"
+  const projectCreation = spaceGroup ? spaceProject.createGroup : undefined
+  const projectSelection: BotGroupContextSelection | undefined = spaceProject && {
+    mode: "space_connect", spaceId: spaceProject.spaceId, projectId: spaceProject.projectId,
+    ...(spaceProject.replaceBindingId ? { replaceBindingId: spaceProject.replaceBindingId } : {})
+  }
   const boundCallback = useRef<string | null>(null)
   const groupId = group?.id
   const sourceBindingId = group?.bindingId
@@ -89,33 +194,47 @@ export function BotImChannelDialog({
   const [groupBinding, setGroupBinding] = useState<BotImBinding | null>()
   const titleRef = useRef<HTMLHeadingElement>(null)
   const formId = useId()
-  const [status, setStatus] = useState<{
-    connected: boolean
-    available: boolean
-    scope?: string
-    simulatorUrl?: string
-  } | null>(null)
+  const [status, setStatus] = useState<Awaited<ReturnType<typeof api.status>> | null>(null)
   const [targets, setTargets] = useState<BotImBinding[]>([])
   const [targetId, setTargetId] = useState("")
-  const [targetLoading, setTargetLoading] = useState(false)
+  const [loadedTargetsKey, setLoadedTargetsKey] = useState<string | null>(null)
   const targetGeneration = useRef(0)
   const [targetError, setTargetError] = useState<string | null>(null)
-  const [retryOperation, setRetryOperation] = useState<{
-    operationId: string
-    replace?: BotImReplacement
-    selection?: BotGroupContextSelection
-    label?: string
-  } | null>(null)
+  const [retryOperation, setRetryOperation] = useState<BindingOperation | null>(null)
   const [switchNotice, setSwitchNotice] = useState<string | null>(null)
   const [bindings, setBindings] = useState<BotImBinding[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
   const [kind, setKind] = useState<"dm" | "group">(
-    spaceProject ? spaceProject.initialKind ?? "group" : group || bot.threadContext?.mode === "connect_current" ? "group" : "dm"
+    dmGroup ? "dm" : spaceProject ? spaceProject.initialKind ?? "group" : group || bot.threadContext?.mode === "connect_current" ? "group" : initialKind ?? "dm"
   )
   const [groupStart, setGroupStart] = useState(() => groupStartDraft())
-  const [recentWorks, setRecentWorks] = useState<{ key: string; ids: string[] | null }>()
-  const [followingGroupId, setFollowingGroupId] = useState<string | null>(savedReceipt)
-  const [clipboardError, setClipboardError] = useState<string | null>(null)
+  const [newGroup, setNewGroup] = useState(projectCreation?.initialCreate ?? false)
+  const [created, setCreated] = useState<GroupCreationOutcome>()
+  const creation = useZhaohuGroupDraft(bot.name, projectCreation && spaceProject ? {
+    groupName: spaceProject.projectName.slice(0, 97) + "协作群",
+    source: { type: "harness_project", id: spaceProject.projectId }
+  } : { groupName: bot.name + "协作群" }, projectCreation ? spaceProject?.projectName : undefined)
+  const invitees = useGroupInvitees()
+  const resetDraft = creation.reset
+  const { setSelected: setInvitees } = invitees
+  const resetCreation = useCallback(() => {
+    resetDraft()
+    setInvitees([])
+  }, [resetDraft, setInvitees])
+  // Availability is checked by the main process before it reserves a binding.
+  const chooseMethod = (!spaceProject || !!projectCreation) && !group && kind === "group"
+  const creating = chooseMethod && newGroup && !retryOperation
+  const creationBlock = bot.archived || bot.deleting ? "请先恢复 Bot，再创建群聊。"
+    : !api.createGroup ? "当前版本不支持创建招乎群，请更新 App。"
+    : !status?.connected || !status.scope ? "连接招乎后即可创建群聊。"
+    : !status.available ? "当前连接未开启 Bot 接入，请联系管理员。" : undefined
+  const [receiptId, setReceiptId] = useState<string | null>(savedReceipt)
+  const [copyFeedback, setCopyFeedback] = useState<{
+    id: string
+    version: number
+    state: "copying" | "copied" | "failed"
+  } | null>(null)
+  const [showCopyCheck, setShowCopyCheck] = useState(false)
   const [selected, setSelected] = useState<string | null>(savedReceipt)
   const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null)
   const [entries, setEntries] = useState<BotMockFeedEntry[]>([])
@@ -130,13 +249,13 @@ export function BotImChannelDialog({
   const loadedBindingPages = useRef(false)
   const [busy, setBusy] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
-  const [copied, setCopied] = useState<string | null>(null)
   const newInstruction = useRef<string | null>(null)
   const copyButton = useRef<HTMLButtonElement>(null)
   const [error, setError] = useState<string | null>(null)
   const live = useRef(true)
   const loading = useRef(false)
   const connectionScope = useRef<string | null>(null)
+  const accountScope = useRef<string | undefined>(undefined)
   const selection = useRef(selected)
   selection.current = selected
   const merge = (values: BotImBinding[]) =>
@@ -164,15 +283,20 @@ export function BotImChannelDialog({
       const next = await api.status()
       if (!live.current) return
       setStatus(next)
-      if (!next.available) {
-        setGroupBinding(undefined)
-        setError(null)
-        return
-      }
       const scope = next.scope ?? "default"
-      if (connectionScope.current !== null && connectionScope.current !== scope) {
+      const accountChanged = accountScope.current !== undefined && accountScope.current !== next.accountScope
+      accountScope.current = next.accountScope
+      // A lost socket has no principal. Only a change of desktop identity, gateway
+      // or subsequently authenticated principal invalidates the user's draft.
+      if (accountChanged || (next.available && connectionScope.current !== null && connectionScope.current !== scope)) {
+        connectionScope.current = null
+        setGroupStart(groupStartDraft())
+        setRecentWorks(undefined)
         setGroupBinding(undefined)
-        setClipboardError(null)
+        resetCreation()
+        setNewGroup(false)
+        setCreated(undefined)
+        setCopyFeedback(null)
         setBindings([])
         setCursor(null)
         loadedBindingPages.current = false
@@ -180,12 +304,17 @@ export function BotImChannelDialog({
         historyWindow.current = null
         setExpandedHistoryId(null)
         if (!groupId) {
-          setFollowingGroupId(null)
+          setReceiptId(null)
           selection.current = null
           setSelected(null)
         }
         setEntries([])
         setHistoryCursor(null)
+      }
+      if (!next.available) {
+        setGroupBinding(undefined)
+        setError(null)
+        return
       }
       connectionScope.current = scope
       if (groupId) {
@@ -199,7 +328,7 @@ export function BotImChannelDialog({
           if (receipt) merge([receipt])
           else {
             localStorage.removeItem(groupKey + ":receipt")
-            setFollowingGroupId(null)
+            setReceiptId(null)
             setSelected(null)
           }
         }
@@ -220,7 +349,7 @@ export function BotImChannelDialog({
       loading.current = false
       if (live.current) setRefreshing(false)
     }
-  }, [api, bot.id, groupId, groupKey])
+  }, [api, bot.id, groupId, groupKey, resetCreation])
   useEffect(() => {
     live.current = true
     void refresh()
@@ -232,17 +361,23 @@ export function BotImChannelDialog({
       clearInterval(timer)
     }
   }, [refresh])
+  const visibleBindings = spaceProject ? bindings.filter(binding =>
+    binding.kind === (spaceGroup ? "group" : "dm") && binding.spaceProjectId === spaceProject.projectId
+  ) : bindings.filter(binding => !binding.spaceProjectId && binding.dmGroup?.id === dmGroup?.id &&
+    binding.dmGroup?.version === dmGroup?.version)
+  const chosen = visibleBindings.find(binding => binding.id === selected)
+  const chosenSection = chosen && bindingSection(chosen)
   useEffect(() => {
     historyWindow.current = null
     setExpandedHistoryId(null)
     setEntries([])
     setHistoryCursor(null)
     setHistoryNotice(null)
-    void refresh()
-  }, [selected, refresh])
+  }, [selected, chosenSection])
+  useEffect(() => { void refresh() }, [selected, refresh])
   useEffect(() => {
     const id = expandedHistoryId
-    if (!id || selected !== id || followingGroupId === id || !status?.available) return
+    if (!id || selected !== id || receiptId === id || !status?.available) return
     let active = true
     let reading = false
     const readHistory = async () => {
@@ -268,12 +403,13 @@ export function BotImChannelDialog({
     void readHistory()
     const timer = setInterval(() => void readHistory(), 5000)
     return () => { active = false; clearInterval(timer) }
-  }, [api, bot.id, expandedHistoryId, selected, followingGroupId, status?.available])
+  }, [api, bot.id, expandedHistoryId, selected, receiptId, status?.available])
   useEffect(() => {
-    if (!copied) return
-    const timer = setTimeout(() => setCopied(null), 1800)
+    if (copyFeedback?.state !== "copied") return
+    // Restore the copy action, but keep its result visible on the pending receipt.
+    const timer = setTimeout(() => setShowCopyCheck(false), 1800)
     return () => clearTimeout(timer)
-  }, [copied])
+  }, [copyFeedback])
   const action = async (run: () => Promise<void>) => {
     setBusy(true)
     setError(null)
@@ -286,53 +422,47 @@ export function BotImChannelDialog({
     }
   }
   const createKey = groupKey ?? `bot-im-create:${client.hostId}:${status?.scope ?? "default"}:${bot.id}:${kind}` +
-    (spaceProject ? `:${spaceProject.projectId}:${spaceProject.replaceBindingId ?? ""}` : "")
-  const importing = !spaceGroup && kind === "group" && groupStart.start === "import"
-  const shared = usesBotMainThread(bot.threadContext?.mode)
-  const privateHistoryAfter = bot.threadContext?.privateHistoryAfter
-  const includeHistory = importing && groupStart.includeHistory && !shared
-  const includeWorkspaceFiles = importing && groupStart.includeWorkspaceFiles && !shared && privateHistoryAfter === undefined
-  const recentKey = JSON.stringify([createKey, bot.threadId, privateHistoryAfter])
-  const useRecent = importing && groupStart.workIds === undefined && !!client.works?.recentForGroupImport && !shared && !retryOperation && !groupId
-  const recent = useRecent && recentWorks?.key === recentKey ? recentWorks : undefined
-  const awaitingRecent = useRecent && !recent?.ids
-  const workIds = importing ? groupStart.workIds ?? recent?.ids ?? [] : []
-  const needsImport = importing && !awaitingRecent && !includeHistory && !includeWorkspaceFiles && !workIds.length && !retryOperation
-  const importItems = [
-    includeHistory && (privateHistoryAfter === undefined ? "私聊记录" : "恢复私聊后的聊天记录"),
-    includeWorkspaceFiles && "工作区文件",
-    workIds.length > 0 && `${useRecent ? "最近运行的 " : ""}${workIds.length} 项任务`
-  ].filter((item): item is string => typeof item === "string")
-  const recentFailed = recent?.ids === null
-  const retrySelection = retryOperation?.selection
-  const legacyTaskRetry = !!(retrySelection && "workIds" in retrySelection && retrySelection.workIds.length &&
-    !retrySelection.useOriginalTaskWorkspaces)
-  const summary = awaitingRecent ? (recentFailed ? "" : "正在读取最近运行的任务…")
-    : importItems.length ? `${importListFormat.format(importItems)}会带入群聊。${workIds.length && !legacyTaskRetry ? "有专用目录的任务沿用原目录，修改会影响原文件。" : "之后两边各自聊天。"}` : ""
-  useEffect(() => {
-    if (!useRecent || recent || !client.works?.recentForGroupImport) return
-    let active = true
-    client.works.recentForGroupImport(bot.id).then(
-      ids => { if (active) setRecentWorks({ key: recentKey, ids }) },
-      () => { if (active) setRecentWorks({ key: recentKey, ids: null }) }
-    )
-    return () => { active = false }
-  }, [useRecent, recent, recentKey, client.works, bot.id])
-  const target = targets.find((binding) => binding.id === targetId)
+    (spaceProject ? `:${spaceProject.projectId}:${spaceProject.replaceBindingId ?? ""}` :
+      dmGroup ? `:group:${dmGroup.id}:${dmGroup.version}` : "")
+  // A binding retry carries the authenticated scope (createKey). Editable
+  // choices, including the recent task snapshot, belong to the desktop login.
+  const draftKey = JSON.stringify([client.hostId, bot.id, kind, status?.accountScope])
+  const {
+    selection: startSelection, shared, needsImport, awaitingRecent, includeWorkspaceFiles,
+    legacyTaskRetry, setRecentWorks, picker
+  } = useGroupStartSelection({
+    bot, works: client.works, groupStart, createKey: draftKey, enabled: !spaceGroup && kind === "group",
+    reconnecting: !!groupId, retrying: !!retryOperation, retrySelection: retryOperation?.selection
+  })
+  const targetLoading = !!api.replacementTargets && !creating && !groupId && !spaceGroup &&
+    !!status?.available && loadedTargetsKey !== createKey
+  const target = targets.find((binding) => binding.kind === kind && binding.id === targetId)
   const loadTargets = useCallback(async () => {
     const generation = ++targetGeneration.current
-    if (groupId || spaceGroup || !status?.available || !api.replacementTargets) {
+    setLoadedTargetsKey(null)
+    if (creating || groupId || spaceGroup || !status?.available || !api.replacementTargets) {
       setTargets([])
       setTargetId("")
       setTargetError(null)
-      setTargetLoading(false)
       return
     }
-    setTargetLoading(true)
     setTargetError(null)
     try {
       const values = await api.replacementTargets(kind)
       if (!live.current || generation !== targetGeneration.current) return
+      if (kind === "dm" && values.length > 1) {
+        setTargets([])
+        setTargetId("")
+        setTargetError("检测到多个私聊绑定，请刷新并核对当前接入。")
+        return
+      }
+      if (kind === "dm" && values.length === 1) {
+        const saved = readOperation(createKey)
+        if (saved && !canRetryDmBinding(saved.replace, values[0])) {
+          localStorage.removeItem(createKey)
+          setRetryOperation(null)
+        }
+      }
       setTargets(values)
       setTargetId((id) =>
         values.some((binding) => binding.id === id)
@@ -345,63 +475,55 @@ export function BotImChannelDialog({
       if (live.current && generation === targetGeneration.current)
         setTargetError(botErrorMessage(cause))
     } finally {
-      if (live.current && generation === targetGeneration.current) setTargetLoading(false)
+      if (live.current && generation === targetGeneration.current) setLoadedTargetsKey(createKey)
     }
-  }, [api, groupId, kind, spaceGroup, status?.available, status?.scope])
+  }, [api, groupId, kind, spaceGroup, status?.available, createKey, creating])
   useEffect(() => {
     setTargets([])
     setTargetId("")
     setSwitchNotice(null)
     setRetryOperation(null)
-    setGroupStart(groupStartDraft())
-    setRecentWorks(undefined)
-    const saved = localStorage.getItem(createKey)
-    if (saved) {
-      try {
-        const operation = JSON.parse(saved) as NonNullable<typeof retryOperation>
-        if (operation.selection?.mode === "reuse_bot_thread" || (sourceBindingId &&
-          (operation.selection?.mode !== "reconnect" || operation.selection.previousBindingId !== sourceBindingId || operation.replace))) {
-          localStorage.removeItem(createKey)
-        } else {
-          setRetryOperation(operation)
-          setGroupStart(groupStartDraft(operation.selection))
-        }
-      } catch {
+    const operation = readOperation(createKey)
+    if (operation) {
+      if (operation.selection?.mode === "reuse_bot_thread" || (sourceBindingId &&
+        (operation.selection?.mode !== "reconnect" || operation.selection.previousBindingId !== sourceBindingId || operation.replace))) {
         localStorage.removeItem(createKey)
+      } else {
+        setRetryOperation(operation)
+        setGroupStart(groupStartDraft(operation.selection))
       }
     }
   }, [createKey, sourceBindingId])
-  useEffect(() => { void loadTargets() }, [loadTargets, createKey])
+  useEffect(() => { void loadTargets() }, [loadTargets])
   async function copyInstruction(binding: BotImBinding) {
-    if (!binding.instruction) return
-    setClipboardError(null)
+    if (binding.state !== "pending" || binding.localError || !binding.instruction) return
+    const request = { id: binding.id, version: binding.version, state: "copying" as const }
+    setCopyFeedback(request)
+    let state: "copied" | "failed"
     try {
       await navigator.clipboard.writeText(binding.instruction)
-      if (live.current) setCopied(binding.id)
+      state = "copied"
     } catch {
-      if (live.current) setClipboardError(binding.id)
+      state = "failed"
+    }
+    if (live.current) {
+      setCopyFeedback(current => current === request ? { ...request, state } : current)
+      setShowCopyCheck(state === "copied")
     }
   }
   const create = (restore?: string) =>
     action(async () => {
       if (groupId && (!status?.available || groupBinding?.state !== "revoked" || restore !== sourceBindingId)) return
       if (!restore && (needsImport || awaitingRecent)) return
-      // The main process resolves private replacement, including old retry records
-      // that have no target. Only groups require an explicit audience selection.
+      // Freeze exactly the route the user saw. A new DM without a target must
+      // never silently revoke a route that appeared after the dialog loaded.
       const operationKind = restore ? "group" : kind
       const operationKey = restore && !groupKey ? `bot-im-create:${client.hostId}:${status?.scope ?? "default"}:${bot.id}:group` : createKey
-      const replacement = operationKind === "group" && !restore ? target : undefined
+      const replacement = !restore ? target : undefined
       if (restore) setKind("group")
-      const workspace = includeWorkspaceFiles ? { includeWorkspaceFiles: true as const } : {}
       const groupSelection: BotGroupContextSelection | undefined = restore
         ? { mode: "reconnect", previousBindingId: restore }
-        : operationKind !== "group" ? undefined
-        : spaceProject ? { mode: "space_connect", spaceId: spaceProject.spaceId, projectId: spaceProject.projectId,
-            ...(spaceProject.replaceBindingId ? { replaceBindingId: spaceProject.replaceBindingId } : {}) }
-        : groupStart.start === "current" ? { mode: "connect_current" } : includeHistory || workIds.length
-          ? { mode: includeHistory ? "copy_private_history" : "copy_tasks", workIds,
-              ...(workIds.length ? { useOriginalTaskWorkspaces: true as const } : {}), ...workspace }
-          : { mode: "independent", ...workspace }
+        : projectSelection ?? (operationKind === "group" ? startSelection : undefined)
       const operation = retryOperation ?? {
         operationId: crypto.randomUUID(),
         selection: groupSelection,
@@ -414,13 +536,23 @@ export function BotImChannelDialog({
               },
               label: replacement.label
             }
-          : {})
+          : operationKind === "dm" ? { replace: null } : {})
       }
       // Keep the exact replacement across a lost response or dialog reopen.
       localStorage.setItem(operationKey, JSON.stringify(operation))
       setRetryOperation(operation)
       if (operation.selection) setGroupStart(groupStartDraft(operation.selection))
-      const binding = await api.create(bot.id, operationKind, operation.operationId, operation.replace, operation.selection, groupId)
+      const binding = await api.create(bot.id, operationKind, operation.operationId,
+        operationKind === "dm" ? operation.replace ?? null : operation.replace, operation.selection, groupId, dmGroup)
+      if (binding.kind === "dm_conflict") {
+        if (readOperation(operationKey)?.operationId === operation.operationId) localStorage.removeItem(operationKey)
+        if (!live.current || (status?.scope && connectionScope.current !== status.scope)) return
+        setRetryOperation(null)
+        setSwitchNotice(api.replacementTargets ? null : binding.message)
+        await loadTargets()
+        return
+      }
+      if (status?.scope && connectionScope.current !== status.scope) return
       if (groupKey) localStorage.setItem(groupKey + ":receipt", binding.id)
       localStorage.removeItem(operationKey)
       if (live.current) {
@@ -435,7 +567,7 @@ export function BotImChannelDialog({
         setTargetId("")
         if (binding.replacedBindingId || operation.replace)
           setSwitchNotice(
-            kind === "dm"
+            operationKind === "dm"
               ? "原私聊绑定已解除。发送下方指令后连接此 Bot，历史消息与任务保留。"
               : "原接入已解除。发送下方指令后完成换绑，原会话记录会保留。"
           )
@@ -447,22 +579,17 @@ export function BotImChannelDialog({
           (confirmedMode === "independent" || confirmedMode === "copy_private_history" || confirmedMode === "copy_tasks")
             ? { ...binding, contextMode: "independent", ...(operation.selection && "workIds" in operation.selection
                 ? { copiedWorkCount: operation.selection.workIds.length, copiedPrivateHistory: confirmedMode === "copy_private_history" } : {}) }
-            : spaceGroup && spaceProject ? { ...binding, spaceProjectId: spaceProject.projectId } : binding
+            : binding
         ])
         newInstruction.current = binding.instruction ? binding.id : null
         setSelected(binding.id)
-        if (operationKind === "group") {
-          if (!spaceGroup) setFollowingGroupId(binding.id)
-          await copyInstruction(binding)
-        }
+        if (!spaceProject) setReceiptId(binding.id)
+        await copyInstruction(binding)
         void refresh()
       }
     })
-  const visibleBindings = spaceProject ? bindings.filter(binding => spaceGroup
-    ? binding.kind === "group" && binding.spaceProjectId === spaceProject.projectId
-    : binding.kind === "dm") : bindings.filter(binding => !binding.spaceProjectId)
-  const activeSpaceBinding = spaceProject && visibleBindings.find(binding =>
-    binding.state === "active" && !binding.localError && (!spaceGroup ||
+  const activeSpaceBinding = spaceProject && !creating && visibleBindings.find(binding =>
+    bindingSection(binding) === "active" && (!spaceGroup ||
       (binding.id !== spaceProject.replaceBindingId && (binding.id === selected || !selected))))
   useEffect(() => {
     if (!spaceProject?.onBound || !activeSpaceBinding || boundCallback.current === activeSpaceBinding.id) return
@@ -474,8 +601,7 @@ export function BotImChannelDialog({
       }
     })
   }, [activeSpaceBinding, spaceProject])
-  const chosen = visibleBindings.find((binding) => binding.id === selected)
-  const receipt = chosen?.id === followingGroupId && (!group || (groupBinding && status?.available)) ? chosen : undefined
+  const receipt = chosen?.id === receiptId && (!group || (groupBinding && status?.available)) ? chosen : undefined
   useEffect(() => {
     if (!busy && selected && newInstruction.current === selected && copyButton.current) {
       copyButton.current.focus()
@@ -489,20 +615,34 @@ export function BotImChannelDialog({
   const sharingNote = !sharedGroup ? "" : bot.threadContext?.connected
     ? `主对话也与「${sharedGroup}」共享。`
     : `主对话保留了与「${sharedGroup}」共享过的记录。`
-  const canReplaceGroup = kind === "group" && targets.length > 0 && !retryOperation && !receipt
-  let createLabel = "生成绑定指令"
+  const canReplaceGroup = chooseMethod && !creating && targets.length > 0 && !retryOperation && !receipt
+  const personal = kind === "dm" && status?.available
+    ? target ?? bindings.find(item => item.kind === "dm" && item.state === "active") : undefined
+  const personalConnected = personal?.botId === bot.id && bindingSection(personal) === "active"
+  const switchProject = personalConnected && personal.spaceProjectId !== spaceProject?.projectId
+    ? spaceProject?.projectId ?? personal.spaceProjectId : undefined
+  // A lost response may already have retired the previous binding. A retry must
+  // describe the original operation, not another Bot returned by a later refresh.
+  const replacingDm = kind === "dm" && !personalConnected && (retryOperation ? retryOperation.replace : target)
+  const switchGroup = personalConnected && (personal.dmGroup?.id !== dmGroup?.id ||
+    personal.dmGroup?.version !== dmGroup?.version)
+  const switchLocal = !!switchProject || switchGroup
+  const switchFrom = switchLocal ? personal?.label
+    : replacingDm ? (retryOperation ? retryOperation.label : target?.label) || "原 Bot" : undefined
+  const switchTo = dmConversation?.title ?? (spaceProject ? `${spaceProject.projectName} · ${bot.name}` : bot.name)
+  let createLabel = retryOperation ? "重试复制接入指令" : target ? "换绑并复制指令" : "复制接入指令"
   if (kind === "group") {
-    createLabel = retryOperation ? "重试复制接入指令" : "复制接入指令"
     if (retryOperation?.selection?.mode === "reconnect") createLabel = "重试接入原群"
     else if (retryOperation?.replace) createLabel = "重试换绑"
-    else if (target) createLabel = "换绑并复制指令"
-    else if (groupStart.start === "current") createLabel = "确认并复制接入指令"
+    else if (!target && groupStart.start === "current") createLabel = "确认并复制接入指令"
   }
-  let groupInstruction = `复制后，用本人账号在目标群 ${zhaohuBotMention} 并发送指令。`
-  if (status && !status.available) groupInstruction = status.connected
+  let instructionHint = kind === "dm"
+    ? `复制后，用本人账号将指令私发给 ${zhaohuBotMention}。`
+    : `复制后，用本人账号在目标群 ${zhaohuBotMention} 并发送指令。`
+  if (status && !status.available) instructionHint = status.connected
     ? "启用 Bot 接入后，即可复制指令。"
     : "连接招乎后，即可复制指令。"
-  if (needsImport) groupInstruction = "请至少选一项要带入的内容。"
+  if (needsImport) instructionHint = "请至少选一项要带入的内容。"
   function closePreviousInstruction() {
     if (chosen?.instruction) setSelected(null)
     setSwitchNotice(null)
@@ -522,6 +662,11 @@ export function BotImChannelDialog({
   }
   function bindingInstruction(binding: BotImBinding) {
     if (binding.state !== "pending" || !binding.instruction || binding.localError) return null
+    const feedback = copyFeedback?.id === binding.id && copyFeedback.version === binding.version
+      ? copyFeedback.state : undefined
+    const checked = feedback === "copied" && showCopyCheck
+    const confirmed = feedback === "copied" && receiptId === binding.id
+    const copyLabel = checked ? "已复制" : "复制绑定指令"
     return (
       <>
         <p>
@@ -537,20 +682,23 @@ export function BotImChannelDialog({
           <button
             className="bot-im-connect-icon"
             ref={copyButton}
-            aria-label={copied === binding.id ? "已复制" : "复制绑定指令"}
-            title={copied === binding.id ? "已复制" : "复制绑定指令"}
-            disabled={busy}
+            aria-label={copyLabel}
+            title={copyLabel}
+            disabled={busy || feedback === "copying"}
             onClick={() => void copyInstruction(binding)}
           >
-            {copied === binding.id ? (
+            {checked ? (
               <Check size={16} aria-hidden="true" />
             ) : (
               <Copy size={16} aria-hidden="true" />
             )}
           </button>
         </div>
-        {clipboardError === binding.id && <p role="status">未能复制，请选中上方指令手动复制。</p>}
+        {feedback === "failed" && <p role="status">未能复制，请选中上方指令手动复制。</p>}
         <div className="bot-im-connect-code-meta">
+          <span role="status" className="bot-im-connect-copy-status">
+            {(confirmed || checked) && <><Check size={13} aria-hidden="true" />已复制</>}
+          </span>
           <span>
             {new Date(binding.expiresAt).toLocaleTimeString(undefined, {
               hour: "2-digit",
@@ -558,9 +706,7 @@ export function BotImChannelDialog({
             })}{" "}
             前有效
           </span>
-          <span role="status">
-            {copied === binding.id ? "已复制" : "发送后将自动更新绑定状态"}
-          </span>
+          <span>发送后将自动更新绑定状态</span>
         </div>
       </>
     )
@@ -624,9 +770,9 @@ export function BotImChannelDialog({
               <article key={entry.id} className="bot-im-connect-record">
                 <header>
                   <span>{entry.fromApp ? "我 · App" : entry.kind === "bot" ? bot.name : "IM 消息"}</span>
-                  <span>{states[entry.state] ?? entry.state}</span>
+                  <span>{entry.mentionError ?? states[entry.state] ?? entry.state}</span>
                 </header>
-                <p>{entry.text}</p>
+                <p><ImMentionLabels labels={entry.mentionLabels} />{entry.text}</p>
                 {entry.workId && (
                   <button
                     className="bot-im-connect-link"
@@ -644,69 +790,136 @@ export function BotImChannelDialog({
       </details>
     )
   }
+  const openMain = onOpenMain && (() => {
+    onOpenMain()
+    onClose()
+  })
   const openGroup = (id: string) => action(async () => {
     if (!onOpenConversation) return
     await onOpenConversation(id)
     onClose()
   })
+  const projectDialogLayer = spaceProject ? "z-[70]" : undefined
+  const showMembers = group && !spaceProject && !group.spaceProjectId && group.contextMode !== "reuse_bot_thread" &&
+    group.state === "active" && groupBinding?.state !== "revoked" && group.bindingVersion !== undefined &&
+    !bot.archived && !bot.deleting && !!api.searchGroupMembers
+  const connection = group && <>
+    {status?.simulatorUrl && <button type="button" className="bot-im-connect-link" onClick={() => openSimulator()}>
+      打开模拟招乎 <ArrowUpRight size={14} aria-hidden="true" />
+    </button>}
+    <BotImGroupConnection group={group} bot={bot} status={status} onPersonal={onPersonal}
+      saveMode={api.setPublicationMode && (mode => api.setPublicationMode!(bot.id, group.id, mode))}
+      binding={groupBinding} busy={busy} refreshing={refreshing} waitingReceipt={!!receiptId && !!groupBinding && !!status?.available}
+      onRefresh={refresh} onSettings={onOpenSettings && (() => { onClose(); onOpenSettings() })}
+      onDisconnect={binding => action(async () => {
+        const revoked = await api.revoke(bot.id, binding.id, binding.version, group.id)
+        if (live.current) setGroupBinding(revoked)
+      })}
+      onReconnect={() => create(group.bindingId)} />
+  </>
   return (
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open) onClose()
+        if (!open && !(creating && busy)) onClose()
       }}
     >
       <DialogContent
         data-bot-settings
-        className="bot-im-connect"
+        onEscapeKeyDown={handleDirectoryEscape}
+        className={cn("bot-im-connect", projectDialogLayer)}
+        overlayClassName={projectDialogLayer}
         data-group-connection={group ? "" : undefined}
-        data-group-receipt={receipt ? "" : undefined}
+        data-group-receipt={receipt || created ? "" : undefined}
+        data-group-creation={creating && !created ? "" : undefined}
         onOpenAutoFocus={(event) => {
           event.preventDefault()
           titleRef.current?.focus()
         }}
       >
-        {receipt ? <BotImGroupReceipt binding={receipt} botName={bot.name} group={group}
+        {created ? <ZhaohuGroupResult outcome={created} busy={busy} error={error}
+          backLabel={created.result.status === "failed" ? "返回修改"
+            : projectCreation && created.result.status === "connected" ? projectCreation.backLabel ?? "返回项目会话" : undefined}
+          onOpen={onOpenConversation && created.result.bindingId ? () => void openGroup(created.result.bindingId!) : undefined}
+          onBack={() => {
+            if (projectCreation && created.result.status === "connected") {
+              onClose()
+              return
+            }
+            setCreated(undefined)
+            setError(null)
+            if (created.result.status !== "failed") {
+              setNewGroup(false)
+              resetCreation()
+              setGroupStart(groupStartDraft())
+              setRecentWorks(undefined)
+            }
+            void refresh()
+            requestAnimationFrame(() => titleRef.current?.focus())
+          }}
+        /> : receipt ? <BotImBindingReceipt binding={receipt} botName={bot.name} group={group}
           instruction={bindingInstruction(receipt)} switchNotice={switchNotice} offline={status?.available === false}
           error={error} busy={busy} refreshing={refreshing} onRefresh={refresh}
-          onOpen={onOpenConversation && (() => void openGroup(receipt.id))}
+          sharingNote={dmConversation ? dmNote : sharingNote}
+          onOpen={receipt.kind === "dm" ? openMain : onOpenConversation && (() => void openGroup(receipt.id))}
           onSettings={onOpenSettings && (() => { onClose(); onOpenSettings() })}
           onBack={() => {
             if (groupKey) localStorage.removeItem(groupKey + ":receipt")
-            setFollowingGroupId(null)
+            setCopyFeedback(null)
+            setReceiptId(null)
             setSelected(!group && receipt.localError ? receipt.id : null)
+            if (receipt.kind === "dm") void loadTargets()
             setSwitchNotice(null)
             setError(null)
             requestAnimationFrame(() => titleRef.current?.focus())
           }} /> : <>
         <header className="bot-im-connect-header">
           <DialogTitle ref={titleRef} tabIndex={-1}>
-            {spaceProject
-              ? spaceGroup
-                ? spaceProject.replaceBindingId ? `换绑项目「${spaceProject.projectName}」的招乎群`
-                  : `为项目「${spaceProject.projectName}」接入招乎群`
-                : `为「${bot.name}」接入本人招乎私聊`
-              : group ? `「${group.title}」的招乎连接` : `将「${bot.name}」接入招乎`}
+            {projectCreation && spaceProject
+              ? <span className="flex items-baseline gap-2">
+                  <span className="shrink-0">{spaceProject.replaceBindingId ? "换绑招乎群" : "接入招乎群"}</span>
+                  <span className="truncate text-[13px] font-normal text-muted-foreground" title={spaceProject.projectName}>
+                    {spaceProject.projectName}
+                  </span>
+                </span>
+              : spaceProject
+                ? spaceGroup
+                  ? spaceProject.replaceBindingId ? `换绑项目「${spaceProject.projectName}」的招乎群`
+                    : `为项目「${spaceProject.projectName}」接入招乎群`
+                  : `为项目「${spaceProject.projectName}」接入本人招乎私聊`
+                : dmConversation ? <span className="flex min-w-0 items-baseline gap-2">
+                    <span className="shrink-0">招乎私聊</span>
+                    <span className="truncate text-[13px] font-normal text-muted-foreground" title={dmConversation.title}>{dmConversation.title}</span>
+                  </span> : group ? <span className="flex items-baseline gap-2">
+                    <span className="shrink-0">招乎群设置</span>
+                    <span className="truncate text-[13px] font-normal text-muted-foreground" title={group.title}>{group.title}</span>
+                  </span> : `将「${bot.name}」接入招乎`}
           </DialogTitle>
           <DialogDescription className="sr-only">
-            {spaceProject
-              ? spaceGroup ? "为当前项目生成招乎群绑定指令。" : "为当前 Bot 生成本人招乎私聊绑定指令。"
-              : group ? "查看和管理这个群与 Bot 的连接。" : "选择接入位置并生成绑定指令。"}
+            {projectCreation ? "为当前项目会话接入已有招乎群，或创建新群。"
+              : spaceProject
+                ? spaceGroup ? "为当前项目生成招乎群绑定指令。" : "为当前项目接入本人招乎私聊。"
+                : group ? "管理 Bot 与本群的招乎连接及成员角色。" : "选择接入本人私聊、已有群聊或新建招乎群。"}
           </DialogDescription>
         </header>
         <div className="bot-im-connect-body">
-          {group && status?.simulatorUrl && <button type="button" className="bot-im-connect-link" onClick={() => openSimulator()}>
-            打开模拟招乎 <ArrowUpRight size={14} aria-hidden="true" />
-          </button>}
-          {group && <BotImGroupConnection group={group} bot={bot} status={status}
-            saveMode={api.setPublicationMode && (mode => api.setPublicationMode!(bot.id, group.id, mode))}
-            binding={groupBinding} busy={busy} refreshing={refreshing} waitingReceipt={!!followingGroupId && !!groupBinding && !!status?.available}
-            onRefresh={refresh} onSettings={onOpenSettings && (() => { onClose(); onOpenSettings() })}
-            onDisconnect={binding => action(async () => {
-              const revoked = await api.revoke(bot.id, binding.id, binding.version, group.id)
-              if (live.current) setGroupBinding(revoked)
-            })}
-            onReconnect={() => create(group.bindingId)} />}
+          {group && (showMembers
+            ? <Tabs defaultValue="connection" key={JSON.stringify([group.id, group.bindingVersion, status?.accountScope, status?.scope])}>
+                <TabsList aria-label="招乎群设置" className="mb-3 h-10 w-full bg-foreground/5">
+                  <TabsTrigger value="connection" className="h-full flex-1">连接设置</TabsTrigger>
+                  <TabsTrigger value="members" className="h-full flex-1">群成员</TabsTrigger>
+                </TabsList>
+                <TabsContent value="connection" className="mt-0">{connection}</TabsContent>
+                <TabsContent value="members" className="mt-0">
+                  {group.connected && groupBinding?.state === "active" && status?.available &&
+                    groupBinding.id === group.bindingId && groupBinding.version === group.bindingVersion
+                    ? <BotImGroupMembers client={client} bindingId={group.id} bindingVersion={groupBinding.version} />
+                    : <p role="status" className="py-8 text-center text-muted-foreground">
+                        {groupBinding === null ? "请切回接入本群的招乎账号。" : refreshing ? "正在检查连接…" : "请在连接设置中确认本群连接后重试。"}
+                      </p>}
+                </TabsContent>
+              </Tabs>
+            : connection)}
           {!group && <div className="bot-im-connect-status" data-online={Boolean(status?.available)} aria-live="polite">
             <span className="bot-im-connect-dot" data-online={Boolean(status?.available)} />
             <div className="bot-im-connect-status-copy">
@@ -760,15 +973,19 @@ export function BotImChannelDialog({
           </div>}
 
           {!group && <section className="bot-im-connect-setup" aria-label="新增招乎接入">
-            {spaceProject ? (
+            {dmConversation ? <p className="bot-im-connect-channel-note">{dmNote}</p> : spaceProject ? (
               <p className="bot-im-connect-channel-note">
-                {spaceGroup
-                  ? "接入后，招乎群消息将直连本项目主对话，群内 @Bot 或在 App 项目「对话」页都能继续聊；换绑不会影响项目记忆与看板任务。"
-                  : `接入后将自动为项目「${spaceProject.projectName}」开启本人私聊同步，任务阻塞、待验收、完成时推送带项目前缀的卡片。${sharingNote}`}
+                {creating
+                  ? spaceProject.replaceBindingId
+                    ? "新群接入当前项目会话后，原群将解除接入。项目记忆与看板任务保留。"
+                    : "新群将接入当前项目会话，不带入 Bot 私聊记录。"
+                  : spaceGroup
+                    ? "接入后，招乎群消息会进入当前项目对话。换绑不影响项目记忆与看板任务。"
+                    : <>私聊消息会进入当前项目对话，与 Bot 页面的对话不互通。{syncGroup ? dmNote : "开启招乎群的「同步工作交流」后，私聊消息、附件和回复也会发到群里。"}</>}
               </p>
             ) : (
               <fieldset className="bot-im-connect-field">
-                <legend>接入位置</legend>
+                <legend className="sr-only">接入位置</legend>
                 <div className="bot-im-connect-choices">
                   {(["dm", "group"] as const).map((value) => (
                     <label key={value} className="bot-im-connect-choice">
@@ -780,6 +997,8 @@ export function BotImChannelDialog({
                         disabled={busy || (value === "dm" && bot.threadContext?.mode === "connect_current")}
                         onChange={() => {
                           closePreviousInstruction()
+                          setGroupStart(groupStartDraft())
+                          setRecentWorks(undefined)
                           setKind(value)
                         }}
                       />
@@ -788,31 +1007,41 @@ export function BotImChannelDialog({
                     </label>
                   ))}
                 </div>
-                <p className="bot-im-connect-channel-note">
-                  {kind === "group"
-                    ? "接入后，在招乎群里 @Bot，或在 App 打开这个群，都能继续聊。"
-                    : "在招乎私聊可以接着 App 主对话聊，沿用已有的聊天记录和任务。"}
-                  {kind === "dm" && sharingNote}
-                </p>
+                {kind === "dm" && (
+                  <p className="bot-im-connect-channel-note">
+                    招乎私聊与 App 主对话共用聊天记录和任务。{sharingNote}
+                  </p>
+                )}
               </fieldset>
             )}
-            {kind === "dm" && targets.length > 0 && !retryOperation && (
-              <p className="bot-im-connect-hint bot-im-connect-replacement">
-                生成新指令会自动解除原私聊绑定；发送后连接此 Bot，历史消息与任务保留。
-              </p>
+            {chooseMethod && (
+              <ZhaohuGroupMethod create={creating} disabled={busy || !!retryOperation}
+                onChange={next => {
+                  setSelected(null)
+                  setSwitchNotice(null)
+                  setError(null)
+                  setNewGroup(next)
+                }} />
             )}
+            {creating && <fieldset className="bot-im-connect-field bot-im-create-name" disabled={busy}>
+              <ZhaohuGroupName draft={creation} />
+              <div className="mt-4"><ZhaohuGroupMembers invitees={invitees} disabled={busy} /></div>
+            </fieldset>}
             {kind === "group" && !spaceGroup && (
               retryOperation?.selection?.mode === "reconnect" ? (
                 <p className="bot-im-connect-hint">重新接入原群后，可以接着上次的群对话聊。</p>
               ) : (
-                <BotGroupChatStart key={createKey + bot.threadId} bot={bot} works={client.works}
-                  draft={groupStart} workIds={workIds} summary={summary} noRecentRuns={recent?.ids?.length === 0}
-                  recentFailed={recentFailed} onRetry={() => setRecentWorks(undefined)}
-                  disabled={busy || !!retryOperation} legacyTaskRetry={legacyTaskRetry}
+                <BotGroupChatStart key={draftKey + bot.threadId} {...picker} disabled={busy || !!retryOperation}
                   onChange={next => { closePreviousInstruction(); setGroupStart(next) }} />
               )
             )}
-            {retryOperation?.replace && (
+            {creating ? (
+              <>
+                {needsImport && <p role="alert" className="bot-im-connect-error">请至少选一项要带入的内容。</p>}
+                {creationBlock && <p role="status" className="bot-im-connect-hint">{creationBlock}</p>}
+              </>
+            ) : <>
+            {kind === "group" && retryOperation?.replace && (
               <p className="bot-im-connect-hint">上次操作尚未完成，重试会继续处理。</p>
             )}
             {targetError && (
@@ -828,13 +1057,59 @@ export function BotImChannelDialog({
             {kind === "group" && target && (
               <p className="bot-im-connect-hint">将解除「{target.peerLabel ?? target.label}」的原接入，群里的历史记录会保留。</p>
             )}
-            <div className="bot-im-connect-create">
+            {switchFrom ? (
+              <section className="bot-im-dm-switch" aria-label="切换招乎私聊">
+                <h3><ArrowRightLeft size={16} aria-hidden="true" />切换招乎私聊</h3>
+                <dl className="bot-im-receipt-summary">
+                  <div><dt>{retryOperation ? "原绑定" : "当前绑定"}</dt>
+                    <dd>{!retryOperation && personal?.spaceProjectId ? "项目 · " : personal?.dmGroup ? "招乎群 · " : ""}{switchFrom}</dd></div>
+                  <div><dt>切换至</dt><dd>{spaceProject ? "项目 · " : dmGroup ? "招乎群 · " : ""}{switchTo}</dd></div>
+                </dl>
+                <div id={formId + "-switch-note"} role="status" className="bot-im-dm-switch-note">
+                  {switchLocal
+                    ? <p>确认后，后续私聊消息将直接进入目标会话，无需重新发送绑定指令。</p>
+                    : <>
+                        <p><strong>{retryOperation ? "上次切换结果未确认，原绑定可能已解除。"
+                          : "新指令生成后，原私聊绑定会立即解除。"}</strong></p>
+                        <p>请将新指令私发给 {zhaohuBotMention} 完成接入。未发送或指令过期，原绑定也不会自动恢复。</p>
+                      </>}
+                  <p>聊天记录和任务保留在原会话，群聊接入不受影响。</p>
+                </div>
+                <footer className="bot-im-receipt-actions">
+                  <button type="button" className={button} disabled={busy} onClick={onClose}>
+                    {retryOperation ? "关闭" : "取消"}
+                  </button>
+                  <button type="button" className={`${button} bot-im-connect-primary`}
+                    aria-describedby={formId + "-switch-note"}
+                    disabled={busy || targetLoading || !!targetError || !status?.available || bot.archived ||
+                      !!bot.deleting || (switchLocal && !api.movePersonal && (switchGroup || !client.projectConfig))}
+                    onClick={() => switchLocal ? action(async () => {
+                      if (api.movePersonal) {
+                        const { id, version, botId, spaceProjectId, dmGroup: previous } = personal!
+                        await api.movePersonal({ id, version, botId, spaceProjectId, dmGroup: previous }, dmGroup, spaceProject?.projectId)
+                      } else if (switchProject && !switchGroup) {
+                        await client.projectConfig!.setSpaceImDmSync(switchProject, !!spaceProject)
+                      }
+                      if (spaceProject?.onBound) await spaceProject.onBound()
+                      else onClose()
+                    }) : create()}>
+                    {switchLocal ? "确认切换" : retryOperation ? "重试复制接入指令" : "确认切换并复制指令"}
+                  </button>
+                </footer>
+              </section>
+            ) : personalConnected ? (<>
+              <div className="bot-im-connect-create">
+                <p role="status">本人私聊已接入{spaceProject ? "当前项目" : dmGroup ? "当前群专属会话" : "当前 Bot 主对话"}。</p>
+                {openMain && <button type="button" className={button} disabled={busy} onClick={openMain}>
+                  打开主对话 <ArrowRight size={15} aria-hidden="true" />
+                </button>}
+              </div>
+              <p className="bot-im-connect-hint">私聊接收 Bot 回复、任务进展和交付文件。你在 App 发送的文字和附件不会转发到私聊。</p>
+            </>) : <div className="bot-im-connect-create">
               <p aria-live="polite">
                 {bot.archived
                   ? "恢复此 Bot 后，可新增接入。"
-                  : kind === "dm"
-                    ? `用本人账号，将指令私发给 ${zhaohuBotMention}。`
-                    : groupInstruction}
+                  : instructionHint}
               </p>
               <button
                 className={`${button} bot-im-connect-primary`}
@@ -851,7 +1126,7 @@ export function BotImChannelDialog({
                 {busy && preparesFiles ? "正在准备绑定指令…" : createLabel}
                 <ArrowRight size={15} aria-hidden="true" />
               </button>
-            </div>
+            </div>}
             {retryOperation && (
               <button
                 className="bot-im-connect-link"
@@ -868,6 +1143,7 @@ export function BotImChannelDialog({
                 重新选择接入
               </button>
             )}
+            </>}
           </section>}
           {error && (
             <p role="alert" className="bot-im-connect-error">
@@ -875,26 +1151,33 @@ export function BotImChannelDialog({
             </p>
           )}
 
-          {!group && (visibleBindings.length > 0 || cursor || canReplaceGroup) && (
-            <section className="bot-im-connect-bindings" aria-label="已有接入">
-              <h3>已有接入 {visibleBindings.length > 0 && <span>{visibleBindings.length}</span>}</h3>
-              {canReplaceGroup && (
-                <details className="bot-im-connect-replacement bot-im-replace-group">
-                  <summary>更换已接入群的 Bot <ChevronDown size={14} /></summary>
-                  <label>
-                    <span>选择群聊</span>
-                    <select aria-label="换绑目标" value={targetId} disabled={busy || targetLoading}
-                      onChange={event => { closePreviousInstruction(); setTargetId(event.target.value) }}>
-                      <option value="">接入新的群聊</option>
-                      {targets.map(binding => <option key={binding.id} value={binding.id}>
-                        {binding.peerLabel ?? "群聊"} · {binding.label}
-                      </option>)}
-                    </select>
-                  </label>
-                </details>
-              )}
-              {visibleBindings.map((binding) => {
+          {canReplaceGroup && (
+            <details className="bot-im-connect-replacement bot-im-replace-group">
+              <summary>更换已接入群的 Bot <ChevronDown size={14} /></summary>
+              <label>
+                <span>选择群聊</span>
+                <select aria-label="换绑目标" value={targetId} disabled={busy || targetLoading}
+                  onChange={event => { closePreviousInstruction(); setTargetId(event.target.value) }}>
+                  <option value="">接入新的群聊</option>
+                  {targets.map(binding => <option key={binding.id} value={binding.id}>
+                    {binding.peerLabel ?? "群聊"} · {binding.label}
+                  </option>)}
+                </select>
+              </label>
+            </details>
+          )}
+          {!group && !creating && (visibleBindings.length > 0 || cursor) && (
+            <div className="bot-im-connect-bindings">
+              <BindingSections bindings={visibleBindings} partial={!!cursor}
+                currentLabel={switchFrom ? (spaceProject ? "目标项目的私聊接入" : "目标 Bot 的接入") : undefined}
+                onCollapseHistory={() => {
+                  if (chosenSection === "history") setSelected(null)
+                }}>
+              {binding => {
                 const expanded = selected === binding.id
+                const failed = bindingSection(binding) === "failed"
+                const name = binding.peerLabel ?? (binding.kind === "dm" ? "本人私聊" : "招乎群")
+                const previousGroup = binding.kind === "group" && binding.state === "revoked" && !!binding.conversationKey
                 return (
                   <div key={binding.id} className="bot-im-connect-binding" data-selected={expanded}>
                     <div className="bot-im-connect-binding-row">
@@ -911,9 +1194,7 @@ export function BotImChannelDialog({
                           )}
                         </span>
                         <span className="bot-im-connect-binding-name">
-                          <strong>
-                            {binding.peerLabel ?? (binding.kind === "dm" ? "本人私聊" : "群聊")}
-                          </strong>
+                          <strong title={name}>{name}</strong>
                           <time dateTime={binding.createdAt}>
                             {new Date(binding.createdAt).toLocaleString(undefined, {
                               month: "short",
@@ -923,8 +1204,8 @@ export function BotImChannelDialog({
                             })}
                           </time>
                         </span>
-                        <span className="bot-im-connect-binding-state" data-state={binding.state}>
-                          {bindingLabels[binding.state]}
+                        <span className="bot-im-connect-binding-state" data-state={failed ? "error" : binding.state}>
+                          {failed ? "接入未完成" : bindingLabels[binding.state]}
                         </span>
                         <ChevronDown
                           size={14}
@@ -937,7 +1218,7 @@ export function BotImChannelDialog({
                           className="bot-im-connect-revoke"
                           disabled={busy || !status?.available}
                           title="从本机接入列表删除，保留会话和任务历史"
-                          aria-label={`删除${binding.peerLabel ?? (binding.kind === "dm" ? "本人私聊" : "群聊")}接入记录`}
+                          aria-label={`删除${name}接入记录`}
                           onClick={() =>
                             void action(async () => {
                               await api.remove(bot.id, binding.id)
@@ -962,7 +1243,10 @@ export function BotImChannelDialog({
                           onClick={() =>
                             void action(async () => {
                               const value = await api.revoke(bot.id, binding.id, binding.version)
-                              if (live.current) merge([value])
+                              if (live.current) {
+                                merge([value])
+                                if (binding.kind === "dm") void loadTargets()
+                              }
                             })
                           }
                         >
@@ -987,31 +1271,25 @@ export function BotImChannelDialog({
                                 : `已将 ${binding.copiedWorkspaceFileCount} 个工作空间文件复制到群的「带入的文件」文件夹。`}</p>
                           )}
                         {bindingInstruction(binding)}
-                        {binding.localError && (
+                        {failed && (
                           <p role="alert" className="bot-im-connect-error">
-                            {binding.localError} 可撤销此接入后重新绑定。
+                            {binding.localError} {spaceGroup ? "请刷新接入状态后重试。" : "可撤销此接入后重新绑定。"}
                           </p>
                         )}
                         {binding.kind === "dm" &&
                           binding.state === "active" &&
-                          !binding.localError && (
+                          !binding.localError && !binding.spaceProjectId && !binding.dmGroup && (
                             <div className="bot-im-connect-binding-action">
-                              <p>已接入 App 主对话，私聊回复会同步到招乎。{sharingNote}</p>
-                              {onOpenMain && (
-                                <button
-                                  className="bot-im-connect-link"
-                                  onClick={() => {
-                                    onOpenMain()
-                                    onClose()
-                                  }}
-                                >
+                              <p>已接入 App 主对话。{sharingNote}</p>
+                              {openMain && (
+                                <button className="bot-im-connect-link" onClick={openMain}>
                                   打开主对话 <ArrowUpRight size={14} aria-hidden="true" />
                                 </button>
                               )}
                             </div>
                           )}
                         {binding.kind === "group" &&
-                          ["active", "revoked"].includes(binding.state) && !binding.localError &&
+                          (binding.state === "active" || previousGroup) && !binding.localError &&
                           onOpenConversation && (
                             <button
                               className="bot-im-connect-link"
@@ -1021,17 +1299,19 @@ export function BotImChannelDialog({
                               打开群对话 <ArrowUpRight size={14} aria-hidden="true" />
                             </button>
                           )}
-                        {!group && binding.kind === "group" && binding.state === "revoked" && !(usesBotMainThread(binding.contextMode) && shared) && <button type="button"
+                        {!spaceProject && previousGroup && !(usesBotMainThread(binding.contextMode) && shared) && <button type="button"
                           className="bot-im-connect-link" disabled={busy || !status?.available || !!retryOperation}
                           onClick={()=>void create(binding.id)}>{usesBotMainThread(binding.contextMode) ? "将当前 Bot 对话接回本群" : "重新接入此群并继续原会话"}</button>}
                         {binding.state === "expired" && <p>这条指令已过期，可以重新生成。</p>}
-                        {binding.state === "revoked" && <p>已停止接收新消息，已有记录仍可查看。</p>}
+                        {binding.state === "revoked" && <p>{binding.conversationKey
+                          ? "已停止接收新消息，已有记录仍可查看。" : "这条接入指令已撤销。"}</p>}
                         {messageLog(binding)}
                       </div>
                     )}
                   </div>
                 )
-              })}
+              }}
+              </BindingSections>
               {cursor && (
                 <button
                   className="bot-im-connect-link"
@@ -1047,13 +1327,13 @@ export function BotImChannelDialog({
                     })
                   }
                 >
-                  更多绑定 <ChevronDown size={14} aria-hidden="true" />
+                  加载更多接入记录 <ChevronDown size={14} aria-hidden="true" />
                 </button>
               )}
-            </section>
+            </div>
           )}
 
-          {!group && <details className="bot-im-connect-help">
+          {!group && !creating && <details className="bot-im-connect-help">
             <summary>
               接入说明 <ChevronDown size={14} aria-hidden="true" />
             </summary>
@@ -1063,6 +1343,29 @@ export function BotImChannelDialog({
             </div>
           </details>}
         </div>
+        {creating && (
+          <ZhaohuGroupFooter
+            compact
+            expectedAccountScope={status?.accountScope}
+            api={api}
+            projectConfig={projectCreation ? client.projectConfig : undefined}
+            draft={creation}
+            busy={busy}
+            onBusy={setBusy}
+            onCancel={onClose}
+            key={status?.groupCreationUnavailableReason ?? String(status?.groupCreation)}
+            disabled={!!creationBlock || invitees.invalid || needsImport || awaitingRecent}
+            input={{ botId: bot.id, expectedScope: status?.scope ?? "", selection: projectSelection ?? startSelection,
+              ...(projectCreation?.threadId ? { expectedProjectThreadId: projectCreation.threadId } : {}), ...invitees.input }}
+            onResult={outcome => {
+              if (!live.current || connectionScope.current !== status?.scope) return
+              setError(null)
+              setCreated(outcome)
+              if (outcome.result.status === "connected") projectCreation?.onConnected()
+              void refresh()
+            }}
+          />
+        )}
         </>}
       </DialogContent>
     </Dialog>

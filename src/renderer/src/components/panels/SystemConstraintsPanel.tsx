@@ -3,38 +3,11 @@ import { CheckCircle2, ExternalLink, FileText, XCircle } from "lucide-react"
 import { toast } from "sonner"
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
+import { getSystemConstraintsLoadCounts, hasNoLoadedSystemConstraints, getSystemConstraintsOverviewTitle } from "@/lib/system-constraints-status"
 import type {
   HarnessAgentmdLoadStatusItem,
   HarnessAgentmdLoadStatusState
 } from "@/lib/thread-context"
-
-export function getSystemConstraintsLoadCounts(
-  state: HarnessAgentmdLoadStatusState | null | undefined
-): { loaded: number; total: number } {
-  const items = state?.items ?? []
-  return {
-    loaded: items.filter((item) => item.loaded).length,
-    total: items.length
-  }
-}
-
-export function hasNoLoadedSystemConstraints(
-  state: HarnessAgentmdLoadStatusState | null | undefined
-): boolean {
-  const { loaded, total } = getSystemConstraintsLoadCounts(state)
-  return total > 0 && loaded === 0
-}
-
-export function getSystemConstraintsOverviewTitle(
-  state: HarnessAgentmdLoadStatusState | null | undefined
-): string {
-  if (hasNoLoadedSystemConstraints(state)) {
-    return state?.loader === "cmbdevclaw"
-      ? "CMBDevClaw 未加载全部系统约束"
-      : "插件未加载全部系统约束"
-  }
-  return state?.loader === "cmbdevclaw" ? "CMBDevClaw 已加载系统约束" : "插件已加载系统约束"
-}
 
 export function SystemConstraintsPreviewPopover({
   preview,
@@ -151,9 +124,10 @@ async function openSystemConstraintPath(targetPath: string): Promise<void> {
 }
 
 export function SystemConstraintsPanel({
-  state
+  state, rules
 }: {
-  state: HarnessAgentmdLoadStatusState | null | undefined
+  state?: HarnessAgentmdLoadStatusState | null
+  rules?: ReadonlyArray<{ label: string; text: string }>
 }): React.JSX.Element {
   const groupedItems = useMemo(() => {
     const groups = new Map<string, HarnessAgentmdLoadStatusItem[]>()
@@ -171,6 +145,15 @@ export function SystemConstraintsPanel({
   const handleOpenPath = useCallback((path: string): void => {
     void openSystemConstraintPath(path)
   }, [])
+
+  if (rules) {
+    return <div className="space-y-2 text-sm">
+      {rules.map(({ label, text }) => <section key={label} className="rounded-lg border border-border p-3">
+        <h3 className="font-medium text-foreground">{label}</h3>
+        <p className="mt-2 whitespace-pre-wrap break-words text-muted-foreground">{text}</p>
+      </section>)}
+    </div>
+  }
 
   if (!state || (total === 0 && !promptPreview)) {
     return (

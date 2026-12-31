@@ -8,6 +8,7 @@ import { tmpdir } from "node:os"
 import { join, relative, sep } from "node:path"
 import { _electron } from "playwright"
 import { botTestAppOutput } from "./support/bot-test-app"
+import { openBotChats } from "./support/open-bot-chats.cjs"
 import { waitForBotAppState, settleBotTestIntroduction } from "./support/bot-app-state"
 
 async function main() {
@@ -203,7 +204,7 @@ async function main() {
       "http://127.0.0.1:" + (model.address() as { port: number }).port + "/v1"
     )
     await settleBotTestIntroduction(page, bot.id)
-    await page.getByText("Bots", { exact: true }).first().click()
+    await openBotChats(page)
     await page.getByText(bot.name, { exact: true }).first().click()
     const modal = page.getByRole("dialog", { name: "Agent 请求提交" })
     const approval = async (thread: string) => {
@@ -247,7 +248,8 @@ async function main() {
     await page.getByRole("button", { name: "进入任务：本机提交验收", exact: true }).click()
     await modal.waitFor()
     const task = page.locator('[data-chat-thread-id="' + local.work.threadId + '"]')
-    await task.getByRole("button", { name: "获取控制权", exact: true }).click()
+    await task.waitFor()
+    assert.equal(await task.locator("[data-control-state]").count(), 0)
     const editor = task.locator("form textarea, form [contenteditable=true]").last()
     await editor.fill("LOCAL_NEXT 由我提交，继续检查。")
     assert.ok(await modal.isVisible(), "typing a draft should keep the commit pending")

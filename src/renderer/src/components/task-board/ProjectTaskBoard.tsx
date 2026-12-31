@@ -10,6 +10,7 @@ import { botErrorMessage } from "@/lib/bot-error-message"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardScope, BotBoardWorkSummary, BotWorkBoardStatus } from "../../../../shared/bots/work"
 import { ACTIVE_BOARD_COLUMNS, BOARD_COLUMNS, BOARD_LABELS, boardStatusTargets } from "./board-format"
+import { useBotViewStore } from "../bots/view-store"
 import { TaskCard } from "./TaskCard"
 import {
   boardCreationState,
@@ -28,27 +29,31 @@ const TaskCreateDialog = lazy(() => import("./TaskCreateDialog").then(module => 
 const TaskDetailDrawer = lazy(() => import("./TaskDetailDrawer").then(module => ({ default: module.TaskDetailDrawer })))
 
 export function ProjectTaskBoard({
-  scope, projectId, client, onOpenWorkThread, onOpenProjectChat, onRequestBindBot,
+  scope, projectId, client, embedded = false, onOpenWorkThread, onOpenProjectChat, onRequestBindBot,
   preferences = EMPTY_BOARD_PREFERENCES, onPreferencesChange, deletedProject = false, hideViewSettings = false
 }: {
+  embedded?: boolean
   scope: BotBoardScope
   projectId?: string
   client: BotClient
   onOpenWorkThread: OpenWorkThread
   onOpenProjectChat?: (projectId: string) => void
-  onRequestBindBot: (projectId: string) => void
+  onRequestBindBot?: (projectId: string) => void
   preferences?: BoardPreferences
   onPreferencesChange?: (patch: Partial<BoardPreferences>) => void
   deletedProject?: boolean
   hideViewSettings?: boolean
 }) {
   const [localPreferences, setLocalPreferences] = useState(preferences)
-  const { search, hideChatOrigin, selectedWorkId, showClosedColumns = false } = onPreferencesChange ? preferences : localPreferences
+  const showClosedColumns = useBotViewStore(state => Boolean(state.hosts[client.hostId]?.showClosedBoardColumns))
+  const setShowClosedColumns = (checked: boolean) =>
+    useBotViewStore.getState().update(client.hostId, { showClosedBoardColumns: checked })
+  const { search, selectedWorkId } = onPreferencesChange ? preferences : localPreferences
   const update = (patch: Partial<BoardPreferences>) => {
     if (onPreferencesChange) onPreferencesChange(patch)
     else setLocalPreferences(current => ({ ...current, ...patch }))
   }
-  const { value: bots } = useBoardBots(client)
+  const { value: bots, error: botsError, refresh: refreshBots } = useBoardBots(client)
   const botById = useMemo(() => new Map(bots?.map(bot => [bot.id, bot] as const)), [bots])
   const config = useProjectBotConfig(client, deletedProject ? undefined : projectId)
   const [settledSearch, setSettledSearch] = useState(search)
@@ -56,8 +61,8 @@ export function ProjectTaskBoard({
     const timer = setTimeout(() => setSettledSearch(search), search.trim() ? 250 : 0)
     return () => clearTimeout(timer)
   }, [search])
-  const query = useTaskBoard(client, scope, projectId, search.trim() ? settledSearch : "", hideChatOrigin, selectedWorkId)
-  const { page, error, loadMore, loadingMore, filtersPending, appliedHideChatOrigin, detail } = query
+  const query = useTaskBoard(client, scope, projectId, search.trim() ? settledSearch : "", selectedWorkId)
+  const { page, error, loadMore, loadingMore, filtersPending, detail } = query
   const [creating, setCreating] = useState(false)
   const [showAged, setShowAged] = useState(false)
   const [batching, setBatching] = useState(false)
@@ -185,18 +190,19 @@ export function ProjectTaskBoard({
 
   if (!board) return <p className="p-5 text-sm text-muted-foreground">当前 Bot 服务未提供任务看板。</p>
   return (
-    <section aria-label="任务看板" className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
-      <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border px-4 py-3">
+    <section aria-label="任务看板" className={cn("flex min-h-0 min-w-0 flex-1 flex-col", !embedded && "bg-background")}>
+      <div className={cn("flex shrink-0 flex-wrap items-center gap-3 px-4 py-3", !embedded && "border-b border-border")}>
         <div className="relative min-w-32 flex-1 sm:max-w-60">
           <Search aria-hidden="true" className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
           <Input className="h-9 pl-8" aria-label="搜索任务" placeholder="搜索任务" value={search} maxLength={160}
             onChange={event => update({ search: event.target.value })} />
         </div>
-        <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
-          <Switch checked={hideChatOrigin} onCheckedChange={checked => update({ hideChatOrigin: checked })} />
-          隐藏聊天交办
-        </label>
-        {!hideViewSettings && (
+        {embedded ? (
+          <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
+            <Switch checked={showClosedColumns} onCheckedChange={setShowClosedColumns} />
+            显示已完成和已取消的任务
+          </label>
+        ) : !hideViewSettings && (
           <Popover>
             <PopoverTrigger asChild>
               <Button type="button" size="icon" variant="ghost" className="size-8 text-muted-foreground hover:text-foreground" aria-label="视图设置" title="视图设置">
@@ -210,20 +216,24 @@ export function ProjectTaskBoard({
                   显示已完成/已取消任务
                   {closedCount > 0 && <span className="ml-1 tabular-nums text-muted-foreground">({closedCount}{closedHasMore ? "+" : ""})</span>}
                 </span>
-                <Switch checked={showClosedColumns} onCheckedChange={checked => update({ showClosedColumns: checked })} />
+                <Switch checked={showClosedColumns} onCheckedChange={setShowClosedColumns} />
               </label>
             </PopoverContent>
           </Popover>
         )}
-        <Button className="ml-auto" size="sm" disabled={creation !== "ready"} onClick={() => setCreating(true)}>
+        <Button className="ml-auto" size="sm" variant={embedded ? "outline" : "default"} disabled={creation !== "ready"} onClick={() => setCreating(true)}>
           <Plus className="size-4" />新建任务
         </Button>
       </div>
-      {creation === "bind" && projectId && (
-        <div className="mx-4 mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-dashed border-border bg-muted/25 p-3">
+      {creation === "bind" && projectId && onRequestBindBot && (
+        <div className="mx-4 mb-3 flex items-center gap-2 text-sm text-muted-foreground">
           <Bot aria-hidden="true" className="size-5 text-muted-foreground" />
-          <p className="flex-1 text-sm">先选一个负责 Bot，即可创建项目任务。</p>
-          <Button size="sm" variant="outline" onClick={() => onRequestBindBot(projectId)}>绑定负责 Bot</Button>
+          <p>
+            请先绑定
+            <button type="button" className="ml-1 cursor-pointer font-medium text-foreground underline underline-offset-4 hover:text-primary"
+              onClick={() => onRequestBindBot(projectId)}>负责 Bot</button>
+            ，再创建项目任务。
+          </p>
         </div>
       )}
       {config.error && <div role="alert" className="flex items-center gap-2 px-4 pt-3 text-sm text-destructive">
@@ -233,19 +243,20 @@ export function ProjectTaskBoard({
         {error}<Button size="sm" variant="outline" onClick={query.refresh}>重试</Button>
       </div>}
       {!page && !error && <p role="status" className="px-4 pt-3 text-sm text-muted-foreground">正在读取任务…</p>}
-      <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto px-4 py-3">
+      <div className={cn("flex min-h-0 flex-1 gap-3 overflow-x-auto px-4 pb-3", !embedded && "pt-3")}>
         {columns.map(status => {
           const column = page?.[status]
           const items = hiddenDeletedIds.size
             ? (column?.items ?? []).filter(item => !hiddenDeletedIds.has(item.id))
             : (column?.items ?? [])
-          const { visible, aged } = splitBoardColumn(items, appliedHideChatOrigin)
+          const { visible, aged } = splitBoardColumn(items)
           const acceptsDrag = dragged !== null && boardStatusTargets(dragged).includes(status)
           return (
             <section key={status} aria-label={BOARD_LABELS[status]}
               className={cn(
                 "flex min-w-60 flex-1 flex-col rounded-xl border border-border bg-muted/30",
                 showClosedColumns && "min-w-56",
+                embedded && "min-w-[210px] bg-muted/50",
                 acceptsDrag && "border-primary bg-primary/5"
               )}
               onDragOver={acceptsDrag ? event => {
@@ -258,6 +269,10 @@ export function ProjectTaskBoard({
                 setDragged(null)
               } : undefined}>
               <div className="flex shrink-0 items-center gap-2 px-3 py-2.5">
+                {embedded && <span aria-hidden="true" className={cn("size-2 rounded-full", {
+                  todo: "bg-muted-foreground/60", in_progress: "bg-status-info", in_review: "bg-status-warning",
+                  blocked: "bg-destructive", done: "bg-status-nominal", cancelled: "bg-muted-foreground/60"
+                }[status])} />}
                 <h3 className="text-sm font-semibold">{BOARD_LABELS[status]}</h3>
                 {column && <span className="text-xs tabular-nums text-muted-foreground">{visible.length + aged.length}{column.nextCursor ? "+" : ""}</span>}
               </div>
@@ -283,7 +298,9 @@ export function ProjectTaskBoard({
         })}
       </div>
       <Suspense fallback={null}>
-        {creating && creation === "ready" && <TaskCreateDialog projectId={projectId} bots={bots ?? []} onClose={() => setCreating(false)}
+        {creating && creation === "ready" && <TaskCreateDialog key={projectId} client={client} projectId={projectId}
+          projectBot={projectId && config.value ? botById.get(config.value.defaultBotId) : undefined}
+          bots={bots} botsError={botsError} refreshBots={refreshBots} onClose={() => setCreating(false)}
           onCreate={async input => {
             await board.createDraft(input)
             query.refresh()

@@ -19,7 +19,8 @@ export function useBotWorks(
   audience = "desktop",
   previewId?: string,
   workAudience = audience === "desktop" ? audience : `im:${audience}`,
-  source: "directory" | "activity" = "directory"
+  source: "directory" | "activity" = "directory",
+  projectMainThreadId?: string
 ) {
   const [items, setItems] = useState<BotWorkSummary[]>([])
   const [priority, setPriority] = useState<BotWorkSummary[]>([])
@@ -32,7 +33,7 @@ export function useBotWorks(
   const [query, setQuery] = useState("")
   // The App main conversation can share a group's tasks. Keep the read endpoint
   // (audience) distinct from the ownership key carried by task change events.
-  const scope = JSON.stringify([client.hostId, botId, audience, workAudience, query])
+  const scope = JSON.stringify([client.hostId, botId, audience, workAudience, query, projectMainThreadId])
   const [loadedScope, setLoadedScope] = useState("")
   const pending = useRef<Promise<void> | null>(null),
     dirty = useRef(false),
@@ -45,14 +46,21 @@ export function useBotWorks(
   const [loading, setLoading] = useState(false)
   const generation = useRef(0),
     loadedPages = useRef(1)
-  const current = useRef({ botId, selectedId, audience })
-  current.current = { botId, selectedId, audience }
+  const context = { botId, selectedId, audience, ...(projectMainThreadId ? { projectMainThreadId } : {}) }
+  const current = useRef(context)
+  current.current = context
+  const inScope = useCallback((work: BotWorkSummary) => projectMainThreadId
+    ? work.botId === botId && work.parentThreadId === projectMainThreadId &&
+      !!work.spaceId && `space:${work.spaceId}` === workAudience
+    : !work.spaceId, [botId, projectMainThreadId, workAudience])
   const listPage = useCallback((id: string, cursor?: string) => {
-    if (source === "activity") return client.works!.activityPage!(id, audience === "desktop" ? undefined : audience, cursor)
+    if (source === "activity") return client.works!.activityPage!(id, audience === "desktop" ? undefined : audience, cursor,
+      ...(projectMainThreadId ? [projectMainThreadId] : []))
+    if (projectMainThreadId) return client.works!.list(id, cursor, query, projectMainThreadId)
     if (audience === "desktop") return client.works!.list(id, cursor, query)
     if (!client.im?.conversationWorks) throw new BotError("UNSUPPORTED_HOST", "当前主机不支持查看招乎群任务")
     return client.im.conversationWorks(id, audience, cursor, query)
-  }, [client, audience, query, source])
+  }, [client, audience, query, source, projectMainThreadId])
   const load = useCallback(
     async (changed: Set<string> | null) => {
       const token = ++generation.current
@@ -67,16 +75,17 @@ export function useBotWorks(
         const readDetail =
           !!selectedId && !removed.current.has(selectedId) && (!changed || changed.has(selectedId))
         const readPreview = previewId && !removed.current.has(previewId) && (!changed || changed.has(previewId))
+        const project = projectMainThreadId ? [projectMainThreadId] : []
         const [page, detail, previewDetail] = await Promise.all([
           listPage(botId),
-          readDetail ? client.works.get(botId, selectedId!).then(
+          readDetail ? client.works.get(botId, selectedId!, ...project).then(
             work => ({ work, error: null }),
             cause => {
               if (!isMissingSelectedWork(cause)) throw cause
               return { work: null, error: botErrorMessage(cause) }
             }
           ) : Promise.resolve(undefined),
-          readPreview ? client.works.get(botId, previewId).then(
+          readPreview ? client.works.get(botId, previewId, ...project).then(
             work => ({ work, error: null }),
             cause => ({ work: null, error: botErrorMessage(cause) })
           ) : undefined
@@ -101,7 +110,7 @@ export function useBotWorks(
           const extra = [...candidates].filter(id => !merged.has(id) && !removed.current.has(id))
           for (let offset = 0; offset < extra.length; offset += 40) {
             const ids = extra.slice(offset, offset + 40)
-            const batch = await client.works.summaries(botId, ids, true)
+            const batch = await client.works.summaries(botId, ids, true, ...project)
             if (generation.current !== token) return
             const found = new Map(batch.map(item => [item.id, item]))
             for (const id of ids) {
@@ -120,7 +129,7 @@ export function useBotWorks(
             for (const [id, item] of ordered) merged.set(id, item)
           }
         }
-        const visible = (item: BotWorkSummary) => !removed.current.has(item.id) && !item.deletionCommitted &&
+        const visible = (item: BotWorkSummary) => inScope(item) && !removed.current.has(item.id) && !item.deletionCommitted &&
           (item.conversation?.state !== "detached" || item.deletionPending)
         setLoadedScope(scope)
         setPriority(page.priority.filter(visible))
@@ -145,7 +154,7 @@ export function useBotWorks(
         if (generation.current === token) setLoading(false)
       }
     },
-    [client, botId, selectedId, previewId, query, scope, listPage]
+    [client, botId, selectedId, previewId, query, scope, listPage, projectMainThreadId, inScope]
   )
   const latestLoad = useRef(load)
   latestLoad.current = load
@@ -196,14 +205,14 @@ export function useBotWorks(
     return () => {
       generation.current++
     }
-  }, [client, botId, audience, workAudience, query])
+  }, [client, botId, audience, workAudience, query, projectMainThreadId])
   useEffect(() => {
     setSelected(null)
   }, [botId, selectedId])
   useEffect(() => {
     setPreview(null)
     setPreviewError(null)
-  }, [client, botId, audience, previewId])
+  }, [client, botId, audience, previewId, projectMainThreadId])
   useEffect(() => {
     void refresh()
     return () => {
@@ -268,7 +277,7 @@ export function useBotWorks(
           const ids = new Set(old.map((item) => item.id))
           return [
             ...old,
-            ...page.items.filter((item) => !ids.has(item.id) && !removed.current.has(item.id))
+            ...page.items.filter((item) => inScope(item) && !ids.has(item.id) && !removed.current.has(item.id))
           ]
         })
         setCursor(page.nextCursor)
@@ -283,15 +292,16 @@ export function useBotWorks(
     })()
     return pending.current
   }
+  const selection = selected && inScope(selected) && selected.botId === botId && selected.id === selectedId ? selected : null
   return {
     priority: loadedScope === scope ? priority : [],
     items:
       loadedScope === scope
-        ? selected ? items.map((item) => (selected.id === item.id ? selected : item)) : items
+        ? selection ? items.map((item) => (selection.id === item.id ? selection : item)) : items
         : [],
-    preview: preview?.botId === botId && preview?.id === previewId ? preview : null,
+    preview: preview && inScope(preview) && preview.botId === botId && preview.id === previewId ? preview : null,
     previewError: previewId ? previewError : null,
-    selected: selected?.botId === botId && selected?.id === selectedId ? selected : null,
+    selected: selection,
     cursor: loadedScope === scope ? cursor : null,
     query,
     setQuery,

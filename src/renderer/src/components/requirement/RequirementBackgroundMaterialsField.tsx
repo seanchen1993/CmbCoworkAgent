@@ -103,7 +103,7 @@ export const RequirementBackgroundMaterialsField = forwardRef<
   return (
     <div className="rounded-xl border border-border bg-background-elevated p-4">
       <div>
-        <div className="text-sm font-semibold text-foreground">需求背景补充材料</div>
+        <div className="text-sm font-semibold text-foreground">需求背景补充材料（选传）</div>
         <div className="mt-1 text-xs leading-5 text-muted-foreground">
           上传本地资料，帮助 Agent 更完整地理解需求背景。
         </div>

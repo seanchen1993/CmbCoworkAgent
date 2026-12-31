@@ -183,6 +183,7 @@ export function BotBrowserPanel({ botId, client, taskPages = false }: {
         .catch((cause) => {
           if (disposed) return
           schedule.wake()
+          if (botId.startsWith("project-")) setSnapshot(null)
           if (openSaved) {
             focusOpenedPage.current = false
             setPageId(undefined)

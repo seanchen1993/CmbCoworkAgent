@@ -33,18 +33,52 @@ let nextViewId = 1
 function makeViewer(threadId: string) {
   const events = new EventEmitter()
   const frames: string[] = []
+  const phases: unknown[] = []
   const contents = Object.assign(events, {
     id: nextViewId++,
     isDestroyed: () => false,
-    send(channel: string, payload: { snapshotMessages: { content: string }[] }) {
+    send(channel: string, payload: { snapshotMessages: { content: string }[]; phases?: unknown }) {
       if (channel === WORKFLOW_AGENT_STREAM_CHANNEL_PREFIX + threadId) {
-        frames.push(payload.snapshotMessages[0].content)
+        if ("phases" in payload) phases.push(payload.phases)
+        else frames.push(payload.snapshotMessages[0].content)
       }
     }
   }) as unknown as WebContents
   views.set(contents.id, contents)
-  return { contents, events, frames }
+  return { contents, events, frames, phases }
 }
+
+test.each([undefined, 100])("keeps full provider usage for budgeted workflows (budget=%s)", async tokenBudget => {
+  const workspace = await mkdtemp(join(tmpdir(), "wf-meter-"))
+  const threadId = "thread-agent-budget"
+  const runId = generateWorkflowRunId()
+  const script = 'export const meta = { name: "Budget", description: "Test" }; return await agent("Run")'
+  vi.stubEnv("CMB_COWORK_AGENT_HOME", workspace)
+  const channels = new Set(["workflow", "text"])
+  const observed: Array<ReadonlySet<string> | undefined> = []
+  vi.mocked(runWorkflowSubagent).mockImplementationOnce(async deps => {
+    observed.push(deps.repetitionChannels?.())
+    return { text: "done", structured: undefined, outputTokens: 1200 }
+  })
+  try {
+    await workflowRunManager.prepareLaunch(workspace, threadId)
+    const launch = workflowRunManager.launch({
+      threadId, workspacePath: workspace, runId, parsed: validateWorkflowScript(script),
+      script, scriptSha256: sha256Hex(script), tokenBudget,
+      subagentDeps: {
+        parentThreadId: threadId, repetitionChannels: () => channels,
+        createRuntime: async () => { throw new Error("unexpected runtime") },
+        cleanupThread: async () => {}, isResumableStreamFailure: () => false
+      }
+    })
+    await launch.whenInitialPersisted
+    await workflowRunManager.waitForRunLifecycle(threadId, runId)
+    expect(observed).toEqual([tokenBudget == null ? channels : undefined])
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(workspace, { recursive: true, force: true })
+  }
+})
 
 test.each(["unsubscribe", "navigation", "crash", "destroy", "another viewer"] as const)(
   "resuming a workflow agent stream after %s never delivers an older queued frame",
@@ -73,14 +107,14 @@ test.each(["unsubscribe", "navigation", "crash", "destroy", "another viewer"] as
         script,
         scriptSha256: sha256Hex(script),
         subagentDeps: {
-          parentThreadId: threadId,
+          parentThreadId: threadId, desktopAgentPhases: true,
           createRuntime: async () => { throw new Error("Unexpected real subagent") },
           cleanupThread: async () => undefined,
           isResumableStreamFailure: () => false
         }
       })
       expect(await launch.whenInitialPersisted).toBe(true)
-      const { agentIndex, onValues, runStartedAtMs } = await started.promise
+      const { agentIndex, onValues, onPhases, runStartedAtMs } = await started.promise
       const reference = workflowRunManager.activeRunReference(threadId)!
       expect(runStartedAtMs).toBe(Date.parse(reference.startedAt))
       expect(onValues).toBeTypeOf("function")
@@ -110,7 +144,14 @@ test.each(["unsubscribe", "navigation", "crash", "destroy", "another viewer"] as
           break
       }
       emit("C")
+      const batch = { parentId: "current", slots: [{ slot: 0, callId: "tool", phase: "running" as const }] }
+      onPhases?.(batch)
+      expect(viewer.phases).toHaveLength(0)
       setInterest(true)
+      expect(viewer.phases).toEqual([batch])
+      onPhases?.(null)
+      expect(viewer.phases).toEqual([batch, null])
+      expect(otherViewer.phases).toEqual(departure === "another viewer" ? [batch, null] : [])
       expect(viewer.frames).toEqual(["A", "C"])
       if (departure === "another viewer") expect(otherViewer.frames).toEqual(["A"])
 

@@ -1,0 +1,52 @@
+--- probe.cjs
++++ probe.cjs
+@@ -40,5 +40 @@
+-const restart = process.env.BOT_TEST_JOURNEY
+-if (restart) assert(/^bot-journey-[a-zA-Z0-9]{6}$/.test(restart))
+-const root = restart ? join(tmpdir(), restart) : fs.mkdtempSync(join(tmpdir(), "bot-journey-"))
+-assert.equal(fs.realpathSync(root), join(fs.realpathSync(tmpdir()), path.basename(root)))
+-if (!restart) console.log("Temporary fixture:", path.basename(root))
++const root = fs.mkdtempSync(join(tmpdir(), "bot-journey-"))
+@@ -48,2 +44 @@
+-if (restart) assert.equal(fs.readFileSync(input, "utf8"), csv)
+-else fs.writeFileSync(input, csv)
++fs.writeFileSync(input, csv)
+@@ -54 +48,0 @@
+-  restart: !!restart,
+@@ -124 +118 @@
+-    report.requests.length >= (restart ? 10 : 24)
++    report.requests.length >= 24
+@@ -233,9 +227 @@
+-    if (m.role === "user")
+-      return [
+-        {
+-          at,
+-          user: true,
+-          internalReview: text.startsWith('{"kind":"host_work_result"'),
+-          requestId: m.id
+-        }
+-      ]
++    if (m.role === "user") return [{ at, user: true }]
+@@ -255,9 +240,0 @@
+-      ownership: s.tasks.map((t) => ({
+-        kind: t.origin.kind,
+-        review: t.origin.review?.phase,
+-        preview: t.origin.review?.previewInWork,
+-        attachment: !!t.origin.attachmentDelivery,
+-        requestId: t.requestId,
+-        location:
+-          t.threadId === b.threadId ? "main" : t.threadId === works[0]?.threadId ? "work" : "other"
+-      })),
+@@ -359,2 +335,0 @@
+-  amend:
+-    "退回修改。刚才只补了 P102，P103 为什么消失了？请根据原订单、原出库流水和那一笔补发，逐单重新核算。原图不变，不重开网站。缺发、多发、无对应订单都要列全。用总差额反向校验明细，交付 终版差异.csv 和一句核查结论。",
+@@ -381,3 +356 @@
+-        ",'save-" +
+-        id +
+-        "-'+globalThis.exportsLog.length+'-'+label);globalThis.exportsLog.push({filePath,label});return {canceled:false,filePath}}",
++        ",'save-'+globalThis.exportsLog.length+'-'+label);globalThis.exportsLog.push({filePath,label});return {canceled:false,filePath}}",
+@@ -543,4 +515,0 @@
+-        break
+-      case "amend":
+-        phase = "amend"
+-        await page.getByLabel("评论或补充指令", { exact: true }).fill(actions.amend)

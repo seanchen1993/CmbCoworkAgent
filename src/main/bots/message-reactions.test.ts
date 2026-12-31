@@ -45,7 +45,30 @@ function takeWork(store: BotStore, work: { botId: string; id: string }) {
 }
 
 describe("persisted local user message reactions", () => {
-  it("allows task feedback immediately after takeover and saves it without waking the Host", async () => {
+  it("keeps a project reaction and its feedback in the bound main thread, even with identical message IDs", () => {
+    const f = fixture(), botId = f.bot.id, id = "native:message.1"
+    function project(projectId: string) {
+      f.store.setProjectConfig(projectId, botId)
+      const threadId = f.store.ensureProjectMainThread(projectId, () => {}).mainThreadId!
+      f.messages.set(threadId, [{ id, role: "assistant", ordinal: 0 }])
+      return { kind: "project" as const, botId, projectId, threadId }
+    }
+    const a = project("alpha"), b = project("beta")
+    f.store.setMessageReaction(a, id, "👍", true)
+    expect(f.store.messageReactions(a, [id]).items[0].reactions).toEqual([{ emoji: "👍", count: 1, mine: true }])
+    for (const other of [b, f.target]) expect(f.store.messageReactions(other, [id]).items[0].reactions).toEqual([])
+    expect(f.store.recentTasks()).toMatchObject([{
+      threadId: a.threadId, spaceId: f.store.getProjectConfig("alpha")!.spaceId,
+      origin: { kind: "notification", notificationKind: "reaction", key: id }
+    }])
+    expect(f.store.setMessageReaction(a, id, "👍", false).item.reactions).toEqual([])
+    expect(() => f.store.messageReactions({ ...a, threadId: b.threadId }, [id])).toThrow("归属")
+    expect(() => f.store.setMessageReaction({ ...a, threadId: f.bot.threadId }, id, "👍", true)).toThrow("归属")
+    f.store.setProjectConfig("beta", null)
+    expect(() => f.store.setMessageReaction(b, id, "👍", true)).toThrow("归属")
+    expect(f.store.recentTasks()).toHaveLength(1)
+  })
+  it("allows feedback in shared and legacy modes without waking or restarting a stopped task", async () => {
     const f = fixture(), id = "native:message.1"
     const { work, task } = f.store.createWork({
       botId: f.bot.id, operationId: "controlled-reaction", title: "Report", goal: "Draft a report"
@@ -53,8 +76,8 @@ describe("persisted local user message reactions", () => {
     const target = { kind: "bot" as const, botId: f.bot.id, workId: work.id }
     f.messages.set(work.threadId, [{ id, role: "assistant", ordinal: 0 }])
     f.store.transition(task.id, "running")
-    expect(f.store.messageReactions(target, [id]).items[0].canReact).toBe(false)
-    expect(() => f.store.setMessageReaction(target, id, "👍", true)).toThrow("控制权")
+    expect(f.store.messageReactions(target, [id]).items[0].canReact).toBe(true)
+    expect(f.store.setMessageReaction(target, id, "👍", true).item.reactions[0].mine).toBe(true)
     const control = (action: "take" | "return") => f.store.changeWorkControl({
       ...target, action, operationId: action, expectedVersion: f.store.getWork(f.bot.id, work.id).version
     })
@@ -82,9 +105,10 @@ describe("persisted local user message reactions", () => {
     expect(f.store.pendingWorkFamily(f.bot.id, work.id)).toEqual([])
     control("return")
     expect(f.store.messageReactions(target, [id]).items[0]).toMatchObject({
-      canReact: false, reactions: [{ emoji: "🎉", mine: true }]
+      canReact: true, reactions: [{ emoji: "🎉", mine: true }]
     })
-    expect(() => host.setMessageReaction(target, id, "🎉", false)).toThrow("控制权")
+    expect(host.setMessageReaction(target, id, "🎉", false).item.reactions).toEqual([])
+    expect(f.store.pendingWorkFamily(f.bot.id, work.id)).toEqual([])
     expect(f.store.getWork(f.bot.id, work.id).dispatchStopped).toBe(true)
   })
 
@@ -488,6 +512,24 @@ describe("persisted local user message reactions", () => {
 })
 
 describe("model reactions to the current private user message", () => {
+  it("targets the active project message and rejects a run from before a rebind", () => {
+    const f = fixture(), botId = f.bot.id, projectId = "alpha"
+    f.store.setProjectConfig(projectId, botId)
+    const threadId = f.store.ensureProjectMainThread(projectId, () => {}).mainThreadId!
+    const target = { kind: "project" as const, botId, projectId, threadId }
+    const requestId = "project-user"
+    const task = f.store.enqueue({ botId, requestId, message: "Hello" }, { kind: "user" }, undefined, threadId)
+    f.store.transition(task.id, "running")
+    for (const thread of [f.bot.threadId, threadId]) f.messages.set(thread, [{ id: requestId, role: "user", ordinal: 1 }])
+    expect(f.store.setBotMessageReaction(task.id, "👍", true)).toMatchObject({
+      target, item: { messageId: requestId, reactions: [{ emoji: "👍", mine: false }] }
+    })
+    expect(f.store.messageReactions(f.target, [requestId]).items[0].reactions).toEqual([])
+    f.store.setProjectConfig(projectId, null)
+    f.store.setProjectConfig(projectId, botId)
+    f.store.ensureProjectMainThread(projectId, () => {})
+    expect(() => f.store.setBotMessageReaction(task.id, "👍", false)).toThrow("归属")
+  })
   function userRun() {
     const f = fixture()
     const task = f.store.enqueue({

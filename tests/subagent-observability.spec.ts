@@ -855,6 +855,9 @@ async function testSubagentFocusBackReturnsToAgentsPanel(): Promise<void> {
 
 async function testSidebarKeepsThreadLoadingWhileWorkerRuns(): Promise<void> {
   const sidebar = await readProjectFile("src/renderer/src/components/sidebar/ThreadSidebar.tsx")
+  const sidebarRowActions = await readProjectFile(
+    "src/renderer/src/components/sidebar/use-thread-row-actions.ts"
+  )
   const deletionHelper = await readProjectFile(
     "src/renderer/src/lib/thread-group-deletion.ts"
   )
@@ -888,7 +891,7 @@ async function testSidebarKeepsThreadLoadingWhileWorkerRuns(): Promise<void> {
     "project-mode stage animation remains active while a dynamic workflow is running"
   )
   assertIncludes(
-    sidebar,
+    sidebarRowActions,
     "deleteThreadGroupSequentially([threadToDelete.thread_id]",
     "sidebar routes single deletion through the shared committed-deletion helper"
   )

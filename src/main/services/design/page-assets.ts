@@ -6,9 +6,9 @@ import {
   DESIGN_PAGE_ASSET_MAX_BYTES, DESIGN_PAGE_ASSET_MAX_FILES, DESIGN_PAGE_ASSET_MAX_PIXELS,
   DESIGN_PAGE_ASSET_SESSION_QUOTA, type DesignPageAsset, type DesignPageAssetMimeType, type DesignPageAssetRef,
   type ResolvedDesignPageAsset
-} from "../../../shared/design-assets"
-import { openStableFileHandle, readStableFileHandleBounded } from "../stable-file-handle"
-import type { DesignArtifactLayout } from "./design-package"
+} from "../../../shared/design-assets.ts"
+import { openStableFileHandle, readStableFileHandleBounded } from "../stable-file-handle.ts"
+import type { DesignArtifactLayout } from "./design-package.ts"
 
 const rasterFormats: Record<string, { extension: string; mimeType: DesignPageAssetMimeType }> = {
   png: { extension: "png", mimeType: "image/png" },
@@ -22,6 +22,7 @@ const pathParts = (value: string): string[] => value.replace(/\\/g, "/").split("
 export function isForbiddenDesignHostPath(relativePath: string): boolean {
   return pathParts(relativePath.toLowerCase()).some((part) =>
     part === ".host" || part === "versions" || part === "drafts" || part === "artifact.json" ||
+    part === "requirement-baselines" ||
     /^\.(draft|source|direct|patch|page-asset)-/.test(part) || part.includes(".projection-")
   )
 }

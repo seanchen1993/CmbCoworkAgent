@@ -44,6 +44,19 @@ it("does not expose internal events, detached tasks or unrelated groups when a r
   expect(recentWorkEvents({ ...work, conversation: { state: "detached" } } as BotWorkItem, [question], "")).toEqual([])
 })
 
+it("scopes project activities and timeline details to the exact thread and space even for a shared Bot", () => {
+  const project = { ...work, spaceId: "alpha", audienceKey: "space:alpha" }
+  const other = { ...work, spaceId: "beta", audienceKey: "space:beta", id: "other" }
+  const tasks = [question, { ...question, id: "q1", spaceId: "alpha" }, { ...question, id: "q2", spaceId: "beta", updatedAt: 400 }]
+  const turns = recentConversationTurns(tasks, "bot", "main", "space:alpha")
+  expect(turns.map(t => t.task.id)).toEqual(["q1"])
+  expect(botRecentActivity(turns, [work, project, other], "bot", "main", "space:alpha").map(row => row.work)).toEqual([project])
+  expect(botRecentActivity(turns, [project], "bot", "other", "space:alpha")).toEqual([])
+  expect(recent(tasks, [project, other])).toEqual([])
+  expect(recentWorkEvents(project, tasks, "").map(e => e.id)).toEqual(["q1", "result", "start"])
+  expect(recentWorkEvents({ ...project, audienceKey: "desktop" }, tasks, "")).toEqual([])
+})
+
 it("keeps a question in the timeline without replacing or promoting the earlier result", () => {
   const entries = recent([result, question], [work])
   expect(entries).toHaveLength(1)
@@ -55,6 +68,12 @@ it("keeps a question in the timeline without replacing or promoting the earlier 
     { time: 1, label: "创建任务" }
   ])
   const updated = { ...work, activity: { ...work.activity!, updatedAt: 30 } }
+  expect(recentWorkEvents(updated, [result, question], "")[1]).toMatchObject({ time: 16, messageId: "published" })
+  const done: BotWorkItem = { ...updated, boardStatus: "done", state: "completed", closedAt: 60,
+    resultConclusion: undefined, resultPublicationId: undefined,
+    timelinePublication: { publishedAt: 16, messageId: "published", summary: "已交付" } }
+  expect(recentWorkEvents(done, [question], "").find(item => item.id === "result"))
+    .toMatchObject({ time: 16, messageId: "published", text: "已交付" })
   expect(recent([question], [updated])[0]).toMatchObject({ time: 30, detail: "已核对 3 个页面" })
   expect(recent([{ ...question, error: "查询失败" }], [updated])[0])
     .toMatchObject({ time: 50, detail: "查询失败", tone: "error" })
@@ -167,6 +186,33 @@ it("uses the last meaningful update across checks and shows a single progress su
   ])
   const published = { ...item, resultConclusion: work.resultConclusion, resultPublicationId: "published" }
   expect(recentWorkEvents(published, [], "").map(event => event.label)).toEqual(["已回传主对话", "创建任务"])
+})
+
+it("links both timelines to the same combined answer without duplicating the lead's summary", () => {
+  const receipt = { messageId: "published", publishedAt: 19, combinedCount: 2, summary: "First result" }
+  for (const lead of [true, false]) {
+    const summary = lead ? receipt.summary : "Second result"
+    const item: BotWorkItem = { ...work, id: lead ? "w" : "w2", boardStatus: "in_review",
+      resultPublicationId: lead ? receipt.messageId : undefined, timelinePublication: receipt,
+      resultConclusion: lead ? { kind: "reported", summary: receipt.summary } : undefined,
+      lastCheck: { status: "ready_for_review", checkedAt: 19, summary } }
+    expect(recentWorkEvents(item, [], "")).toMatchObject([
+      { label: "已回传主对话", time: 19, messageId: "published", text: undefined },
+      { label: "待验收", text: summary, tone: "review" },
+      { label: "创建任务" }
+    ])
+  }
+})
+
+it("keeps one acceptance event even when the activity preview was clipped", () => {
+  const summary = "完整的交付说明".repeat(30)
+  const submission: BotWorkItem = { ...work, boardStatus: "in_review", resultPublicationId: undefined, resultConclusion: undefined,
+    recentProgress: { status: "ready_for_review", checkedAt: 21, summary: summary.slice(0, 80) },
+    reviewInfo: { kind: "delivery", summary, sinceAt: 21 } }
+  expect(recentWorkEvents(submission, [], "")).toMatchObject([{ label: "待验收", text: summary }, { label: "创建任务" }])
+  expect(recentWorkEvents({ ...submission, completionPolicy: "bot_review", state: "completed", boardStatus: "done",
+    reviewInfo: null, closedAt: 21, recentProgress: { status: "progressed", checkedAt: 21, summary } }, [], ""))
+    .toMatchObject([{ label: "已完成", text: summary }, { label: "创建任务" }])
 })
 
 it("keeps one actionable reason per event and preserves distinct results", () => {

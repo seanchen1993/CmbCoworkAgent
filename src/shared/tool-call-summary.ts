@@ -1,5 +1,7 @@
 export const BOT_TOOL_LABELS: Record<string, string> = {
-  bot_list_groups: "查看可交办的群聊",
+  bot_list_groups: "查看可交办的 App 群聊",
+  bot_search_group_members: "查找招乎群成员",
+  bot_set_reply_mentions: "设置本轮回复的 @ 对象",
   bot_send_message: "发送群消息",
   bot_list_peers: "查看可协作的 Bot",
   bot_delegate: "交办给其他 Bot",
@@ -29,6 +31,7 @@ const COLLAPSED_TOOL_LABELS: Record<string, string> = {
   ...BOT_TOOL_LABELS,
   ...IN_APP_BROWSER_HELPER_TOOL_LABELS,
   read_file: "读取文件",
+  view_image: "查看图片",
   write_file: "写入文件",
   edit_file: "编辑文件",
   execute: "执行命令",
@@ -100,7 +103,9 @@ export function getCollapsedToolCallSummary(toolCall: CollapsedToolCallLike): st
   const args = toolCall.args ?? {}
   let parameter = ""
   const rawPath = args.path ?? args.file_path
-  if (typeof rawPath === "string" && rawPath) {
+  if (toolCall.name === "task" && "taskParentId" in toolCall && typeof args.description === "string") {
+    parameter = args.description.slice(0, 120)
+  } else if (typeof rawPath === "string" && rawPath) {
     parameter = rawPath.split("/").pop() || rawPath
   } else if (typeof args.command === "string" && args.command) {
     parameter = args.command

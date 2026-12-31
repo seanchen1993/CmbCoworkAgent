@@ -1,7 +1,9 @@
 import { resolve } from "node:path"
 import { defineConfig } from "vitest/config"
+import { createDesignVectorPreviewVitestStubPlugin } from "./scripts/design-vector-preview-runtime-plugin"
 
 export default defineConfig({
+  plugins: [createDesignVectorPreviewVitestStubPlugin()],
   resolve: {
     alias: {
       "@": resolve(__dirname, "src/renderer/src"),
@@ -21,8 +23,16 @@ export default defineConfig({
       "src/renderer/src/components/bots/view-store.test.ts",
       "src/renderer/src/components/bots/conversation-task-controls.test.ts",
       "src/renderer/src/components/design/canvas-editor-flush.test.ts",
+      "src/renderer/src/components/requirement/requirement-data.test.ts",
       "src/renderer/src/components/design/can-use-canvas-attachments.test.ts",
+      "src/renderer/src/components/design/design-attachment-payload.test.ts",
       "src/renderer/src/components/design/design-dark-theme-policy.test.ts",
+      "src/renderer/src/components/design/vector-preview-player.test.tsx",
+      "src/renderer/src/components/design/DesignGoalPanel.test.tsx",
+      "src/renderer/src/components/design/DesignCanvasHost.test.tsx",
+      "src/renderer/src/components/design/QuestionsPanel.test.tsx",
+      "src/renderer/src/components/design/QuestionRoundSummary.test.tsx",
+      "src/renderer/src/components/customize/MarketPanel/MarketPanel.test.tsx",
       "src/renderer/src/components/panels/git-panel-file-tree.test.ts",
       "src/renderer/src/lib/**/*.test.ts",
       "src/renderer/src/lib/agent-git-commit-selection.test.ts",
@@ -65,6 +75,7 @@ export default defineConfig({
       "src/renderer/src/components/harness-board/harness-board-cache.test.ts",
       "src/renderer/src/components/harness-board/bounded-latest-task-queue.test.ts",
       "src/renderer/src/components/harness-board/project-arrangement.test.ts",
+      "src/renderer/src/components/harness-board/project-indicators.test.ts",
       "src/renderer/src/components/harness-board/harness-board-render-window.test.ts",
       "src/renderer/src/components/harness-board/harness-settings-lazy.test.ts",
       "src/renderer/src/components/harness-board/knowledge-preview-lazy.test.ts",
@@ -73,7 +84,7 @@ export default defineConfig({
       "src/renderer/src/components/harness-board/feature-create-utils.test.ts",
       "src/renderer/src/components/harness-board/knowledge-dialog-utils.test.ts",
       "src/renderer/src/components/tabs/file-preview-isolation.test.ts",
-      "src/renderer/src/components/sidebar/thread-sidebar-window.test.ts",
+      "src/renderer/src/components/sidebar/*.test.ts",
       "src/renderer/src/lib/bounded-chat-search-text.test.ts",
       "src/renderer/src/lib/apple-intelligence-glow.test.ts",
       "tests/close-to-tray.spec.ts"

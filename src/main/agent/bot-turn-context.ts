@@ -6,7 +6,7 @@ import { BOT_WORK_RECEIPT, projectPassiveWork, type PassiveWork } from "./bot-pa
 
 /** Supplied only by the local Bot host, never inferred from user text or thread metadata. */
 export interface BotTurnContext {
-  event: "user_request" | "introduction" | "task_result" | "task_result_review"
+  event: "user_request" | "introduction" | "task_result" | "task_result_review" | "task_execution" | "collaboration"
   text: string
   /** A quoted task or report supplies its own snapshot. null invalidates preceding deltas. */
   passiveWork?: PassiveWork | null
@@ -102,7 +102,7 @@ export function withoutBotToolNarration(message: AIMessage): AIMessage {
 
 /** Keep schemas stable; automatic result events cannot execute even if a provider ignores none. */
 export const BOT_REVIEW_TOOLS = new Set(["bot_work_result_read", "bot_work_result_select_files",
-  "bot_work_result_keep_service", "bot_work_result_continue"])
+  "bot_work_result_keep_service", "bot_work_result_continue", "bot_work_complete"])
 
 export function createBotResultReportMiddleware(review = false) {
   return createMiddleware({

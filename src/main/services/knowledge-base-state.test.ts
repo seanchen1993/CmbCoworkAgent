@@ -95,20 +95,27 @@ describe("knowledge cloud state", () => {
     expect(() => parseCloudKnowledgeItems([cloud("one"), cloud("one")])).toThrow("重复")
   })
 
-  it("defaults missing types to code and preserves the archive type across refresh and disk reads", async () => {
-    const { knowledgeType: _knowledgeType, ...legacy } = cloud("one")
-    expect(parseCloudKnowledgeItems([legacy])[0].knowledgeType).toBe(0)
+  it.each(["success", "failed"] as const)(
+    "defaults missing types to code and preserves archive state after a %s read update",
+    async (status) => {
+      const legacy: Partial<ReturnType<typeof cloud>> = cloud("one")
+      delete legacy.knowledgeType
+      expect(parseCloudKnowledgeItems([legacy])[0].knowledgeType).toBe(0)
 
-    const state = mergeCloudKnowledgeState(null, parseCloudKnowledgeItems([legacy]))
-    state.knowledgeBases[0].workspaces[0].status = "success"
-    await writeKnowledgeState(
-      mergeCloudKnowledgeState(state, parseCloudKnowledgeItems([{ ...legacy, knowledgeType: 1 }]))
-    )
-    expect((await readKnowledgeState())?.knowledgeBases[0]).toMatchObject({
-      knowledgeType: 1,
-      workspaces: [{ role: "read", status: "success" }, { role: "write", status: "not_downloaded" }]
-    })
-  })
+      const state = mergeCloudKnowledgeState(null, parseCloudKnowledgeItems([legacy]))
+      const lastError = status === "failed" ? "连接仓库超时" : null
+      state.knowledgeBases[0].workspaces[0] = { role: "read", status, lastError }
+      await writeKnowledgeState(
+        mergeCloudKnowledgeState(state, parseCloudKnowledgeItems([{ ...legacy, knowledgeType: 1 }]))
+      )
+      const saved = (await readKnowledgeState())!.knowledgeBases[0]
+      expect(saved.knowledgeType).toBe(1)
+      expect(saved.workspaces).toEqual([
+        { role: "read", status, lastError },
+        { role: "write", status: "not_downloaded", lastError: null }
+      ])
+    }
+  )
 
   it.each([
     { name: " name " },

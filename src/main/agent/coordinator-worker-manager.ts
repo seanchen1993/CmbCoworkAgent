@@ -40,6 +40,7 @@ export interface CoordinatorWorkerProgressEvent {
   stream?: {
     mode: "messages" | "values"
     data: unknown
+    resetDraft?: "turn" | "continuation"
   }
 }
 
@@ -47,10 +48,7 @@ export interface CoordinatorWorkerUpdateEvent {
   worker: CoordinatorWorkerSnapshot
   notification?: string
   suppressNotificationAutoRun?: boolean
-  stream?: {
-    mode: "messages" | "values"
-    data: unknown
-  }
+  stream?: CoordinatorWorkerProgressEvent["stream"]
 }
 
 export type CoordinatorWorkerUpdateCallback = (event: CoordinatorWorkerUpdateEvent) => void

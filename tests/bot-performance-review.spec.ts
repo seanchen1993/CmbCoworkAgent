@@ -732,10 +732,10 @@ async function telemetryCase() {
       peakNetworkCalls: peak,
       elapsedMs: round(performance.now() - at)
     })
-    const query = buildBotMetricsQuery([
-      { term: { sapId: "fixture-owner" } },
-      { range: { eventTime: { gte: "2026-01-01", lte: "2026-12-31" } } }
-    ])
+    const query = buildBotMetricsQuery(
+      [{ term: { sapId: "fixture-owner" } }],
+      { from: "2026-01-01", to: "2026-12-31" }
+    )
     assert.equal(query.size, 0)
     assert.equal(query.track_total_hits, false)
     assert.ok(!JSON.stringify(query).includes("_raw"))

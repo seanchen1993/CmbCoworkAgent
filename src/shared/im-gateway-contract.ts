@@ -1,3 +1,5 @@
+import { validMentionRefs } from "./bots/im-mentions"
+
 export const IM_GATEWAY_SCHEMA_VERSION = 1 as const
 
 /**
@@ -68,7 +70,7 @@ export interface RemoteImReplyV1 {
   conversationKey: string
   idempotencyKey: string
   segment: { index: number; count: number }
-  message: { type: RemoteImReplyFormat; content: string }
+  message: { type: RemoteImReplyFormat; content: string; mentionMemberRefs?: string[]; mentionOriginEventId?: string }
 }
 
 export type GatewayReasonCodeV1 =
@@ -278,7 +280,13 @@ export function assertRemoteImReplyV1(value: unknown): asserts value is RemoteIm
   }
 
   const message = requireRecord(reply.message, "reply.message")
-  assertExactKeys(message, ["type", "content"], [], "reply.message")
+  assertExactKeys(message, ["type", "content"], ["mentionMemberRefs", "mentionOriginEventId"], "reply.message")
+  if (message.mentionOriginEventId !== undefined &&
+      (typeof message.mentionOriginEventId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(message.mentionOriginEventId) ||
+       !Array.isArray(message.mentionMemberRefs) || message.mentionMemberRefs.length !== 1))
+    throw new ImGatewayContractError("INVALID_PAYLOAD", "reply mention origin is invalid")
+  if (message.mentionMemberRefs !== undefined && (segment.index !== 0 || !validMentionRefs(message.mentionMemberRefs)))
+    throw new ImGatewayContractError("INVALID_PAYLOAD", "reply mention recipients are invalid")
   if (message.type !== "text" && message.type !== "markdown") {
     throw new ImGatewayContractError(
       "INVALID_PAYLOAD",
@@ -332,6 +340,7 @@ export type ImCardInteractionKind =
   | "biz_retry"
 
 export interface RemoteImCardSendV1 {
+  mentionMemberRefs?: string[]
   /** Original Bot event freezes the question's audience and binding grant. */
   botEventId?: string
   /** Desktop-origin group work pins its binding grant without an inbound event. */
@@ -434,13 +443,15 @@ export function assertRemoteImCardSendV1(value: unknown): asserts value is Remot
       "kind",
       "content"
     ],
-    ["botEventId", "botBindingRef"],
+    ["botEventId", "botBindingRef", "mentionMemberRefs"],
     "card"
   )
   assertSchemaVersion(card.schemaVersion)
   requireNonEmptyString(card.interactionId, "card.interactionId")
   requireNonEmptyString(card.conversationKey, "card.conversationKey")
   requireNonEmptyString(card.idempotencyKey, "card.idempotencyKey")
+  if (card.mentionMemberRefs !== undefined && ((!card.botEventId && !card.botBindingRef) || !validMentionRefs(card.mentionMemberRefs)))
+    throw new ImGatewayContractError("INVALID_PAYLOAD", "card mention recipients are invalid")
   if (card.botEventId !== undefined) requireNonEmptyString(card.botEventId, "card.botEventId")
   if (card.botBindingRef !== undefined) {
     const ref = requireNonEmptyString(card.botBindingRef, "card.botBindingRef")

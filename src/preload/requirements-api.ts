@@ -4,31 +4,19 @@ import type { RequirementRuntimeItem } from "../main/ipc/requirements"
 import type { RequirementsApi } from "./requirements-api-types"
 
 export const requirementsApi = {
-  list: (): Promise<RequirementRuntimeItem[]> => ipcRenderer.invoke("requirements:list"),
-  create: (payload: {
-    systemId: string
-    domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string }
-    title: string
-    workDir: string
-    source: {
-      type: "file" | "text" | "link"
-      fileName: string
-      sourcePath?: string
-      url?: string
-      content?: string
-      bytes?: ArrayBuffer
-      initialDescription?: string
-      attachments?: Array<{ fileName: string; bytes: ArrayBuffer }>
-      backgroundUrls?: string[]
-    }
-  }) =>
-    ipcRenderer.invoke("requirements:create", payload) as Promise<{
-      success: boolean
-      requirement?: RequirementRuntimeItem
-      error?: string
-    }>,
+  onIndexChanged: ((listener) => {
+    const handler = () => listener()
+    ipcRenderer.on("requirements:index-changed", handler)
+    return () => ipcRenderer.removeListener("requirements:index-changed", handler)
+  }) satisfies RequirementsApi["onIndexChanged"],
+  list: (knownTopicIds?: string[]): Promise<RequirementRuntimeItem[]> => ipcRenderer.invoke("requirements:list", knownTopicIds),
+  sidebarSession: (() => ipcRenderer.invoke("requirements:sidebar-session")) satisfies RequirementsApi["sidebarSession"],
+  sidebarPage: ((query, session) => ipcRenderer.invoke("requirements:sidebar-page", query, session)) satisfies RequirementsApi["sidebarPage"],
+  create: ((payload) => ipcRenderer.invoke("requirements:create", payload)) satisfies RequirementsApi["create"],
+  getDesignSourceStatus: ((payload) => ipcRenderer.invoke("requirements:get-design-source-status", payload)) satisfies RequirementsApi["getDesignSourceStatus"],
+  refreshDesignSource: ((payload) => ipcRenderer.invoke("requirements:refresh-design-source", payload)) satisfies RequirementsApi["refreshDesignSource"],
   getWorkDir: (): Promise<string | null> => ipcRenderer.invoke("requirements:get-work-dir"),
-  createDesignWorkspace: (payload: { requirementId: string; title: string }) =>
+  createDesignWorkspace: (payload: { requirementId: string; title: string; workspacePath?: string }) =>
     ipcRenderer.invoke("requirements:create-design-workspace", payload) as Promise<{
       success: boolean
       workspacePath?: string | null
@@ -58,12 +46,7 @@ export const requirementsApi = {
       content?: string
       error?: string
     }>,
-  attachThread: (payload: { reqId: string; threadId: string; development?: boolean }) =>
-    ipcRenderer.invoke("requirements:attach-thread", payload) as Promise<{
-      success: boolean
-      requirement?: RequirementRuntimeItem
-      error?: string
-    }>,
+  attachThread: ((payload) => ipcRenderer.invoke("requirements:attach-thread", payload)) satisfies RequirementsApi["attachThread"],
   detachThread: (payload: { reqId: string; threadId: string }) =>
     ipcRenderer.invoke("requirements:detach-thread", payload) as Promise<{
       success: boolean
@@ -82,13 +65,14 @@ export const requirementsApi = {
       success: boolean
       error?: string
     }>,
-  rename: (payload: { reqId: string; title: string }) =>
+  rename: (payload: { reqId: string; title: string; threadId?: string }) =>
     ipcRenderer.invoke("requirements:rename", payload) as Promise<{
       success: boolean
       requirement?: RequirementRuntimeItem
+      threadUpdatedAt?: number
       error?: string
     }>,
-  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT"; name: string }; epicRequirementCode?: string } }) =>
+  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string; epicRequirementTitle?: string } }) =>
     ipcRenderer.invoke("requirements:update-system", payload) as Promise<{
       success: boolean
       requirement?: RequirementRuntimeItem
@@ -168,17 +152,7 @@ export const requirementsApi = {
       content?: string
       error?: string
     }>,
-  syncPrototypeToPrd: (payload: {
-    reqId: string
-    prdFilePath: string
-    prototypeFilePath: string
-    workspacePath: string
-  }) =>
-    ipcRenderer.invoke("requirements:sync-prototype-to-prd", payload) as Promise<{
-      success: boolean
-      relativePath?: string
-      error?: string
-    }>,
+  syncPrototypeToPrd: ((payload) => ipcRenderer.invoke("requirements:sync-prototype-to-prd", payload)) satisfies RequirementsApi["syncPrototypeToPrd"],
   getFunctionHtml: (payload: { workspacePath: string; requirementFilePath: string }) =>
     ipcRenderer.invoke("requirements:get-function-html", payload) as Promise<{
       success: boolean
@@ -186,33 +160,8 @@ export const requirementsApi = {
       htmlId?: string
       error?: string
     }>,
-  updateFunctionHtml: (payload: {
-    reqId: string
-    workspacePath: string
-    requirementFilePath: string
-    requirementFilePaths?: string[]
-    htmlFile?: string
-    htmlId: string
-    fullPrd?: boolean
-  }) =>
-    ipcRenderer.invoke("requirements:update-function-html", payload) as Promise<{
-      success: boolean
-      htmlFile?: string
-      htmlId?: string
-      error?: string
-    }>,
-  syncManifest: (payload: {
-    reqId: string
-    manifest: unknown
-    threadId?: string
-    requestId?: string
-  }) =>
-    ipcRenderer.invoke("requirements:sync-manifest", payload) as Promise<{
-      success: boolean
-      requirement?: RequirementRuntimeItem
-      manifest?: RequirementRuntimeItem["prdManifest"]
-      error?: string
-    }>,
+  updateFunctionHtml: ((payload) => ipcRenderer.invoke("requirements:update-function-html", payload)) satisfies RequirementsApi["updateFunctionHtml"],
+  syncManifest: ((payload) => ipcRenderer.invoke("requirements:sync-manifest", payload)) satisfies RequirementsApi["syncManifest"],
   saveFiles: (payload: {
     workspacePath: string
     requirementId: string

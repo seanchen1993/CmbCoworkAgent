@@ -172,4 +172,11 @@ describe("Design recent public output", () => {
     expect(tracker.reasoning.length).toBeLessThanOrEqual(TRANSCRIPT_REASONING_MAX_CHARS + 30)
     expect(tracker.snapshot()).toMatchObject({ phase: "thinking", reasoning: "later", reasoningChars: 5 })
   })
+  it("keeps answer phase labels in the live snapshot", () => {
+    const tracker = new DesignLiveOutputTracker()
+    tracker.activity({ scope: "answer", label: "整理页面证据" })
+    expect(tracker.snapshot().activityLabel).toBe("整理页面证据")
+    tracker.activity({ scope: "answer:analysis", label: "分析问题" })
+    expect(tracker.snapshot().activityLabel).toBe("分析问题")
+  })
 })

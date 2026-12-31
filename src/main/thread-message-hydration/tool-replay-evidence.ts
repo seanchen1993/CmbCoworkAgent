@@ -1,4 +1,4 @@
-import { MESSAGE_SAME_ROLE_DUPLICATE_MARKER } from "../../shared/message-role-collision"
+import { MESSAGE_SAME_ROLE_DUPLICATE_MARKER } from "../../shared/message-role-identity"
 
 interface PageResult {
   id: string

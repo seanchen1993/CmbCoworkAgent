@@ -126,7 +126,7 @@ export function DesignTemplateSelector({
               </p>
               {templateScope === "exclusive" && hasDesignSystem && onBrowseMarket && (
                 <Button type="button" size="sm" variant="outline" onClick={onBrowseMarket}>
-                  浏览设计市场
+                  浏览设计资源
                 </Button>
               )}
             </div>
@@ -188,7 +188,7 @@ export function DesignTemplateSelector({
                             <span>{template.name}</span>
                             {template.source === "market" && (
                               <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                                来自设计市场
+                                来自设计资源
                               </span>
                             )}
                           </span>

@@ -1,3 +1,9 @@
+/** Presentation only. Keep the original filename and attachment handle for lookup and export. */
+export function botFileLabel(name: string): string {
+  return name.replace(/^网页截图-([a-f0-9]{8})-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.png$/i,
+    "网页截图-$1.png")
+}
+
 export interface BotDeliveredFile {
   filePath: string
   name: string

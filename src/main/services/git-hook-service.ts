@@ -15,6 +15,7 @@ import {
   type RegisteredGitHookRepo
 } from "./git-hook-registry"
 import { getOpenworkDir } from "../storage"
+import { getGitRootForPath } from "./git-repository-discovery"
 import { nowIsoLocal } from "../util/local-time"
 import { parseGitRemoteInfo } from "../utils/git-remote"
 import {
@@ -258,35 +259,9 @@ async function isPathMissing(path: string): Promise<boolean> {
   }
 }
 
-async function getGitRootForPath(inputPath: string): Promise<string | null> {
-  const trimmed = inputPath.trim()
-  if (!trimmed) return null
-
-  const absolutePath = resolvePath(trimmed)
-  let gitCwd = absolutePath
-  try {
-    const fileStat = await stat(absolutePath)
-    if (!fileStat.isDirectory()) gitCwd = dirname(absolutePath)
-  } catch {
-    gitCwd = dirname(absolutePath)
-  }
-
-  try {
-    const gitRoot = await runGit(gitCwd, ["rev-parse", "--show-toplevel"], {
-      timeoutMs: GIT_EXEC_TIMEOUT_MS
-    })
-    return gitRoot || null
-  } catch {
-    return null
-  }
-}
-
 function resolveTouchedFilePath(workspacePath: string, filePath: string): string | null {
-  const trimmed = filePath.trim()
-  if (!trimmed) return null
-  if (trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed)) return resolvePath(trimmed)
-  if (!workspacePath.trim()) return null
-  return resolvePath(join(workspacePath, trimmed))
+  if (!filePath.trim() || (!isAbsolute(filePath) && !workspacePath.trim())) return null
+  return resolvePath(workspacePath, filePath)
 }
 
 async function saveRegisteredRepos(repos: RegisteredGitHookRepo[]): Promise<void> {
@@ -1211,19 +1186,53 @@ async function autoInstallGitHooksForRoot(gitRoot: string): Promise<void> {
   }
 }
 
-export function scheduleAutoInstallGitHooksForPath(workspacePath: string, filePath: string): void {
+type RepositoryObserver = (root: string) => Promise<void>
+// A file batch often edits hundreds of siblings. Share the existing Git probe
+// across them, and bound only background discovery (never agent execution).
+const queuedDirectories = new Map<string, Set<RepositoryObserver>>()
+const activeDirectories = new Map<string, Set<RepositoryObserver>>()
+let probeTimer: NodeJS.Timeout | undefined
+function drainRepositoryProbes(): void {
+  while (queuedDirectories.size && activeDirectories.size < 4) {
+    const [directory, observers] = queuedDirectories.entries().next().value!
+    queuedDirectories.delete(directory)
+    activeDirectories.set(directory, observers)
+    void getGitRootForPath(directory).then(root => {
+      if (!root) return
+      for (const observe of observers) {
+        void observe(root).catch(error => console.warn("[GitHook] task checkout unavailable:", error))
+      }
+      void autoInstallGitHooksForRoot(root)
+    }).catch(error => {
+      console.warn("[GitHook] auto install scheduling failed:", error)
+    }).finally(() => {
+      activeDirectories.delete(directory)
+      drainRepositoryProbes()
+    })
+  }
+}
+
+export function scheduleAutoInstallGitHooksForPath(
+  workspacePath: string,
+  filePath: string,
+  observe?: RepositoryObserver
+): void {
   const resolvedPath = resolveTouchedFilePath(workspacePath, filePath)
   if (!resolvedPath) return
-
-  setTimeout(() => {
-    void (async () => {
-      const gitRoot = await getGitRootForPath(resolvedPath)
-      if (!gitRoot) return
-      await autoInstallGitHooksForRoot(gitRoot)
-    })().catch((e) => {
-      console.warn("[GitHook] auto install scheduling failed:", e)
-    })
-  }, 0).unref?.()
+  const directory = dirname(resolvedPath)
+  let observers = queuedDirectories.get(directory) ?? activeDirectories.get(directory)
+  if (!observers) {
+    observers = new Set()
+    queuedDirectories.set(directory, observers)
+  }
+  if (observe) observers.add(observe)
+  if (!probeTimer && queuedDirectories.size && activeDirectories.size < 4) {
+    probeTimer = setTimeout(() => {
+      probeTimer = undefined
+      drainRepositoryProbes()
+    }, 0)
+    probeTimer.unref?.()
+  }
 }
 
 async function readJsonFile<T>(filePath: string, retryIoErrors = false): Promise<T | null> {

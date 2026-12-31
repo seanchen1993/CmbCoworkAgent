@@ -1,5 +1,5 @@
 import { parse, type DefaultTreeAdapterMap } from "parse5"
-import * as css from "css-tree"
+import * as css from "css-tree/dist/csstree.esm"
 import type { DesignPageAssetRef } from "../../../shared/design-assets"
 import { isManagedPageAssetPath } from "./page-assets"
 import { splitSrcsetUrls } from "./package-dependencies"

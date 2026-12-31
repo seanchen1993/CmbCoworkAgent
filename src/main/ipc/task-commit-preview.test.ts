@@ -1,3 +1,4 @@
+import { createDesignCommitReview } from "../services/design/commit-review"
 import { EventEmitter } from "node:events"
 import { execFileSync } from "node:child_process"
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
@@ -19,6 +20,7 @@ const mock = vi.hoisted(() => ({
   binding: vi.fn(),
   currentBinding: vi.fn(),
   dbRun: vi.fn(),
+  dbExec: vi.fn<(...args: unknown[]) => Array<{ values: unknown[][] }>>(() => []),
   thread: vi.fn(),
   projection: vi.fn(),
   history: vi.fn(),
@@ -36,7 +38,7 @@ vi.mock("../services/task-commit-binding", () => ({
 }))
 vi.mock("../db", async (load) => ({
   ...(await load<typeof import("../db")>()),
-  getDb: () => ({ run: mock.dbRun, exec: () => [] }),
+  getDb: () => ({ run: mock.dbRun, exec: mock.dbExec }),
   updateThread: (_threadId: string, patch: { metadata?: string }) => ({ ...mock.thread(), ...patch }),
   getThreadCore: mock.thread
 }))
@@ -87,6 +89,7 @@ beforeAll(() => {
   registerModelHandlers(ipcMain, undefined, (event) => event.sender.id === 77)
 })
 beforeEach(() => {
+  mock.dbExec.mockImplementation(() => [])
   mock.currentBinding.mockReturnValue({ version: "v1" })
   mock.binding.mockResolvedValue({
     version: "v1",
@@ -99,6 +102,21 @@ beforeEach(() => {
   writeFileSync(path.join(target, "same.txt"), "target modified\n")
 })
 afterAll(() => rmSync(container, { recursive: true, force: true }))
+
+function openCommitApproval(id: string, cwd = target) {
+  approvalDecisionBroker.register({
+    threadId: "task",
+    runtimeThreadId: "task",
+    request: {
+      id, operation: "git_commit", cwd, safety_level: "needs_approval",
+      tool_call: { id, name: "execute", args: {} },
+      allowed_decisions: ["approve", "reject"], allowed_approval_types: ["approve", "reject"]
+    },
+    resolve: vi.fn()
+  })
+  onTestFinished(() => approvalDecisionBroker.unregister(id))
+  return { agentInitiated: true, approvalRequestId: id }
+}
 
 describe("Git panel task repository reads", { timeout: 30_000 }, () => {
   const event = { sender: Object.assign(new EventEmitter(), { id: 77 }) } as unknown as IpcMainInvokeEvent
@@ -176,6 +194,35 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     expect(max(results[1], "rootProbes")).toBeLessThanOrEqual(8 * (1 + max(results[0], "rootProbes")))
     expect(max(results[2], "commands")).toBeLessThanOrEqual(max(results[1], "commands") + 8)
   }, 240_000)
+
+  it("limits a design review to the authorized artifact and writes its receipt in the design namespace", async () => {
+    const repo = mkdtempSync(path.join(container, "design-review-"))
+    git(repo, "init", "-q")
+    git(repo, "-c", "user.name=test", "-c", "user.email=test@invalid.example", "commit", "--allow-empty", "-qm", "base")
+    mock.binding.mockResolvedValue({ workspacePath: workspace, version: "v1", repositoryPaths: [repo] })
+    mock.dbExec.mockImplementation((sql) => typeof sql === "string" && sql.includes("FROM design_sessions")
+      ? [{ values: [[workspace, 0, null, "Design", 1]] }] : [])
+    const artifact = path.join(repo, "design.html")
+    writeFileSync(artifact, "<main>Design</main>\n")
+    writeFileSync(path.join(repo, "foreign.txt"), "unrelated\n")
+    const review = createDesignCommitReview({
+      sessionId: "task", owner: 77, workspaceRevision: 0, artifactRevision: 1, workspacePath: workspace,
+      worktreePath: repo, bindingVersion: "v1", files: ["design.html"],
+      message: "Design", repositories: [], absoluteFiles: new Set([artifact])
+    })
+    const preview = await invoke("getGitPanelDiffs", { options: { designReviewId: review.reviewId } })
+    expect(preview.success, preview.error).toBe(true)
+    expect(preview.files.map(({ path }: { path: string }) => path)).toEqual(["design.html"])
+    const options = { designReviewId: review.reviewId, commitPreviewRevision: preview.commitPreviewRevision }
+    const message = "C-1 #comment fix:design #CMBDevClaw"
+    expect(await invoke("commitWorktree", { options, message, filePaths: ["foreign.txt"] })).toMatchObject({ success: false })
+    const committed = await invoke("commitWorktree", { options, message, filePaths: ["design.html"] })
+    expect(committed.success, committed.error).toBe(true)
+    expect(git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD")).toBe("design.html")
+    expect(git(repo, "status", "--short")).toContain("?? foreign.txt")
+    expect(mock.dbRun).toHaveBeenCalledWith(expect.stringContaining("VALUES ('design'"),
+      expect.arrayContaining(["task", `review:${review.reviewId}`]))
+  })
 
   it("rejects an aggregate workspace diff after a same-SHA checkout or scope change", async () => {
     const repo = mkdtempSync(path.join(container, "panel-detail-"))
@@ -313,6 +360,60 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
       name.startsWith("manual-commit-") || name.startsWith("index.panel-") || name === "index.lock"
     )).toEqual([])
   })
+
+  it("commits an oversized Agent selection once and preserves unrelated staging", async () => {
+    const repo = mkdtempSync(path.join(container, "agent-long-"))
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@invalid.example")
+    const other = path.join(repo, "other.txt")
+    writeFileSync(other, "original")
+    git(repo, "add", "other.txt")
+    git(repo, "commit", "-qm", "initial")
+    writeFileSync(other, "staged")
+    git(repo, "add", "other.txt")
+    writeFileSync(other, "unstaged")
+    const paths = Array.from({ length: 400 }, (_, i) => "item [" + i + "] " + "x".repeat(80) + ".txt")
+    for (const file of paths) writeFileSync(path.join(repo, file), file)
+    expect(paths.join(" ").length).toBeGreaterThan(32767)
+    const selector = vi.spyOn(taskCommit, "gitForCommitPathspecFile")
+    onTestFinished(() => selector.mockRestore())
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    mock.thread.mockReturnValue({ metadata: JSON.stringify({ workspacePath: repo }), created_at: 1 })
+    const approval = openCommitApproval("oversized-selection", repo)
+    const commit = () => invoke("commitWorktree", {
+      message: "C-1 #comment feat:large selection #CMBDevClaw",
+      filePaths: paths,
+      options: { worktreePath: repo, ...approval }
+    })
+    const gitDir = path.join(repo, ".git")
+    const leftovers = () => readdirSync(gitDir).filter(name =>
+      name.startsWith("manual-commit-") || name.startsWith("index.panel-") || name === "index.lock"
+    )
+    git(repo, "add", "--", paths[0])
+    const before = git(repo, "write-tree")
+    const hook = path.join(gitDir, "hooks", "pre-commit")
+    git(repo, "config", "core.hooksPath", path.dirname(hook))
+    mkdirSync(path.dirname(hook), { recursive: true })
+    writeFileSync(hook, "#!/bin/sh\necho reject-selection >&2\nexit 1\n", { mode: 0o755 })
+    const rejected = await commit()
+    expect(rejected.success, rejected.error).toBe(false)
+    expect(rejected.error).toContain("reject-selection")
+    expect(git(repo, "write-tree")).toBe(before)
+    expect(leftovers()).toEqual([])
+    rmSync(hook)
+    const result = await commit()
+    expect(result.success, result.error).toBe(true)
+    expect(selector).toHaveBeenCalledTimes(2)
+    expect(leftovers()).toEqual([])
+    expect(result.commitSha).toBe(git(repo, "rev-parse", "HEAD"))
+    expect(git(repo, "rev-list", "--count", "HEAD")).toBe("2")
+    const changed = git(repo, "diff", "--name-only", "-z", "HEAD^", "HEAD").split("\0")
+    expect(new Set(changed.filter(Boolean))).toEqual(new Set(paths))
+    expect(git(repo, "status", "--porcelain")).toBe("MM other.txt")
+    expect(git(repo, "show", ":other.txt")).toBe("staged")
+    expect(readFileSync(other, "utf8")).toBe("unstaged")
+  }, 60_000)
 
   it.each(["host Git", "legacy POSIX argv"])("publishes a long explicit selection as one manual commit with %s", async transport => {
     const repo = mkdtempSync(path.join(container, "manual-long-"))
@@ -1201,21 +1302,6 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
 })
 
 describe("task-bound commit review", { timeout: 30_000 }, () => {
-  function openCommitApproval(id: string) {
-    approvalDecisionBroker.register({
-      threadId: "task",
-      runtimeThreadId: "task",
-      request: {
-        id, operation: "git_commit", cwd: target, safety_level: "needs_approval",
-        tool_call: { id, name: "execute", args: {} },
-        allowed_decisions: ["approve", "reject"], allowed_approval_types: ["approve", "reject"]
-      },
-      resolve: vi.fn()
-    })
-    onTestFinished(() => approvalDecisionBroker.unregister(id))
-    return { agentInitiated: true, approvalRequestId: id }
-  }
-
   it("reads only the registered worktree's changed files from a non-Git conversation", async () => {
     const list = await buildGitPanelDiffState("task", context, { ...options, includeDiffs: false })
     expect(list).toMatchObject({ success: true, changedFiles: ["same.txt"] })

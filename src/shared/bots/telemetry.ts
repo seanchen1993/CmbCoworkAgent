@@ -1,7 +1,8 @@
 /** Versioned Bot properties; never include prompts, Bot/group names, paths or model output.
  * The envelope reuses the existing account/organization metadata of operational events. */
 export const BOT_METRICS_VERSION = 1
-export const BOT_EVENTS = {
+/** Append-only Bot activity. Project counts come from the current project snapshots. */
+export const BOT_OVERVIEW_EVENTS = {
   created: "bot.created",
   started: "bot.run.started",
   ended: "bot.run.ended",
@@ -11,6 +12,10 @@ export const BOT_EVENTS = {
   connected: "bot.im.connected",
   revoked: "bot.im.revoked",
   attachmentSent: "bot.attachment.sent"
+} as const
+export const BOT_EVENTS = {
+  ...BOT_OVERVIEW_EVENTS,
+  bindingChanged: "bot.binding.changed"
 } as const
 export const BOT_CHANNELS = {
   app_private: "App 私聊",
@@ -48,6 +53,11 @@ export interface BotOverviewData {
   activeBots: number
   activeOwners: number
   createdBots: number
+  /** First binding in the selected period and current bindings, respectively.
+   * Null when no visible project has reported its binding state yet. */
+  newProjectBindings: number | null
+  boundProjects: number | null
+  unknownProjectBindings: number
   started: number
   completed: number
   failed: number

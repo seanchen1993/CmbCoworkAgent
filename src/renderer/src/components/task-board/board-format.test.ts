@@ -12,7 +12,14 @@ describe("任务看板展示", () => {
       ["todo", "待办"], ["in_progress", "进行中"], ["in_review", "审核中"],
       ["blocked", "已阻塞"], ["done", "已完成"], ["cancelled", "已取消"]
     ])
-    expect(ORIGIN_LABELS).toEqual({ chat: "聊天交办", manual: "手动创建", feature: "特性卡" })
+    expect(ORIGIN_LABELS).toEqual({ chat: "Bot 创建", manual: "手动创建", feature: "特性卡" })
+  })
+
+  it("已结单卡片不再使用审核阶段的摘要", () => {
+    for (const boardStatus of ["done", "cancelled"] as const) {
+      const card = boardWork({ state: "completed", boardStatus, reviewInfo: { kind: "delivery", summary: "等待验收", sinceAt: 1 } })
+      expect(projectBoardCard(card).subtitle).toBe(BOARD_LABELS[boardStatus])
+    }
   })
 
   it("按北京时间格式化午夜和相对日期", () => {

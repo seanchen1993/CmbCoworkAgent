@@ -1,3 +1,5 @@
+import { waitForAbort } from "../utils/wait-for-abort"
+
 /** Shared by Bot scope operations and Browser Panel session operations.
  * Keep ordering and queue limits compatible with both independent callers. */
 export interface AsyncKeyedLockOptions {
@@ -48,7 +50,8 @@ export class AsyncKeyedLock {
     this.label = options.label?.trim() || "Async keyed lock"
   }
 
-  async withKey<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  async withKey<T>(key: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted()
     const prior = this.pending.get(key)
     const waiting = prior !== undefined
     if (waiting) {
@@ -73,7 +76,14 @@ export class AsyncKeyedLock {
 
     this.pending.set(key, queued)
     try {
-      await previous.catch(() => undefined)
+      await waitForAbort(previous, signal)
+    } catch (error) {
+      // The caller can leave immediately, but followers must still wait for the prior holder.
+      release()
+      void queued.then(() => {
+        if (this.pending.get(key) === queued) this.pending.delete(key)
+      })
+      throw error
     } finally {
       if (waiting) {
         const remainingForKey = (this.waiterCountByKey.get(key) ?? 1) - 1
@@ -84,6 +94,7 @@ export class AsyncKeyedLock {
     }
 
     try {
+      signal?.throwIfAborted()
       return await fn()
     } finally {
       release()

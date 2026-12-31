@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BoardBotProfile, BotBoardPage, BotBoardQuery, BotWorkBoardStatus } from "../../../../shared/bots/work"
 import { botErrorMessage } from "@/lib/bot-error-message"
+import { readBoardWork } from "./board-actions"
 import { BOARD_COLUMNS } from "./board-format"
 
 const REFRESH_DELAY = 150
@@ -103,8 +104,9 @@ export function useProjectActiveCount(client: BotClient, projectId?: string) {
   return useBoardRead(client, read, "无法读取项目任务数。").value
 }
 
-export function useBoardWork(client: BotClient, workId: string | null) {
-  const read = useMemo(() => client.board && workId ? () => client.board!.get(workId) : null, [client, workId])
+export function useBoardWork(client: BotClient, workId: string | null, projectId?: string) {
+  const read = useMemo(() => client.board && workId
+    ? () => readBoardWork(client.board!, workId, projectId) : null, [client, workId, projectId])
   return useBoardRead(client, read, "无法读取任务详情。")
 }
 
@@ -128,16 +130,16 @@ function appendColumn(previous: BotBoardPage[BotWorkBoardStatus], next: BotBoard
 type ColumnDepth = Partial<Record<BotWorkBoardStatus, number>>
 
 export function makeBoardQuery(scope: BotBoardQuery["scope"], projectId: string | undefined,
-  search: string, hideChatOrigin: boolean): BotBoardQuery {
-  return { scope, projectId, search: search.trim(), ...(hideChatOrigin ? { hideChatOrigin: true } : {}) }
+  search: string): BotBoardQuery {
+  return { scope, projectId, search: search.trim() }
 }
 
 export function useTaskBoard(client: BotClient, scope: BotBoardQuery["scope"], projectId: string | undefined,
-  search: string, hideChatOrigin: boolean, workId: string | null) {
+  search: string, workId: string | null) {
   const boardKey = `${scope}:${projectId ?? ""}`
   const boardIdentity = useMemo(() => ({ client, boardKey }), [client, boardKey])
-  const query = useMemo(() => makeBoardQuery(scope, projectId, search, hideChatOrigin),
-    [scope, projectId, search, hideChatOrigin])
+  const query = useMemo(() => makeBoardQuery(scope, projectId, search),
+    [scope, projectId, search])
   const current = useRef<{ query: BotBoardQuery; page: BotBoardPage; depth: ColumnDepth }>(undefined)
   const next = useRef<{ query: BotBoardQuery; status: BotWorkBoardStatus; cursor: string }>(undefined)
   const [loading, setLoading] = useState<{ query: BotBoardQuery; status: BotWorkBoardStatus }>()
@@ -184,7 +186,7 @@ export function useTaskBoard(client: BotClient, scope: BotBoardQuery["scope"], p
   const { value, error, refresh } = useBoardRead(client, read, "无法读取任务看板。", boardIdentity)
   const page = value?.page
   const filtersPending = value !== undefined && value.query !== query
-  const detail = useBoardWork(client, workId)
+  const detail = useBoardWork(client, workId, scope === "project" ? projectId : undefined)
   const loadingMore = loading?.query === query ? loading.status : null
   const loadMore = (status: BotWorkBoardStatus) => {
     const cursor = page?.[status].nextCursor
@@ -193,6 +195,5 @@ export function useTaskBoard(client: BotClient, scope: BotBoardQuery["scope"], p
     setLoading({ query, status })
     refresh()
   }
-  return { page, error, refresh, loadMore, loadingMore, filtersPending, detail,
-    appliedHideChatOrigin: value ? Boolean(value.query.hideChatOrigin) : hideChatOrigin }
+  return { page, error, refresh, loadMore, loadingMore, filtersPending, detail }
 }

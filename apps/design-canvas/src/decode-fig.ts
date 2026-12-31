@@ -4,7 +4,8 @@ import { parseFigFile, readerDiagnostics } from "@open-pencil/core/io/formats/fi
 import { headlessRenderNodes } from "@open-pencil/core/io/formats/raster"
 import type { CanvasDecodeResult } from "../../../src/shared/design-canvas"
 import { diagnoseFonts } from "./offline-fonts"
-import { exportSceneJson } from "./scene-json"
+import { firstImportPage } from "./import-viewport"
+import { exportSceneBundle } from "./scene-json"
 
 export async function decodeFig(bytes: Uint8Array): Promise<CanvasDecodeResult> {
   const graph = await parseFigFile(Uint8Array.from(bytes).buffer, { populate: "all" })
@@ -32,7 +33,7 @@ export async function decodeFig(bytes: Uint8Array): Promise<CanvasDecodeResult> 
     }))
   diagnostics.push(...(await diagnoseFonts(graph)))
   let preview: Uint8Array | undefined
-  const page = pages[0]
+  const page = firstImportPage(graph)
   if (page.childIds.length) {
     try {
       const png = await headlessRenderNodes(graph, page.id, page.childIds, {
@@ -48,8 +49,10 @@ export async function decodeFig(bytes: Uint8Array): Promise<CanvasDecodeResult> 
       })
     }
   }
+  const bundle = exportSceneBundle(graph, page.id, 0)
   return {
-    scene: exportSceneJson(graph, page.id, 0),
+    scene: bundle.json,
+    images: bundle.images,
     preview,
     diagnostics,
     pages: pages.map(({ id, name, childIds }) => ({

@@ -1,6 +1,6 @@
 import { BotTemplateLibrary } from "./BotTemplates"
 import { useId, useRef, useState } from "react"
-import { ChevronRight, Loader2 } from "lucide-react"
+import { ChevronRight, Loader2, Pencil } from "lucide-react"
 import { useAppStore } from "@/lib/store"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { Button } from "@/components/ui/button"
@@ -25,6 +25,7 @@ import { createBotAppearance } from "../../../../shared/bots/appearance"
 import { BotAvatar } from "./BotAvatar"
 import { BotAppearancePicker } from "./BotAppearancePicker"
 import { BotSkillSelect } from "./BotSkillSelect"
+import { BotConnectorSelect } from "./BotConnectorSelect"
 
 export function BotEditor({
   bot,
@@ -33,7 +34,9 @@ export function BotEditor({
   onClose,
   onSaved,
   returnFocusTo,
+  sharedProfile = false,
   nameOnly = false,
+  createLabel = "创建",
   initialName = ""
 }: {
   bot: BotDefinition | null
@@ -42,7 +45,9 @@ export function BotEditor({
   onClose(): void
   onSaved(bot: BotDefinition): void
   returnFocusTo?: HTMLElement | null
+  sharedProfile?: boolean
   nameOnly?: boolean
+  createLabel?: string
   initialName?: string
 }) {
   const models = useAppStore((state) => state.models)
@@ -52,6 +57,7 @@ export function BotEditor({
       bot ?? {
         name: initialName,
         instructions: "",
+        allowedConnectorIds: [],
         ...createBotAppearance(),
         modelRef: null
       }
@@ -60,6 +66,8 @@ export function BotEditor({
   const [advanced, setAdvanced] = useState(false)
   const [templatesOpen, setTemplatesOpen] = useState(false)
   const creating = !bot && !nameOnly
+  const [customizing, setCustomizing] = useState(false)
+  const appearanceId = useId()
   const settingsId = useId()
   const [saving, setSaving] = useState(false)
   const lock = useRef(false)
@@ -87,6 +95,13 @@ export function BotEditor({
       setSaving(false)
     }
   }
+  const appearance = (
+    <BotAppearancePicker
+      value={input}
+      disabled={saving}
+      onChange={(next) => setInput((value) => ({ ...value, ...next }))}
+    />
+  )
   if (templatesOpen && client.templates) {
     return (
       <Dialog open onOpenChange={open => { if (!open) setTemplatesOpen(false) }}>
@@ -110,7 +125,7 @@ export function BotEditor({
       >
         <DialogContent
           data-bot-settings
-          className={`bot-editor flex max-h-[calc(100dvh-3rem)] flex-col sm:max-w-[440px]${creating ? " bot-create-dialog" : ""}`}
+          className={`bot-editor flex max-h-[calc(100dvh-3rem)] w-[min(440px,calc(100vw-24px))] flex-col rounded-2xl${creating ? " bot-create-dialog" : ""}`}
           onCloseAutoFocus={(event) => {
             if (!(trigger.current instanceof HTMLElement) || !trigger.current.isConnected) return
             event.preventDefault()
@@ -120,86 +135,84 @@ export function BotEditor({
           <DialogHeader className={creating ? "bot-create-heading" : undefined}>
             <DialogTitle>{nameOnly ? "重命名 Bot" : bot ? "编辑 Bot" : "创建新 Bot"}</DialogTitle>
             <DialogDescription className={creating ? "sr-only" : undefined}>
-              {nameOnly ? "修改名称不会改变对话和工作资料。" : "为 Bot 起个名字，告诉它负责什么。"}
+              {sharedProfile ? "修改将应用到此 Bot 的所有会话和关联项目。" : nameOnly ? "修改名称不会改变对话和工作资料。" : "为 Bot 起个名字，告诉它负责什么。"}
             </DialogDescription>
           </DialogHeader>
           <form
             onSubmit={submit}
             className={
-              creating ? "bot-create-form" : "min-h-0 space-y-5 overflow-y-auto overscroll-contain"
+              creating ? "bot-create-form" : "flex min-h-0 flex-col gap-5"
             }
           >
-            <div className={creating ? "bot-create-body" : "space-y-5"}>
-              {!nameOnly && (
-                <div
-                  className={
-                    creating ? "bot-create-avatar" : "flex flex-col items-center gap-4 py-2"
-                  }
-                >
-                  <BotAvatar
-                    color={input.color}
-                    shape={input.shape}
-                    size={creating ? 96 : 90}
-                    idleAnimation={creating}
-                  />
-                  {!creating && (
-                    <BotAppearancePicker
-                      value={input}
-                      disabled={saving}
-                      onChange={(appearance) => setInput((value) => ({ ...value, ...appearance }))}
-                    />
-                  )}
+            <div className={creating ? "bot-create-body" : "min-h-0 space-y-5 overflow-y-auto overscroll-contain"}>
+              {!creating && !nameOnly && (
+                <div className="flex flex-col items-center gap-4 py-2">
+                  <BotAvatar color={input.color} shape={input.shape} size={90} />
+                  {appearance}
                 </div>
               )}
-              <label className={creating ? "bot-field bot-create-name" : "bot-field"}>
-                <span className={creating ? "sr-only" : undefined}>Bot 名称</span>
-                <input
-                  required
-                  maxLength={80}
-                  autoFocus
-                  disabled={saving}
-                  value={input.name}
-                  onChange={(event) =>
-                    setInput((value) => ({ ...value, name: event.target.value }))
-                  }
-                  placeholder={creating ? "给你的 Bot 起个名字" : "例如：研发搭档"}
-                />
-              </label>
-              {creating && (
-                <>
-                  <BotAppearancePicker
-                    value={input}
-                    disabled={saving}
-                    onChange={(appearance) => setInput((value) => ({ ...value, ...appearance }))}
-                  />
+              <div className={creating ? "bot-create-identity" : undefined}>
+                {creating && (
                   <button
                     type="button"
-                    className="bot-create-advanced"
-                    aria-expanded={advanced}
-                    aria-controls={settingsId}
+                    className="bot-create-avatar"
+                    aria-label="编辑 Bot 头像"
+                    title="编辑头像"
+                    aria-expanded={customizing}
+                    aria-controls={appearanceId}
+                    onClick={() => setCustomizing(!customizing)}
                     disabled={saving}
-                    onClick={() => setAdvanced((value) => !value)}
                   >
-                    <ChevronRight size={14} aria-hidden="true" />
-                    更多设置
+                    <BotAvatar color={input.color} shape={input.shape} size={48} idleAnimation />
+                    <Pencil size={16} aria-hidden="true" />
                   </button>
-                </>
+                )}
+                <label className={creating ? "bot-field bot-create-name" : "bot-field"}>
+                  <span className={creating ? "sr-only" : undefined}>Bot 名称</span>
+                  <input
+                    required
+                    maxLength={80}
+                    autoFocus
+                    disabled={saving}
+                    value={input.name}
+                    onChange={(event) =>
+                      setInput((value) => ({ ...value, name: event.target.value }))
+                    }
+                    placeholder={creating ? "给你的 Bot 起个名字" : "例如：研发搭档"}
+                  />
+                </label>
+              </div>
+              {creating && customizing && <div id={appearanceId}>{appearance}</div>}
+              {!nameOnly && (
+                <label className="bot-field">
+                  <span>职责{creating && <span className="ml-1 text-xs text-muted-foreground">选填</span>}</span>
+                  <textarea
+                    rows={3}
+                    maxLength={8000}
+                    disabled={saving}
+                    value={input.instructions}
+                    onChange={(event) =>
+                      setInput((value) => ({ ...value, instructions: event.target.value }))
+                    }
+                    placeholder="描述它擅长什么、如何与你合作…"
+                  />
+                </label>
+              )}
+              {creating && (
+                <button
+                  type="button"
+                  className="bot-create-advanced"
+                  aria-expanded={advanced}
+                  aria-controls={settingsId}
+                  disabled={saving}
+                  onClick={() => setAdvanced(!advanced)}
+                >
+                  <ChevronRight size={14} aria-hidden="true" />
+                  更多设置
+                </button>
               )}
               {!nameOnly && (!creating || advanced) && (
                 <div id={creating ? settingsId : undefined} className="space-y-5">
-                  <label className="bot-field">
-                    职责
-                    <textarea
-                      rows={3}
-                      maxLength={8000}
-                      disabled={saving}
-                      value={input.instructions}
-                      onChange={(event) =>
-                        setInput((value) => ({ ...value, instructions: event.target.value }))
-                      }
-                      placeholder="描述它擅长什么、如何与你合作…"
-                    />
-                  </label>
                   <label className="bot-field">
                     模型
                     <Select
@@ -238,6 +251,13 @@ export function BotEditor({
                       setInput((value) => ({ ...value, allowedSkillNames }))
                     }
                   />
+                  {client.hostId === "local" && (
+                    <BotConnectorSelect
+                      value={input}
+                      disabled={saving}
+                      onChange={(selection) => setInput((value) => ({ ...value, ...selection }))}
+                    />
+                  )}
                   <button
                     type="button"
                     className="text-xs text-muted-foreground underline underline-offset-4"
@@ -260,12 +280,12 @@ export function BotEditor({
                 </p>
               )}
             </div>
-            {creating && client.templates && (
-              <button type="button" className="mx-auto mb-2 text-sm text-muted-foreground hover:text-foreground" onClick={() => setTemplatesOpen(true)}>
-                从模板创建
-              </button>
-            )}
-            <DialogFooter className={creating ? "bot-create-footer" : undefined}>
+            <DialogFooter className={creating ? "bot-create-footer" : "shrink-0 flex-row justify-end gap-2 sm:space-x-0"}>
+              {creating && client.templates && (
+                <button type="button" className="bot-template-trigger" disabled={saving} onClick={() => setTemplatesOpen(true)}>
+                  从模板创建
+                </button>
+              )}
               <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>
                 取消
               </Button>
@@ -275,7 +295,7 @@ export function BotEditor({
                 disabled={saving || !input.name.trim()}
               >
                 {saving && <Loader2 className="mr-2 size-4 animate-spin" />}
-                {saving && creating ? "创建中…" : bot ? "保存" : "创建"}
+                {saving && creating ? "创建中…" : bot ? "保存" : createLabel}
               </Button>
             </DialogFooter>
           </form>

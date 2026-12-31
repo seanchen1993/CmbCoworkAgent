@@ -1,3 +1,4 @@
+import { readCommandOutcome } from "../../shared/command-result"
 import { matchesThreadIncarnationSnapshot, THREAD_INCARNATION_METADATA_KEY } from "../../shared/thread-incarnation"
 import { checkpointDisplayContent } from "../../shared/user-attachment-display"
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from "node:sqlite"
@@ -36,7 +37,7 @@ import {
 import { isLosslessTranscriptPayload } from "../../shared/transcript-recovery-integrity"
 import { LEGACY_STRUCTURED_TRANSCRIPT_NOTICE, normalizeFragmentedThreadMessageContent, normalizeMessageContent,
   parseJsonValue } from "../../shared/thread-message-content"
-import { isCompletedRouteValuePrefix } from "../../shared/message-role-collision"
+import { isCompletedRouteValuePrefix } from "../../shared/message-role-identity"
 import { createHash, randomUUID, type Hash } from "node:crypto"
 import {
   formatDisplayMessageIdHash,
@@ -69,7 +70,7 @@ import {
   MESSAGE_PROVIDER_OCCURRENCE_METADATA_KEY,
   MESSAGE_PROVIDER_SOURCE_ID_METADATA_KEY,
   normalizeCompleteMessageIds
-} from "../../shared/message-role-collision"
+} from "../../shared/message-role-identity"
 import {
   isInternalNotificationMessage,
   isRestorableConversationTranscriptMessage,
@@ -7714,7 +7715,10 @@ function boundedTransferCheckpointMessage(
             additionalKwargs[MESSAGE_PROVIDER_OCCURRENCE_METADATA_KEY]
         })
       : undefined
+  const outcome = role === "tool" && name === "execute" &&
+    readCommandOutcome(additionalKwargs.cmb_command_outcome)
   const selectedAdditionalKwargs = {
+    ...(outcome && { cmb_command_outcome: outcome }),
     ...(additionalKwargs.cmb_internal_coordinator_notification === true
       ? { cmb_internal_coordinator_notification: true }
       : {}),
@@ -8014,6 +8018,15 @@ const BOUNDED_CHECKPOINT_MESSAGE_SELECT = `
               ) = 1
                 THEN json('true')
               ELSE json('false')
+            END,
+            'cmb_command_outcome', CASE (
+              CASE WHEN json_type(message.value, '$.additional_kwargs') = 'object'
+                THEN json_extract(message.value, '$.additional_kwargs.cmb_command_outcome')
+                ELSE json_extract(message.value, '$.kwargs.additional_kwargs.cmb_command_outcome')
+              END
+            )
+              WHEN 'rejected' THEN 'rejected'
+              WHEN 'failed' THEN 'failed'
             END,
             'cmb_internal_provider_source_id', ${checkpointIdentityJson(`
               CASE

@@ -18,6 +18,7 @@ vi.mock("../store", () => ({
   }) }
 }))
 import {
+  canOpenBotWorkInChat,
   ensureBotWorkThreadSummary,
   matchesBoundBotWorkThreadSummary,
   openBotWorkThreadChat,
@@ -175,6 +176,27 @@ describe("resolving the existing ordinary conversation for Bot work", () => {
     expect(fixture.add).not.toHaveBeenCalled()
   })
 
+  it("opens the existing App task created after connecting the Bot to a group, then reuses it", async () => {
+    const work: BotWorkItem = { ...boundWork, audienceKey: "im:A", threadContext: {
+      threadId: boundWork.threadId, revision: 1, mode: "connect_current", groupScopeId: "A"
+    } }
+    const initial = { ...work, conversation: undefined }
+    const { client, expose } = navigationClient(work)
+    const resolve = vi.fn().mockResolvedValue({ work })
+    client.conversations!.resolve = resolve
+    const linked = { ...boundThread, metadata: { ...boundThread.metadata, botAudienceKey: "im:A" } }
+    fixture.get.mockResolvedValue(linked)
+    expect(canOpenBotWorkInChat(client, initial)).toBe(true)
+    await expect(resolveBotWorkThreadForNavigation(client, initial, () => true)).resolves.toBe(work.threadId)
+    expect(expose).toHaveBeenCalledExactlyOnceWith(work.botId, work.id)
+    expect(fixture.add).toHaveBeenCalledWith({ ...linked, thread_values: {} })
+    await expect(resolveBotWorkThreadForNavigation(client, work, () => true)).resolves.toBe(work.threadId)
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(work.threadId)
+    expect(expose).toHaveBeenCalledOnce()
+    fixture.get.mockResolvedValueOnce({ ...linked, metadata: { ...linked.metadata, botAudienceKey: "im:B" } })
+    await expect(resolveBotWorkThreadForNavigation(client, work, () => true)).rejects.toThrow("原任务关联已变化")
+  })
+
   it("opens a bound desktop thread from its group and rejects a change to its current group", async () => {
     const adopted: BotWorkItem = { ...boundWork, audienceKey: "im:A", threadContext: {
       threadId: boundWork.threadId, revision: 2, mode: "connect_current", groupScopeId: "A",
@@ -226,9 +248,9 @@ describe("resolving the existing ordinary conversation for Bot work", () => {
     { reason: "committed deletion", hostId: "local", work: { ...boundWork, deletionCommitted: true } }
   ])("does not expose unavailable work ($reason)", async ({ hostId, work }) => {
     const { client, expose, open } = navigationClient(work, hostId)
-    await expect(resolveBotWorkThreadForNavigation(client, {
-      ...work, threadInitialized: false, conversation: undefined
-    }, () => true)).rejects.toThrow()
+    const initial = { ...work, threadInitialized: false, conversation: undefined }
+    expect(canOpenBotWorkInChat(client, initial)).toBe(false)
+    await expect(resolveBotWorkThreadForNavigation(client, initial, () => true)).rejects.toThrow()
     expect(open).not.toHaveBeenCalled()
     expect(expose).not.toHaveBeenCalled()
   })

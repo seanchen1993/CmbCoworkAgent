@@ -8,21 +8,24 @@ export function RequirementSpaceTreeSelect({
   organizationTree,
   selectedOrgId,
   loading,
+  fullWidth = false,
   onSelect
 }: {
   namespaces: KanbanTroopNode[]
   organizationTree: KanbanTroopNode[]
   selectedOrgId: string
   loading: boolean
+  fullWidth?: boolean
   onSelect: (id: string) => void
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const selected = namespaces.find((node) => node.deptCode === selectedOrgId)
 
-  const renderNodes = (nodes: KanbanTroopNode[], depth: number): React.JSX.Element[] =>
+  const renderNodes = (nodes: KanbanTroopNode[], depth: number): (React.JSX.Element | null)[] =>
     nodes.map((node) => {
       const children = node.subOrganizationWithSpaces ?? []
       const isLeaf = children.length === 0
+      if (isLeaf && !node.deptCode) return null
       return isLeaf ? (
         <button
           key={node.deptCode}
@@ -79,7 +82,7 @@ export function RequirementSpaceTreeSelect({
           aria-controls="requirement-space-tree"
           aria-label="需求列表空间筛选"
           disabled={!namespaces.length}
-          className="flex h-8 w-[200px] items-center justify-between gap-2 rounded-md border border-border bg-background-elevated px-2.5 text-xs font-medium transition-colors hover:border-primary focus:border-primary focus:outline-none disabled:opacity-50"
+          className={`flex ${fullWidth ? "h-10 w-full" : "h-8 w-[200px]"} items-center justify-between gap-2 rounded-md border border-border bg-background-elevated px-2.5 text-xs font-medium transition-colors hover:border-primary focus:border-primary focus:outline-none disabled:opacity-50`}
         >
           <Layers3 className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate text-left" title={selected?.pathName}>
@@ -91,7 +94,7 @@ export function RequirementSpaceTreeSelect({
       <PopoverContent align="start" className="w-[360px] p-2 shadow-lg">
         <div className="border-b border-border px-2 pb-2.5 pt-1">
           <div className="text-xs font-semibold text-foreground">选择组织</div>
-          <div className="mt-0.5 text-[11px] text-muted-foreground">仅可选择最末级的组</div>
+          <div className="mt-0.5 text-[11px] text-muted-foreground">仅可选择最末级组织（最多 7 层）</div>
         </div>
         <div
           id="requirement-space-tree"

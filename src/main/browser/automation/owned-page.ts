@@ -37,6 +37,12 @@ function loadTools(): Map<string, McpTool> {
 }
 const CHUNK_SIZE = 24_000
 
+export class PageChangedDuringObservation extends Error {
+  constructor() {
+    super("观察期间页面已改变，请重新观察")
+  }
+}
+
 /** Page/lease-qualified handles wrap Playwright's own ARIA refs, not new selectors. */
 export class OwnedPageAutomation {
   private prefix = randomUUID()
@@ -91,13 +97,13 @@ export class OwnedPageAutomation {
     }
     const prefix = this.prefix
     const revision = await this.revision?.().catch(() => null)
-    if (prefix !== this.prefix) throw new Error("观察期间页面已改变，请重新观察")
+    if (prefix !== this.prefix) throw new PageChangedDuringObservation()
     if (revision && this.snapshot && this.cached?.revision === revision && performance.now() < this.cached.expires)
       return this.chunk(0)
     this.cached = undefined
     const result = await this.page.ariaSnapshot({ mode: "ai" })
     const unchanged = revision && revision === await this.revision?.().catch(() => null)
-    if (prefix !== this.prefix) throw new Error("观察期间页面已改变，请重新观察")
+    if (prefix !== this.prefix) throw new PageChangedDuringObservation()
     const refs = new Map<string, string>()
     const text = result.replace(/\[ref=([^\]\s]+)\]/g, (_match, raw: string) => {
       const ref = `${prefix}:${raw}`

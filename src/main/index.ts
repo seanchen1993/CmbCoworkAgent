@@ -62,9 +62,10 @@ import {
   isTrustedRendererUrl,
   resolveTrustedRendererUrl
 } from "./main-log-forwarding"
+import { monitorMainWindow, logWindowMetrics } from "./window-health"
 import { registerPathOpenersHandlers } from "./ipc/path-openers"
 import { scheduleHardDeadline, waitBestEffort } from "./shutdown-deadline"
-import { createNativeClosePrompt } from "./native-close-prompt"
+import { createNativeClosePrompt, deliverClosePrompt } from "./native-close-prompt"
 import { shouldBlockEmbeddedNavigation } from "./html-preview-navigation"
 import {
   clearAppAttention,
@@ -79,6 +80,10 @@ import {
 import { setAppAttentionHandler } from "./app-attention-events"
 import { APP_ATTENTION_CHANNEL, isRendererAppAttentionPayload } from "../shared/app-attention"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL } from "../shared/startup-view"
+import {
+  NEW_THREAD_MODEL_PRIORITY_GET_CHANNEL,
+  NEW_THREAD_MODEL_PRIORITY_SET_CHANNEL
+} from "../shared/new-thread-model-priority"
 import {
   MODEL_RETRY_SETTINGS_GET_CHANNEL,
   MODEL_RETRY_SETTINGS_SET_CHANNEL
@@ -95,8 +100,11 @@ import {
 import {
   configureAgentGraphRecursionLimit,
   configureAgentToolStrategy,
+  configureDecisionFeatures,
   getAgentToolStrategy,
+  getDecisionFeatures,
   isAgentToolStrategy,
+  isDecisionFeatures,
   configureWorkflowWorktreeRemoveTimeoutMinutes,
   configureWorkflowWorktreeTimeoutMinutes,
   getAgentGraphRecursionLimit,
@@ -105,6 +113,10 @@ import {
   isAgentGraphRecursionLimit,
   isWorkflowWorktreeRemoveTimeoutMinutes,
   isWorkflowWorktreeTimeoutMinutes,
+  configureGarbledGuard,
+  getGarbledGuard,
+  configureRepetitionGuard,
+  getRepetitionGuard,
   type AgentRuntimeSettings
 } from "../shared/agent-runtime-limits"
 
@@ -119,6 +131,7 @@ const GIT_CHANGE_NOTICE_GET_CHANNEL = "app:get-git-change-notice-enabled"
 const GIT_CHANGE_NOTICE_SET_CHANNEL = "app:set-git-change-notice-enabled"
 const AGENT_RUNTIME_SETTINGS_GET_CHANNEL = "app:get-agent-runtime-settings"
 const AGENT_TOOL_STRATEGY_SET_CHANNEL = "app:set-agent-tool-strategy"
+const DECISION_FEATURES_SET_CHANNEL = "app:set-decision-features"
 const AGENT_RUNTIME_RECURSION_LIMIT_SET_CHANNEL = "app:set-agent-runtime-recursion-limit"
 const WORKFLOW_WORKTREE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-timeout"
 const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-remove-timeout"
@@ -127,6 +140,7 @@ const nativeClosePrompt = createNativeClosePrompt()
 const mainLogForwardingGate = createMainLogForwardingGate()
 let mainWindow: BrowserWindow | null = null
 let shutdownDesignCanvas = () => Promise.resolve()
+let disposeCanvasPluginHandlers: () => Promise<void> | void = () => undefined
 let mainWindowStartupReady = false
 let mainWindowUnresponsive = false
 const trustedMainRendererUrl = resolveTrustedRendererUrl(
@@ -144,7 +158,8 @@ const EVENT_CATEGORIES = new Set<EventCategory>([
   "hook",
   "im",
   "workspace",
-  "product"
+  "product",
+  "design"
 ])
 
 function isTrackEventPayload(payload: unknown): payload is {
@@ -353,6 +368,7 @@ import { onTurnFileCapturesRecovered } from "./services/turn-file-sidecars"
 import { ownsSideHistory } from "./ipc/btw-chat"
 import { registerWorkspaceFilePreviewHandlers } from "./ipc/file-preview"
 import { trackChatDocumentNavigation, trustedChatDocumentWindow } from "./ipc/chat-attachment-window"
+import { closeBrowserProfileImportWorker } from "./browser/chrome/browser-profile-import-worker-client"
 import { closeWorkspaceFilePreviewWorker } from "./workspace-file-preview/client"
 import { closeFileAttachmentParserWorker } from "./file-attachment-parser/client"
 import {
@@ -371,7 +387,7 @@ import { closeSkillPluginCatalogWorker } from "./skill-plugin-catalog/client"
 import { registerMcpHandlers } from "./ipc/mcp"
 import { registerScheduledTaskHandlers } from "./ipc/scheduled-tasks"
 import { registerBotHandlers } from "./ipc/bots"
-import { hasActiveBotRuns, stopLocalBotHost } from "./bots/local-service"
+import { currentLocalBotHost, hasActiveBotRuns, stopLocalBotHost } from "./bots/local-service"
 import { registerHeartbeatHandlers } from "./ipc/heartbeat"
 import { registerMemoryHandlers } from "./ipc/memory"
 import { closeMemoryCatalogWorker } from "./memory-catalog/client"
@@ -380,6 +396,7 @@ import { registerGitHandlers } from "./ipc/git"
 import { registerPluginHandlers } from "./ipc/plugins"
 import { registerPluginFileHandlers } from "./ipc/plugin-files"
 import { registerSandboxHandlers } from "./ipc/sandbox"
+import { approvalDecisionBroker } from "./agent/approval-decision-broker"
 import { registerOptimizerHandlers } from "./ipc/optimizer"
 import { registerHooksHandlers } from "./ipc/hooks"
 import { closeHookCatalogWorker } from "./hook-catalog/client"
@@ -429,6 +446,7 @@ import { closeHarnessJsonCodecWorker } from "./harness-board/json-codec-client"
 import { registerUserInputHandlers } from "./ipc/user-input"
 import { registerBuiltinRobotHandlers } from "./ipc/builtin-robot"
 import { registerBuiltinBrowserIpc } from "./ipc/browser"
+import { registerCanvasPluginHandlers } from "./ipc/design-canvas-plugin"
 import {
   beginBuiltinBrowserAppQuitCleanup,
   disposeBuiltinBrowserForMainWindowEvent
@@ -461,7 +479,8 @@ import { closeThreadMessageHydrationWorker } from "./thread-message-hydration/cl
 import { closeCheckpointRuntimeProjectionWorker } from "./checkpointer/runtime-projection-client"
 import { closeThreadMetadataHydrationWorker } from "./thread-metadata-hydration/client"
 import { closeAllWorkspaceFileScans } from "./workspace-file-scan/manager"
-import { stopAllWatching } from "./services/workspace-watcher"
+import { hasActiveWorkspaceWatcher, stopAllWatching } from "./services/workspace-watcher"
+import { configureWorkspaceThreadReaders } from "./services/workspace-thread-readers"
 import { closeLegacySubagentTranscriptMigrations } from "./legacy-subagent-migration/coordinator"
 import { closeSubagentTranscriptStartupWorker } from "./subagent-transcript-startup/client"
 import {
@@ -487,19 +506,27 @@ import { startBuiltinModelAvailabilityRefresh, stopBuiltinModelAvailabilityRefre
 import { markFullBackupCleanupReady, runStartupSelfCheck } from "./updater/rollback"
 import {
   getGitChangeNoticeEnabled,
+  getNewThreadModelPriority,
   getOpenworkDir,
   getStartupView,
   getStoredAgentGraphRecursionLimit,
+  getStoredGarbledGuard,
+  setStoredGarbledGuard,
+  getStoredRepetitionGuard,
+  setStoredRepetitionGuard,
   getStoredAgentToolStrategy,
+  getStoredDecisionFeatures,
   getStoredModelRetrySettings,
   getStoredWorkflowWorktreeRemoveTimeoutMinutes,
   getStoredWorkflowWorktreeTimeoutMinutes,
   getWindowCloseBehavior,
   isKeepAwakeEnabled,
   setGitChangeNoticeEnabled,
+  setNewThreadModelPriority,
   setStartupView,
   setStoredAgentGraphRecursionLimit,
   setStoredAgentToolStrategy,
+  setStoredDecisionFeatures,
   setStoredModelRetrySettings,
   setStoredWorkflowWorktreeRemoveTimeoutMinutes,
   setStoredWorkflowWorktreeTimeoutMinutes,
@@ -514,6 +541,7 @@ import { createManagedTransportAgentRunDelivery } from "./agent/managed-transpor
 import {
   configurePetWindow,
   createPetWindow,
+  consumePetDismissalWindowAllClosed,
   getPetWindowDebugInfo,
   markPetStartupReady,
   registerPetHandlers
@@ -528,6 +556,7 @@ protocol.registerSchemesAsPrivileged(
       privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
     })),
     { scheme: DESIGN_CANVAS_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+    { scheme: "design-canvas-plugin", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } },
     { scheme: DESIGN_CANVAS_CAPTURE_SCHEME, privileges: { standard: true, secure: true } }
   ]
 )
@@ -737,19 +766,15 @@ function requestWindowCloseChoice(window: BrowserWindow, reason: CloseToTrayProm
   closeToTrayPromptTimer = setTimeout(() => {
     if (closeToTrayPromptRequestId === requestId) {
       console.warn("[Main] Close-to-tray prompt timed out")
-      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-        const event: CloseToTrayPromptEvent = {
-          type: "dismiss",
-          requestId,
-          reason: "timeout"
-        }
-        mainWindow.webContents.send(CLOSE_TO_TRAY_PROMPT_CHANNEL, event)
-      }
-      clearCloseToTrayPromptState()
-      requestNativeWindowCloseChoice(window)
+      logWindowMetrics(window, "close-timeout")
+      const event: CloseToTrayPromptEvent = { type: "dismiss", requestId, reason: "timeout" }
+      deliverClosePrompt(
+        event.type,
+        () => window.webContents.send(CLOSE_TO_TRAY_PROMPT_CHANNEL, event),
+        () => requestNativeWindowCloseChoice(window)
+      )
     }
   }, CLOSE_TO_TRAY_PROMPT_TIMEOUT_MS)
-  window.focus()
   const event: CloseToTrayPromptEvent = {
     type: "open",
     requestId,
@@ -758,7 +783,14 @@ function requestWindowCloseChoice(window: BrowserWindow, reason: CloseToTrayProm
     canMinimizeToTray: trayAvailable,
     rememberChoiceAllowed: closeToTrayPromptRememberChoiceAllowed
   }
-  window.webContents.send(CLOSE_TO_TRAY_PROMPT_CHANNEL, event)
+  deliverClosePrompt(
+    event.type,
+    () => {
+      window.focus()
+      window.webContents.send(CLOSE_TO_TRAY_PROMPT_CHANNEL, event)
+    },
+    () => requestNativeWindowCloseChoice(window)
+  )
 }
 
 function createWindow(): void {
@@ -784,6 +816,7 @@ function createWindow(): void {
     ) // 自动隐藏菜单栏
   })
 
+  monitorMainWindow(mainWindow)
   mainWindow.on("ready-to-show", () => {
     mainWindow?.show()
     applyMacDockIcon()
@@ -802,6 +835,7 @@ function createWindow(): void {
     mainWindowUnresponsive = true
     mainLogForwardingGate.disableForLifecycle()
     console.warn("[Main] BrowserWindow became unresponsive")
+    if (mainWindow) logWindowMetrics(mainWindow, "unresponsive")
   })
 
   /** One recovery per window: see the render-process-gone handler below. */
@@ -1090,8 +1124,12 @@ if (browserNativeMessagingHostLaunch) {
   })
 
   app.whenReady().then(async () => {
+    configureWorkspaceThreadReaders(() => mainWindow, hasActiveWorkspaceWatcher)
     configureAgentGraphRecursionLimit(getStoredAgentGraphRecursionLimit())
     configureAgentToolStrategy(getStoredAgentToolStrategy())
+    configureDecisionFeatures(getStoredDecisionFeatures())
+    configureRepetitionGuard(getStoredRepetitionGuard())
+    configureGarbledGuard(getStoredGarbledGuard())
     configureWorkflowWorktreeTimeoutMinutes(getStoredWorkflowWorktreeTimeoutMinutes())
     configureWorkflowWorktreeRemoveTimeoutMinutes(getStoredWorkflowWorktreeRemoveTimeoutMinutes())
 
@@ -1200,7 +1238,9 @@ if (browserNativeMessagingHostLaunch) {
     // index. Prefers the backend event service (VITE_API_TRACE_BASE_URL) and
     // falls back to writing ES directly (VITE_ES_NODES); no-ops when neither is
     // configured.
-    if (harnessConfigAvailable) startHarnessStatusReporter()
+    if (harnessConfigAvailable) {
+      startHarnessStatusReporter(ids => currentLocalBotHost()?.telemetry.projectBindings(ids))
+    }
 
     // Initialize database
     await initializeDatabase()
@@ -1235,24 +1275,35 @@ if (browserNativeMessagingHostLaunch) {
         pathToFileURL(join(__dirname, "../renderer/index.html")).href
     )
     const getChatWindow = () => trustedChatDocumentWindow(mainWindow, chatDocumentUrl)
-    let designCapabilities: DesignCapabilityService | undefined
-    registerAgentHandlers(ipcMain, getChatWindow, () => designCapabilities)
+    const designServices: { capabilities?: DesignCapabilityService } = {}
+    const getDesignCapabilities = () => designServices.capabilities
+    registerAgentHandlers(ipcMain, getChatWindow, getDesignCapabilities)
     // A locally built desktop can load the bundled file without a dev server.
     const bundledRendererUrl = pathToFileURL(join(__dirname, "../renderer/index.html")).href
     const configuredRenderer = isDev && process.env["ELECTRON_RENDERER_URL"]
       ? trustedMainRendererUrl
       : import.meta.env.VITE_RENDER_URL
+    const trustedTaskContents = () => {
+      try {
+        if (!mainWindow || mainWindow.isDestroyed()) return null
+        const contents = mainWindow.webContents
+        return !contents.isDestroyed() && !contents.isCrashed() &&
+          isTaskCommitRendererUrl(contents.getURL(), bundledRendererUrl, configuredRenderer) &&
+          isTaskCommitRendererUrl(contents.mainFrame?.url, bundledRendererUrl, configuredRenderer)
+          ? contents : null
+      } catch {
+        return null
+      }
+    }
+    approvalDecisionBroker.getDesktopRecipient = trustedTaskContents
     const trustedTaskRenderer = (event: IpcMainInvokeEvent): boolean => {
-      if (!mainWindow || mainWindow.isDestroyed()) return false
-      const contents = mainWindow.webContents
-      return event.sender === contents && event.senderFrame === contents.mainFrame &&
-        isTaskCommitRendererUrl(contents.getURL(), bundledRendererUrl, configuredRenderer) &&
-        isTaskCommitRendererUrl(event.senderFrame?.url, bundledRendererUrl, configuredRenderer)
+      const contents = trustedTaskContents()
+      return event.sender === contents && event.senderFrame === event.sender.mainFrame
     }
     const canReadThreadHistory = (event: IpcMainInvokeEvent, thread: string) =>
       trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread)
     registerWorkflowHandlers(ipcMain, canReadThreadHistory)
-    const deleteThread = registerThreadHandlers(ipcMain, () => designCapabilities, canReadThreadHistory, getChatWindow)
+    const deleteThread = registerThreadHandlers(ipcMain, getDesignCapabilities, canReadThreadHistory, getChatWindow)
     registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)
     registerThreadSearchHandlers(ipcMain)
     registerTurnFileHandlers(
@@ -1264,7 +1315,8 @@ if (browserNativeMessagingHostLaunch) {
       trustedTaskRenderer
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
-    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer, () => designCapabilities)
+    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer, getDesignCapabilities,
+      (owner, id) => design.capturePreviewPath(owner, id))
     registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow, canReadThreadHistory)
     registerWorkspaceFilePreviewProtocol()
     registerDesignAssetProtocol()
@@ -1287,9 +1339,13 @@ if (browserNativeMessagingHostLaunch) {
     registerRoutingHandlers(ipcMain)
     registerDashboardHandlers(ipcMain, getChatWindow)
     const design = registerDesignHandlers((window) => window === mainWindow, getChatWindow)
-    designCapabilities = design.capabilities
+    designServices.capabilities = design.capabilities
     shutdownDesignCanvas = design.shutdownCanvas
-    registerRequirementHandlers(ipcMain, getChatWindow)
+    disposeCanvasPluginHandlers = registerCanvasPluginHandlers(ipcMain).dispose
+    registerRequirementHandlers(ipcMain, getChatWindow, {
+      read: design.readRequirementDesignPage,
+      inspect: design.inspectRequirementDesignPage
+    }, design.guardRequirementWorkspaceDeletion)
     registerAdoptionTraceHandlers(ipcMain)
     registerFeatureGateHandlers(ipcMain)
     registerNotificationHandlers(ipcMain)
@@ -1302,7 +1358,7 @@ if (browserNativeMessagingHostLaunch) {
     ipcMain.handle("uiGuides:acknowledge", (_event, config: UiGuideConfig) =>
       acknowledgeUiGuide(getDb(), config)
     )
-    registerHarnessBoardHandlers(ipcMain)
+    registerHarnessBoardHandlers(ipcMain, trustedTaskRenderer)
     startKnowledgeBaseManager()
     registerUpdaterHandlers()
     registerLspHandlers(ipcMain)
@@ -1322,7 +1378,7 @@ if (browserNativeMessagingHostLaunch) {
     registerManagedLinkHandlers(ipcMain)
     registerPetHandlers(ipcMain)
     registerUserInputHandlers(ipcMain)
-    registerBuiltinRobotHandlers(ipcMain)
+    registerBuiltinRobotHandlers(ipcMain, trustedTaskRenderer)
     browserService = registerBuiltinBrowserIpc(ipcMain, () => mainWindow, browserCdpPort)
 
     ipcMain.on(APP_ATTENTION_CHANNEL, (event, payload: unknown) => {
@@ -1373,6 +1429,20 @@ if (browserNativeMessagingHostLaunch) {
       return setStartupView(view)
     })
 
+    ipcMain.handle(NEW_THREAD_MODEL_PRIORITY_GET_CHANNEL, (event) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+        throw new Error("New thread settings are only available to the main window")
+      }
+      return getNewThreadModelPriority()
+    })
+
+    ipcMain.handle(NEW_THREAD_MODEL_PRIORITY_SET_CHANNEL, (event, value: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+        throw new Error("New thread settings are only available to the main window")
+      }
+      return setNewThreadModelPriority(value)
+    })
+
     ipcMain.handle(GIT_CHANGE_NOTICE_GET_CHANNEL, (event) => {
       if (
         !mainWindow ||
@@ -1410,6 +1480,18 @@ if (browserNativeMessagingHostLaunch) {
       return setStoredModelRetrySettings(value)
     })
 
+    ipcMain.handle("app:set-garbled-guard-enabled", (event, value: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id)
+        throw new Error("Agent runtime settings are only available to the main window")
+      return configureGarbledGuard(setStoredGarbledGuard(value))
+    })
+
+    ipcMain.handle("app:set-repetition-guard-enabled", (event, value: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id)
+        throw new Error("Agent runtime settings are only available to the main window")
+      return configureRepetitionGuard(setStoredRepetitionGuard(value))
+    })
+
     ipcMain.handle(AGENT_RUNTIME_SETTINGS_GET_CHANNEL, (event): AgentRuntimeSettings => {
       if (
         !mainWindow ||
@@ -1419,8 +1501,11 @@ if (browserNativeMessagingHostLaunch) {
         throw new Error("Agent runtime settings are only available to the main window")
       }
       return {
+        repetitionGuardEnabled: !!getRepetitionGuard(),
+        garbledGuardEnabled: !!getGarbledGuard(),
         recursionLimit: getAgentGraphRecursionLimit(),
         toolStrategy: getAgentToolStrategy(),
+        decisionFeatures: getDecisionFeatures(),
         workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
         workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
       }
@@ -1443,6 +1528,7 @@ if (browserNativeMessagingHostLaunch) {
         return {
           recursionLimit: configureAgentGraphRecursionLimit(persisted),
           toolStrategy: getAgentToolStrategy(),
+          decisionFeatures: getDecisionFeatures(),
           workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
           workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
         }
@@ -1466,6 +1552,7 @@ if (browserNativeMessagingHostLaunch) {
         return {
           recursionLimit: getAgentGraphRecursionLimit(),
           toolStrategy: getAgentToolStrategy(),
+          decisionFeatures: getDecisionFeatures(),
           workflowWorktreeTimeoutMinutes: configureWorkflowWorktreeTimeoutMinutes(persisted),
           workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
         }
@@ -1491,12 +1578,32 @@ if (browserNativeMessagingHostLaunch) {
         return {
           recursionLimit: getAgentGraphRecursionLimit(),
           toolStrategy: getAgentToolStrategy(),
+          decisionFeatures: getDecisionFeatures(),
           workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
           workflowWorktreeRemoveTimeoutMinutes:
             configureWorkflowWorktreeRemoveTimeoutMinutes(persisted)
         }
       }
     )
+
+    ipcMain.handle(DECISION_FEATURES_SET_CHANNEL, (event, value: unknown): AgentRuntimeSettings => {
+      if (
+        !mainWindow ||
+        mainWindow.isDestroyed() ||
+        event.sender.id !== mainWindow.webContents.id
+      ) {
+        throw new Error("Agent runtime settings are only available to the main window")
+      }
+      if (!isDecisionFeatures(value)) throw new Error("Invalid decision features")
+      const persisted = setStoredDecisionFeatures(value)
+      return {
+        decisionFeatures: configureDecisionFeatures(persisted),
+        toolStrategy: getAgentToolStrategy(),
+        recursionLimit: getAgentGraphRecursionLimit(),
+        workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
+        workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
+      }
+    })
 
     ipcMain.handle(
       AGENT_TOOL_STRATEGY_SET_CHANNEL,
@@ -1512,6 +1619,7 @@ if (browserNativeMessagingHostLaunch) {
         const persisted = setStoredAgentToolStrategy(value)
         return {
           toolStrategy: configureAgentToolStrategy(persisted),
+          decisionFeatures: getDecisionFeatures(),
           recursionLimit: getAgentGraphRecursionLimit(),
           workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
           workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
@@ -1712,6 +1820,10 @@ if (browserNativeMessagingHostLaunch) {
     if (harnessConfigAvailable) {
       managedRunScheduler.initialize({
         async start(schedule) {
+          if (schedule.botOperationId) {
+            const { startScheduledBotFeature } = await import("./bots/feature-command")
+            return startScheduledBotFeature(schedule)
+          }
           const window = mainWindow
           if (!window || window.isDestroyed()) {
             throw new Error("没有可用的应用主窗口，无法开始托管")
@@ -1727,7 +1839,14 @@ if (browserNativeMessagingHostLaunch) {
             delivery: createBrowserWindowAgentRunDelivery(window)
           })
         },
-        changed(event) {
+        changed(event, startedRun) {
+          const { schedule } = event
+          // Once a run exists its terminal event owns the notification.
+          if (!startedRun && schedule?.botOperationId && (schedule.status === "missed" || schedule.status === "failed")) {
+            void import("./bots/feature-service")
+              .then(({ publishFeatureScheduleFailure }) => publishFeatureScheduleFailure(schedule))
+              .catch(error => console.warn("[BotFeatures] 托管预约通知失败", error))
+          }
           for (const window of BrowserWindow.getAllWindows()) {
             if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
               window.webContents.send("harnessBoard:managedRunScheduleChanged", event)
@@ -1785,6 +1904,7 @@ if (browserNativeMessagingHostLaunch) {
       platform: process.platform,
       pet: getPetWindowDebugInfo()
     })
+    if (consumePetDismissalWindowAllClosed() && !isAppQuitting()) return
     if (process.platform !== "darwin" || isAppQuitting()) {
       app.quit()
     }
@@ -1907,6 +2027,9 @@ if (browserNativeMessagingHostLaunch) {
         .catch((err) => console.warn("[Main] stop built-in robot error:", err)),
       stopAllLsp().catch((err) => console.warn("[Main] stopAllLsp error:", err)),
       closeRuntime().catch((err) => console.warn("[Main] closeRuntime error:", err)),
+      closeBrowserProfileImportWorker().catch((err) =>
+        console.warn("[Main] close browser profile import worker error:", err)
+      ),
       closeThreadSearchWorker(),
       closeDurableMessageSearchWorker(),
       closeThreadMessageHydrationWorker().catch((err) =>
@@ -1971,7 +2094,11 @@ if (browserNativeMessagingHostLaunch) {
       ),
       Promise.resolve().then(() => closeWorkspaceFilePreviewProtocol()),
       Promise.resolve().then(() => closeDesignAssetProtocol()),
-      shutdownDesignCanvas().finally(disposeDesignCanvasEditorHost),
+      (async () => {
+        await disposeCanvasPluginHandlers()
+        await shutdownDesignCanvas()
+        await disposeDesignCanvasEditorHost()
+      })(),
       flushHookLogs().catch((err) => console.warn("[Main] flushHookLogs error:", err))
     ]).finally(async () => {
       await disposeBuiltinBrowserAfterAppCleanup()

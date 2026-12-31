@@ -123,9 +123,9 @@ function readHarnessFeatureContext(threadId: string): HarnessFeatureContext | nu
   }
 }
 
-export function isActiveManagedRunSession(threadId: string): boolean {
+export function isActiveManagedRunSession(threadId: string, expectedRunId?: string): boolean {
   const feature = readHarnessFeatureContext(threadId)
-  if (!feature?.runId) return false
+  if (!feature?.runId || (expectedRunId !== undefined && feature.runId !== expectedRunId)) return false
   try {
     const record = managedRunStore.getRun({
       projectId: feature.projectId,
@@ -144,9 +144,14 @@ export function isActiveManagedRunSession(threadId: string): boolean {
   }
 }
 
-function publishManagedRunChanged(run: ManagedRunSummary): void {
+export interface BotStopSource {
+  threadId: string
+  bindingId?: string
+}
+
+function publishManagedRunChanged(run: ManagedRunSummary, stopSource?: BotStopSource): void {
   void import("../bots/feature-service")
-    .then(({ publishFeatureRun }) => publishFeatureRun(run))
+    .then(({ publishFeatureRun }) => publishFeatureRun(run, stopSource))
     .catch((error) => console.warn("[BotFeatures] 托管状态回传失败", error))
   const event: ManagedRunChangeEvent = {
     projectId: run.projectId,
@@ -352,7 +357,8 @@ async function markTerminal(
   eventType: "run_cancelled" | "run_failed" | "run_completed",
   decisionEventId: string | undefined,
   reasonCode?: string,
-  decisionNotificationId?: string
+  decisionNotificationId?: string,
+  stopSource?: BotStopSource
 ): Promise<void> {
   const now = formatGmt8Timestamp()
   const persistedReason = boundedManagedRunReason(reason)
@@ -388,7 +394,7 @@ async function markTerminal(
   interruptHumanGatesForRun(run.runId)
   harnessNotifications.invalidateRun(run.runId, decisionNotificationId)
   stopRequestedRunIds.delete(next.runId)
-  publishManagedRunChanged(lastRunSummary(persisted))
+  publishManagedRunChanged(lastRunSummary(persisted), stopSource)
 }
 
 async function finishManagedRunAtRetryLimit(
@@ -472,8 +478,7 @@ async function inspectAndLaunch(
   sourceEvent: ManagedRunSourceRef,
   terminal?: Pick<AgentTurnEndEvent, "outcome" | "endReason" | "contextUsage">,
   initialUserMessage?: string,
-  existingThreadId?: string,
-  useReservedWorkspace = false
+  existingThreadId?: string
 ): Promise<void> {
   if (isManagedRunStopRequested(run)) return
   const feature = await inspectHarnessManagedFeatureStatus(run.projectId, run.featureId)
@@ -576,7 +581,9 @@ async function inspectAndLaunch(
 
   const nextAction = toManagedRunSessionAction(feature.nextAction)
   if (initialUserMessage?.trim()) {
-    nextAction.userMessage = initialUserMessage.trim()
+    nextAction.userMessage = run.botOperationId
+      ? [nextAction.userMessage, initialUserMessage.trim()].join("\n\n")
+      : initialUserMessage.trim()
   }
   const workspacePath = decidedRun.workspacePath?.trim()
   if (!workspacePath) {
@@ -609,10 +616,9 @@ async function inspectAndLaunch(
       const session = await requireIdleManagedSession({
         projectId: run.projectId,
         featureId: run.featureId,
-        threadId: existingThreadId,
-        launchWorkspacePath: useReservedWorkspace ? workspacePath : undefined
+        threadId: existingThreadId
       })
-      if (!useReservedWorkspace && session.workspacePath !== workspacePath) {
+      if (session.workspacePath !== workspacePath) {
         throw new Error("所选会话的工作区已变化，请重新选择后再开启托管")
       }
       if (isManagedRunStopRequested(decidedRun)) return
@@ -630,19 +636,7 @@ async function inspectAndLaunch(
           nextActionHash: feature.nextActionHash
         }
       })
-      bindExistingManagedSession(
-        session,
-        run.runId,
-        feature.currentNodeId,
-        useReservedWorkspace ? workspacePath : undefined
-      )
-      if (useReservedWorkspace && session.workspacePath !== workspacePath) {
-        for (const window of BrowserWindow.getAllWindows()) {
-          if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
-            window.webContents.send("threads:changed")
-          }
-        }
-      }
+      bindExistingManagedSession(session, run.runId, feature.currentNodeId)
       await startPreparedManagedAgentRun(preparedRun, {
         source: "desktop",
         verifyResolvedThread: ({ workspacePath: resolvedWorkspacePath, metadata }) => {
@@ -763,6 +757,9 @@ export async function startManagedRun(
     if (!workspaceDirectoryExists) {
       throw new Error("所选会话工作区不存在或不是文件夹")
     }
+    if (input.scheduledStartId && existingSession && existingSession.workspacePath !== workspacePath) {
+      throw new Error("预约会话的工作区已变化，请重新确认工作区后再预约")
+    }
     managedRunScheduler.assertCanStart(input.projectId, input.featureId, input.scheduledStartId)
     assertManagedRunCanStart(input.projectId, input.featureId, !input.scheduledStartId)
 
@@ -793,8 +790,7 @@ export async function startManagedRun(
         sourceEvent,
         undefined,
         input.initialUserMessage,
-        existingThreadId,
-        Boolean(input.scheduledStartId)
+        existingThreadId
       )
     } catch (error) {
       const failed = recordManagedRunDecision({
@@ -821,12 +817,17 @@ export async function startManagedRun(
   })
 }
 
-export async function stopManagedRun(input: ManagedRunStopInput): Promise<boolean> {
+export async function stopManagedRun(
+  input: ManagedRunStopInput,
+  beforeStop?: (current: ManagedRunSnapshot) => void,
+  stopSource?: BotStopSource
+): Promise<boolean> {
   const active = managedRunStore.findRunningRun(input.projectId, input.featureId)
   if (active?.snapshot?.status !== "running" || active.snapshot.runId !== input.runId) {
     return false
   }
-  stopRequestedRunIds.add(input.runId)
+  // A conditional stop cannot suspend a launch until the caller validates the final target.
+  if (!beforeStop) stopRequestedRunIds.add(input.runId)
 
   return featureLocks.withKey(featureKey(input.projectId, input.featureId), async () => {
     const current = managedRunStore.findRunningRun(input.projectId, input.featureId)
@@ -834,6 +835,8 @@ export async function stopManagedRun(input: ManagedRunStopInput): Promise<boolea
       stopRequestedRunIds.delete(input.runId)
       return false
     }
+    // A stage launch may have completed while waiting for the existing feature lock.
+    beforeStop?.(current.snapshot)
     const sourceEvent = managedRunStore.appendEvent(current.snapshot, {
       type: "run_stop_requested",
       scope: "global",
@@ -856,10 +859,12 @@ export async function stopManagedRun(input: ManagedRunStopInput): Promise<boolea
     await markTerminal(
       stopped.run,
       "cancelled",
-      "用户停止托管模式，已有会话继续运行但不再自动推进",
+      beforeStop ? "已停止托管的自动推进" : "用户停止托管模式，已有会话继续运行但不再自动推进",
       "run_cancelled",
       stopped.event.eventId,
-      "user_stop_requested"
+      "user_stop_requested",
+      undefined,
+      stopSource
     )
     return true
   })

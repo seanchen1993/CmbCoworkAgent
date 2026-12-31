@@ -1,5 +1,5 @@
 import { isAbsolute, parse, relative, sep } from "node:path"
-import { parseBotWorkAttachmentHref, parseBotWorkHistoryHref } from "../../shared/bots/work-history"
+import { botWorkAttachmentHref, botWorkHistoryHref, botWorkHref, parseBotWorkAttachmentHref, parseBotWorkHistoryHref } from "../../shared/bots/work-history"
 import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
 import type { BotResultDelivery, BotWorkSummary } from "../../shared/bots/work"
 import type { BotTask, BotTaskState } from "../../shared/bots/contracts"
@@ -10,10 +10,15 @@ export function isBoardCommentTurn(task: BotTask): boolean {
 }
 
 export function needsBoardResponse(task: BotTask, work: BotWorkSummary): boolean {
-  if (task.legacyWorkUpdates || task.mockSource || task.workId !== work.id || work.featureSlug ||
-      (work.boardStatus !== "in_progress" && work.boardStatus !== "in_review")) return false
+  // A group repair can carry the original audience on the origin instead of mockSource.
+  // Its final reply goes back through the parent Bot, just as on the first execution.
+  if (task.mockSource || task.origin.groupReplySource || task.workId !== work.id || work.featureSlug) return false
+  if (work.boardStatus === "blocked") return isBoardCommentTurn(task)
+  if (work.boardStatus !== "in_progress" && work.boardStatus !== "in_review") return false
   if (task.origin.kind === "work") return work.completionPolicy !== "chat_continuous"
-  if (task.origin.kind !== "user" || task.origin.groupReplySource) return false
+  if (task.origin.kind === "bot") return task.origin.expectsReply && !!task.origin.collaborationExecution &&
+    (work.completionPolicy === "review_required" || work.completionPolicy === "bot_review")
+  if (task.origin.kind !== "user") return false
   return isBoardCommentTurn(task) || (work.completionPolicy !== "chat_continuous" &&
     (work.taskOriginKind === "manual" || task.requestId.startsWith("work-start-") || task.requestId.startsWith("board-reject-")))
 }
@@ -31,6 +36,8 @@ export type BotWorkResultCommandReference = { evidenceId: string; sourceTaskId: 
 )
 
 export interface BotWorkResultAttachment extends BotWorkResultAttachmentReference {
+  /** The tool call's disposition, independent of content-addressed snapshot reuse. */
+  deliveryPhase?: "interim" | "final"
   file: BotDeliveredFile
   owner?: { workId: string; threadId: string; incarnation: string }
   finalMessageId?: string
@@ -98,7 +105,20 @@ export interface BotWorkResultReviewRecord {
   redirectedExecutionTaskId?: string
 }
 
+export type BotWorkAcceptance = { workId: string; expectedVersion: number; executionTaskId: string }
+
+/** The final assistant row and the original peer file versions delivered by this run. */
+export type PeerWorkDelivery = { messageId: string; files: BotDeliveredFile[] }
+
 export interface BotWorkResultPublication {
+  /** The parent accepted only these submissions. Acknowledgement still checks each live task. */
+  accepted?: BotWorkAcceptance[]
+  /** Drafts and final reports can both be reported. Only a final can address recipients. */
+  deliveryPhase?: "interim" | "final"
+  /** Execution history within this input only. Never resolve a later input by work ID. */
+  replyExecutionIds?: string[]
+  /** Frozen local sources in dispatch order, including the lead. One reply still owns delivery. */
+  sources?: BotWorkResultSource[]
   /** Frozen at review. Reconnecting the work cannot make an earlier group result private. */
   groupAudience?: { scopeId: string; reply?: { bindingId: string; grantVersion: number } }
   id: string
@@ -124,13 +144,64 @@ export interface BotWorkResultPublication {
   /** A selected dependency became unavailable while this result was being settled. */
   unavailableDependency?: true
   attachments: BotWorkResultAttachment[]
+  /** Reviewed selection for a group that did not receive the owner's drafts, only when different. */
+  groupSyncAttachments?: BotWorkResultAttachment[]
   /** Formal files in the same request scope that are available in its original history. */
   moreAttachments?: { count: number; messageId?: string }
 }
 
+export type BotWorkResultSource = Pick<BotWorkResultPublication,
+  "workId" | "workThreadId" | "incarnation" | "requestTaskId" | "executionTaskId" | "finalMessageId" | "replyExecutionIds"> & { title: string }
+
+/** Earlier App receipts identified drafts only in the host-issued publication id. */
+export function canAddressWorkResult(packet: BotWorkResultPublication): boolean {
+  if (packet.kind !== "reported" && packet.kind !== "ready") return false
+  return packet.deliveryPhase ? packet.deliveryPhase === "final" :
+    !packet.id.startsWith(`work-result-publication-${packet.requestTaskId}-${packet.executionTaskId}-draft-`)
+}
+
+export function workResultLinks(packet: Pick<BotWorkResultPublication, "sources" | "finalMessageId" | "workId" | "incarnation">) {
+  if (!packet.sources?.length) return packet.finalMessageId
+    ? `[查看原任务结果](${botWorkHistoryHref({ workId: packet.workId, messageId: packet.finalMessageId, incarnation: packet.incarnation })})`
+    : ""
+  return packet.sources.map(({ workId, title, incarnation, finalMessageId }, i) => {
+    const label = title.replace(/\p{Cc}/gu, " ").trim().slice(0, 160).replace(/([\\[\]*_`<>])/g, "\\$1")
+    const href = finalMessageId ? botWorkHistoryHref({ workId, incarnation, messageId: finalMessageId }) : botWorkHref(workId)
+    return `- [${label || "任务 " + (i + 1)}](${href})`
+  }).join("\n")
+}
+
+/** Reconstruct the exact local links from the frozen receipt, including on retry and historical repair. */
+export function workResultFooter(publication: BotWorkResultPublication): string {
+  const historyHref = (messageId: string) =>
+    botWorkHistoryHref({ workId: publication.workId, messageId, incarnation: publication.incarnation })
+  const links = publication.attachments.map((item) => {
+    const owner = item.owner
+    const name = item.file.name
+      .replace(/\p{Cc}/gu, " ")
+      .replace(/([\\[\]])/g, "\\$1")
+      .slice(0, 160)
+    const messageId = item.assistantMessageId ?? item.finalMessageId
+    if (!messageId) return `- [${name}](${botWorkHref(owner?.workId ?? publication.workId)})`
+    const href = publication.attachmentLinkVersion === 1 && item.assistantMessageId
+      ? botWorkAttachmentHref({ workId: owner?.workId ?? publication.workId, messageId: item.assistantMessageId,
+          incarnation: owner?.incarnation ?? publication.incarnation, callId: item.callId, fileIndex: item.fileIndex })
+      : botWorkHistoryHref({ workId: owner?.workId ?? publication.workId, messageId, incarnation: owner?.incarnation ?? publication.incarnation })
+    return `- [${name}](${href})`
+  })
+  const more = publication.moreAttachments
+  const moreHref = more?.messageId ? historyHref(more.messageId) :
+    publication.finalMessageId ? historyHref(publication.finalMessageId) : botWorkHref(publication.workId)
+  return [
+    ...(links.length ? [links.join("\n")] : []),
+    ...(more ? [`[${workResultMoreAttachmentsLabel(more.count)}，点击查看](${moreHref})`] : []),
+    workResultLinks(publication)
+  ].filter(Boolean).join("\n\n")
+}
+
 /** An already reviewed alternative kept only until the first publication is prepared. */
 export type BotWorkResultPublicationChoice = Pick<BotWorkResultPublication,
-  "kind" | "summary" | "serviceIds" | "unavailableDependency" | "attachments" | "moreAttachments">
+  "kind" | "summary" | "serviceIds" | "unavailableDependency" | "attachments" | "moreAttachments" | "accepted">
 
 export function describeUnavailableWorkService(result: Pick<BotWorkResultPublicationChoice, "kind" | "summary">) {
   return { unavailableDependency: true as const, ...(result.kind === "ready"
@@ -226,18 +297,16 @@ export function requestedWorkFiles<T>(items: Iterable<T>, required: readonly str
   })
 }
 
-/** Explicit release conditions in the admitted user's own words are a floor.
- * The dispatch tool supplies structured conditions for other languages and phrasing. */
-export function admittedWorkDelivery(instruction: string, requirements: BotResultDelivery): BotResultDelivery {
-  const delivery = { ...requirements }
-  const clauses = instruction.split(/[。！？!?；;\n]/u)
-  for (const clause of clauses) {
-    if (!/(?:不必|无需|不用|不需要|don't|do not|no need to)\s*(?:等|让我|我|确认|wait|ask)/iu.test(clause) &&
-        /(?:等我(?:本人)?(?:先)?(?:确认|批准)|(?:发|交付|发布)(?:送)?(?:之)?前.{0,20}(?:我(?:本人)?(?:确认|批准))|(?:我(?:本人)?(?:确认|批准)(?:后|之后)再(?:发|交付))|(?:after|until) I (?:approve|confirm)|my (?:approval|sign.off) before)/iu.test(clause))
-      delivery.confirmBeforeSending = true
-    if (!delivery.review && !/(?:不用|无需|不必|不需要).{0,12}(?:复核|核查|核对)/u.test(clause) &&
-        /(?:主\s*bot.{0,26}(?:复核|核查|核对)|independent(?:ly)? (?:review|verify|check))/iu.test(clause))
-      delivery.review = "independent"
-  }
+/** The dispatch freezes the delivery contract. A correction cannot approve a pending release. */
+export function mergeWorkDelivery(prior?: BotResultDelivery, next?: BotResultDelivery): BotResultDelivery {
+  const delivery = { ...prior, ...next }
+  if (prior?.review === "combine" && prior.waitForAll !== false) delivery.waitForAll = true
+  if (prior?.confirmBeforeSending) delivery.confirmBeforeSending = true
+  if (prior?.requireUserReview) delivery.requireUserReview = true
   return delivery
+}
+
+/** Stamp only new dispatches. A persisted combine without this flag promised one reply. */
+export function dispatchedWorkDelivery(delivery: BotResultDelivery): BotResultDelivery {
+  return delivery.review === "combine" ? { ...delivery, waitForAll: delivery.waitForAll ?? false } : delivery
 }

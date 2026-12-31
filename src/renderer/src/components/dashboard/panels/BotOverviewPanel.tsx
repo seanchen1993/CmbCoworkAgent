@@ -80,7 +80,8 @@ export function BotOverviewPanel({
           <InfoHint
             content={
               <div className="max-w-xs space-y-2">
-                <p>统计当前时间范围及可见组织内的新埋点。旧版本数据不回填。</p>
+                <p>统计可见组织内的 Bot 活动。已绑定项目数显示最新状态，其余指标按所选时间统计。</p>
+                <p>旧项目上报绑定状态后会纳入统计。历史操作记录不补报。</p>
                 <p>
                   处理轮次包括对话、独立任务、例行任务、协作和后台汇报，不等同于用户消息数或模型调用数。首次招呼及本地渠道模拟不计入。
                 </p>
@@ -112,7 +113,7 @@ export function BotOverviewPanel({
         </p>
       ) : !data?.hasData ? (
         <p className="py-6 text-center text-xs text-muted-foreground">
-          当前范围暂无 Bot 统计。升级后的使用记录上报后将在这里展示。
+          当前范围暂无 Bot 统计。客户端上报使用记录或项目绑定状态后将在这里展示。
         </p>
       ) : (
         <BotMetrics
@@ -154,6 +155,9 @@ export function BotMetrics({
   data: BotOverviewData
   loadActiveUsers(cursor?: string): Promise<BotActiveUsersPage>
 }) {
+  const coverage = data.unknownProjectBindings
+    ? `有 ${count(data.unknownProjectBindings)} 个项目尚未上报绑定状态，未计入统计。`
+    : data.boundProjects == null ? "暂无已上报绑定状态的项目。" : ""
   const metrics = [
     ["处理轮次", count(data.started), "本期开始的逻辑处理轮次，暂停恢复不会重复计数"],
     [
@@ -166,12 +170,22 @@ export function BotMetrics({
       duration(data.avgDurationMs),
       "本期结束的正常或异常轮次，从交办到结束，含排队和等待用户时间"
     ],
-    ["新增 Bot", count(data.createdBots), "本期新建的 Bot，不是当前存量"]
+    ["新增 Bot", count(data.createdBots), "本期新建的 Bot，不是当前存量"],
+    [
+      "新增项目绑定",
+      data.newProjectBindings == null ? "—" : count(data.newProjectBindings),
+      `所选时间内首次绑定 Bot 的项目数。换绑、解绑后重绑不重复计数，后来解绑的项目仍计入。${coverage}`
+    ],
+    [
+      "已绑定项目数",
+      data.boundProjects == null ? "—" : count(data.boundProjects),
+      `按最新上报状态，统计当前已绑定 Bot 的项目，包含此前绑定的项目。切换时间范围不影响此数。${coverage}`
+    ]
   ]
   const maxChannel = Math.max(1, ...data.channels.map((c) => c.count))
   return (
-    <div className="space-y-5">
-      <div className="grid grid-cols-2 gap-x-5 gap-y-4 lg:grid-cols-3 xl:grid-cols-6">
+    <div className="@container space-y-5">
+      <div className="grid grid-cols-2 gap-x-5 gap-y-4 @min-[520px]:grid-cols-4 @min-[1040px]:grid-cols-8">
         <Metric
           label="活跃 Bot"
           value={count(data.activeBots)}

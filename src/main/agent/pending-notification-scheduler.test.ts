@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks"
+import { AsyncLocalStorageProviderSingleton as langchain } from "@langchain/core/singletons"
 import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -366,6 +368,23 @@ describe("pending notification scheduler", () => {
     }
   )
 
+  it.each(["coordinator", "workflow"])("isolates %s summaries from the previous stream", async (agentMode) => {
+    if (agentMode === "coordinator") coordinatorOwnedBy("desktop")
+    else pendingRuns(persistedRun({ notificationOwner: "desktop" }))
+    langchain.initializeGlobalInstance(new AsyncLocalStorage())
+    const inherited = vi.fn()
+    const { scheduler } = createHarness({
+      agentMode,
+      runBody: async () => { inherited(langchain.getRunnableConfig()?.callbacks) }
+    })
+    const callbacks = [{ name: "StreamMessagesHandler" }]
+    await langchain.runWithConfig({ callbacks }, async () => {
+      await scheduler.check(THREAD)
+      expect(langchain.getRunnableConfig()?.callbacks).toBe(callbacks)
+    })
+    expect(inherited).toHaveBeenCalledWith(undefined)
+  })
+
   it("keeps ordinary desktop behavior when the optional queue declines a thread", async () => {
     pendingRuns(persistedRun({ notificationOwner: "desktop" }))
     const { scheduler, startRun } = createHarness({ agentMode: "workflow" })
@@ -551,6 +570,36 @@ describe("pending notification scheduler", () => {
     scheduler.suppressAfterStop(THREAD, false)
     await scheduler.check(THREAD)
     expect(startRun).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(["workflow", "coordinator"] as const)(
+    "honors a stop arriving during %s dispatch, then resumes with new input",
+    async (agentMode) => {
+      if (agentMode === "workflow") pendingRuns(persistedRun({ notificationOwner: "desktop" }))
+      else coordinatorOwnedBy("desktop")
+      const { scheduler, startRun } = createHarness({ agentMode })
+      const dispatch = vi.fn(async () => false).mockImplementationOnce(async () => {
+        scheduler.suppressAfterStop(THREAD)
+        return false
+      })
+      scheduler.setManagedDispatcher(dispatch)
+      expect(await scheduler.check(THREAD)).toEqual({ started: false, reason: "suppressed-after-stop" })
+      expect(startRun).not.toHaveBeenCalled()
+      scheduler.suppressAfterStop(THREAD, false)
+      await vi.waitFor(() => expect(startRun).toHaveBeenCalledOnce())
+    }
+  )
+
+  it("leaves retry timers intact when a turn starts without a previous stop", async () => {
+    coordinatorOwnedBy("desktop")
+    const { scheduler, timers } = createHarness({
+      agentMode: "coordinator",
+      terminal: { outcome: "error", code: "provider_error" }
+    })
+    await scheduler.check(THREAD)
+    expect(timers.pending()).toBe(1)
+    scheduler.suppressAfterStop(THREAD, false)
+    expect(timers.pending()).toBe(1)
   })
 
   it("does not strand the summary when a new message lifts the hold", async () => {

@@ -2,6 +2,14 @@ import { fontFamilyKey } from "../../../src/shared/design-canvas-fonts"
 
 const groups = [
   {
+    aliases: ["DingTalk JinBuTi", "DingTalk-JinBuTi", "DingTalkJinBuTi", "钉钉进步体"],
+    useLocalAliases: true,
+    darwin: [],
+    win32: [],
+    linux: [],
+    bundled: "Noto Sans SC"
+  },
+  {
     aliases: [
       "微软雅黑",
       "微软雅黑 UI",
@@ -44,8 +52,9 @@ export function fontEquivalents(family: string, platform: string) {
   if (!group) return { local: [], bundled: undefined }
   const native =
     platform === "darwin" || platform === "win32" || platform === "linux" ? group[platform] : []
+  const localAliases = "useLocalAliases" in group ? group.aliases : []
   return {
-    local: [...new Set([...native, ...group.darwin, ...group.win32, ...group.linux])].filter(
+    local: [...new Set([...native, ...localAliases, ...group.darwin, ...group.win32, ...group.linux])].filter(
       (candidate) => fontFamilyKey(candidate) !== name
     ),
     bundled: group.bundled

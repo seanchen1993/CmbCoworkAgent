@@ -140,6 +140,9 @@ export const REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE: NamespaceTreeNode[] = [
 export const REQUIREMENT_SPACE_MOCK: ProductRequirement = {
   id: "mock-space-001",
   code: REQUIREMENT_SPACE_MOCK_CODE,
+  epicCode: "MOCK-EPIC-001",
+  digitalProduct: { name: "Mock 系统" },
+  type: "TECH",
   title: "【Mock】需求空间3.0功能验证需求",
   status: "IN_ANALYSIS",
   priority: "P1",

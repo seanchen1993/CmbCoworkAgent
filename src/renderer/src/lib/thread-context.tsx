@@ -1,4 +1,7 @@
 import { botWorkReferenceSchema, type BotWorkReference } from "../../../shared/bots/work-reference"
+import { recordToolPhase, type LiveToolPhases } from "./live-tool-phases"
+import type { ToolInvocation, ToolDisplayPhase, ToolPhase } from "../../../shared/tool-phase"
+import { reportSlowUpdate, reportWindowFault } from "./window-health"
 import { invalidateSidebarRow } from "./chat-sidebar-events"
 import type { DesignComposerHandoff, DesignComposerHandoffs } from "./design-attachment-handoff"
 import { queuedDraftPreparationLock, submitInFlightLockStore, subscribeSubmitInFlightRelease } from "./submit-in-flight-lock"
@@ -45,6 +48,7 @@ import {
 } from "./user-input-answer"
 import { rebaseGroupMentions } from "./bot-group-mentions"
 import { shouldRetainImageReview } from "./image-outbox"
+import type { QueueEditLayout } from "./ordered-submission"
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import {
   LOCAL_BOT_HOST_ID,
@@ -55,7 +59,10 @@ import { isBotMessageReply } from "../../../shared/bots/message-reply"
 import type { MentionedWorkspaceFile } from "@/features/mentions/atFileAttachments"
 import {
   CONTEXT_COMPACTION_EVENT_TYPE,
+  compactionAnchors,
+  isCompactionAnchor,
   parseContextCompactionLifecycleEvent,
+  type ManualCompactionResult,
   type ContextCompactionLifecycleEvent
 } from "../../../shared/context-compaction-events"
 import { resolveHydratedThreadModel } from "../../../shared/thread-model-selection"
@@ -180,7 +187,11 @@ import {
   publishMessageDiscard,
   type MessageAttempts
 } from "./message-discard-events"
-import { resolveDiscardedLiveMessageIds } from "./message-discard-identities"
+import {
+  captureCommittedGuide,
+  resolveDiscardedLiveMessageIds,
+  type CommittedGuide
+} from "./message-discard-identities"
 import {
   applySchedulerAssistantSnapshot,
   mergeSchedulerReasoning
@@ -308,6 +319,7 @@ type LiveStreamAccumulator = {
   active: boolean
   baselineIds: Set<string>
   messages: LiveStreamMessage[]
+  committedGuide?: CommittedGuide
   normalizeMessageIds: LiveStreamMessageIdNormalizer
   mergeMessages: LiveStreamMessageMerger
   projectCumulativeFrame: LiveStreamCumulativeFrameProjector
@@ -593,15 +605,14 @@ export interface RoutingResultState {
 }
 
 // Model retry indicator — shown inline in chat while the current turn is being
-// retried, by either the fetch layer (transient model error) or the completion
-// gate (invalid final message). Cleared when the retry resolves.
+// retried. Cleared when the retry resolves.
 export interface ModelRetryState extends ModelRetryInfo {
   /**
    * 谁触发的重试。传输层（空响应 / 断流，主进程 retryStreamAfterDisconnect）和
    * 完成门禁（模型给了无效终局，turn-completion-integrity）共用这一个横幅，
    * 差别只在文案：门禁那边的 reason 已经是一句完整的话，直接原样渲染。
    */
-  retryKind: "transport" | "completion_gate"
+  retryKind: "transport" | "completion_gate" | "repetition"
   startedAt: Date
 }
 
@@ -747,6 +758,8 @@ export interface ThreadState {
    * view switch doesn't lose queued input.
    */
   queuedMessages: QueuedMessage[]
+  // Keep unfinished edits across view changes, separate from the persisted queue.
+  queueEdit?: { id: string; text: string; layout?: QueueEditLayout }
   /**
    * Set when the user hits Stop; makes the queue auto-drain effect skip firing
    * the next queued draft so Stop actually stops. Not persisted to localStorage
@@ -759,6 +772,10 @@ export interface ThreadState {
   queueAutoDrainSuppressed: boolean
   /** Renderer only. A submitted attachment can outlive its stopped foreground stream. */
   stoppingImage?: { id: string }
+  /** Only the user who saw this pause may resume it. Keep the failed id for
+   * the image receipt, which can arrive after the queue has resumed. */
+  repetitionPause?: { reason: string }
+  failedRepetitionMessageId?: string
   /** Recent per-user-turn outcomes observed by this renderer, kept across tab switches. */
   compactTurnOutcomes?: ReadonlyMap<string, CompactTurnOutcome>
   goalUi: GoalUiState
@@ -788,6 +805,8 @@ export interface ThreadState {
   subagentToolCallCount: number
   subagentInternalLogs: SubagentInternalLogEntry[]
   toolCallStates: Record<string, ToolCallState>
+  liveToolPhases?: LiveToolPhases
+  childToolPhases?: ReadonlyMap<string, LiveToolPhases<ToolPhase>>
   pendingApprovals: HITLRequest[]
   pendingApproval: HITLRequest | null
   approvalQueue: HITLRequest[]
@@ -846,6 +865,8 @@ export interface ThreadState {
   modelRetry: ModelRetryState | null
   /** Ephemeral foreground context-compaction status shown in the chat transcript. */
   contextCompaction: ContextCompactionLifecycleEvent | null
+  /** Persisted UI markers, kept separate from transcript messages and agent input. */
+  compactionAnchors?: string[]
   /** Live dynamic workflow run (workflow mode), built from workflow_progress events. */
   workflowRun: WorkflowRunView | null
 }
@@ -1010,6 +1031,7 @@ interface StreamData {
 type DraftFilesUpdate<T> = T[] | ((previous: T[]) => T[])
 
 export interface ThreadActions {
+  compactContext: (instructions: string, botWorkId?: string) => Promise<ManualCompactionResult>
   appendMessage: (message: Message) => void
   syncDurableTranscript: (requiredMessageIds?: string[], canApply?: () => boolean) => Promise<boolean>
   removeLocalMessage: (messageId: string) => void
@@ -1036,11 +1058,13 @@ export interface ThreadActions {
     replaceRejectedBotId?: true
   ) => void
   deleteQueuedMessage: (messageId: string, onPersist?: (error: string | null) => void) => void
-  replaceQueuedImage: (original: QueuedMessage, replacement: QueuedMessage) => string | null
+  setQueueEdit: (edit: ThreadState["queueEdit"]) => void
+  replaceQueuedDraft: (original: QueuedMessage, replacement: QueuedMessage, editing?: boolean) => string | null
   reorderQueuedMessages: (orderedIds: string[]) => void
   promoteQueuedMessage: (messageId: string) => void
   setQueueAutoDrainSuppressed: (suppressed: boolean) => void
   markImageStopping: (id: string) => () => void
+  resumeRepetitionQueue: (pause: NonNullable<ThreadState["repetitionPause"]>) => void
   recordCompactTurnOutcome: (userMessageId: string, outcome: CompactTurnOutcome | undefined) => void
   setGoalUi: (goalUi: GoalUiState) => void
   refreshGoalUi: (options?: { includeEvents?: boolean }) => Promise<void>
@@ -1721,7 +1745,12 @@ const ThreadContext = createContext<ThreadContextValue | null>(null)
 
 // Custom event types from the stream
 interface CustomEventData {
+  invocation?: ToolInvocation
+  toolPhase?: ToolDisplayPhase
+  startedTask?: { id: string; parent: string }
   runId?: string
+  userMessageId?: string
+  workUserMessageId?: string
   type?: string
   compaction?: unknown
   request?: HITLRequest
@@ -1750,6 +1779,7 @@ interface CustomEventData {
   subagentId?: string
   subagentPatch?: Partial<Pick<Subagent, "currentTool" | "lastActivityAt">>
   subagentMessage?: Message
+  discardedLogIds?: string[]
   subagentMessages?: Message[]
   notification?: string
   suppressNotificationAutoRun?: boolean
@@ -1773,7 +1803,7 @@ interface CustomEventData {
   routeReason?: string
   modelSwitchNotice?: Message
   // model_retry fields
-  retryKind?: "transport" | "completion_gate"
+  retryKind?: ModelRetryState["retryKind"]
   attempt?: number
   maxRetries?: number
   phase?: ModelRetryInfo["phase"]
@@ -2353,6 +2383,13 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         return
       }
       let nextState = { ...current, ...updates }
+      // A managed Bot may end while its host is still settling, or without a
+      // foreground stream update. Never reuse the previous batch on a new run.
+      if (updates.scheduledTaskLoading === false) nextState.liveToolPhases = undefined
+      if (updates.queuedMessages && nextState.queueEdit &&
+          !updates.queuedMessages.some(item => item.id === nextState.queueEdit?.id)) {
+        nextState.queueEdit = undefined
+      }
       if (nextState.draftPromptHistoryCursor && updates.workspacePath !== undefined &&
           nextState.draftPromptHistoryCursor.workspace !==
             (updates.workspacePath && (normalizeGitWorkspacePathKey(updates.workspacePath) || "/"))) {
@@ -2436,9 +2473,14 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         const workspacePath = threadStatesRef.current[threadId]?.workspacePath
         return workspacePath ? [{ threadId, workspacePath }] : []
       })
-      void refreshWorkspaceFilesFromChangeBatch(event, candidates).catch((error) => {
-        console.error("[ThreadContext] Failed to refresh changed workspace files:", error)
-      })
+      const started = performance.now()
+      void refreshWorkspaceFilesFromChangeBatch(event, candidates)
+        .then(() => {
+          if (event.changeType === "file") reportSlowUpdate(started, event.update?.kind)
+        })
+        .catch((error) => {
+          reportWindowFault("workspace-refresh", error)
+        })
     })
 
     return () => {
@@ -2959,6 +3001,16 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           completedAt
         )
 
+        // Stopping before the model commits a batch must not persist its preview.
+        if (streamMessage.tool_calls?.some(call => "taskParentId" in call)) {
+          const tool_calls = streamMessage.tool_calls.flatMap(call => {
+            if (!("taskParentId" in call)) return [call]
+            const { taskParentId, ...tool } = call
+            return taskParentId === null ? [] : [tool]
+          })
+          if (!tool_calls.length && !streamMessage.content && !streamMessage.reasoning) return
+          streamMessage = { ...streamMessage, tool_calls }
+        }
         const storeMessage = liveStreamMessageToStoreMessage(streamMessage, trackedTime)
 
         accumulator.baselineIds.add(sourceId)
@@ -3012,6 +3064,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
 
       if (options.keepActive) {
         accumulator.active = true
+        accumulator.committedGuide = undefined
         accumulator.messages = []
         accumulator.normalizeMessageIds = createLiveStreamMessageIdNormalizer()
         accumulator.mergeMessages = createLiveStreamMessageMerger()
@@ -3263,7 +3316,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
 
   const clearRunningContextCompactionForStoppedStream = useCallback(
     (threadId: string) => {
-      if (threadStatesRef.current[threadId]?.contextCompaction?.phase !== "started") return
+      const current = threadStatesRef.current[threadId]?.contextCompaction
+      // A late idle snapshot from the previous stream does not own a standalone /compact.
+      if (current?.phase !== "started" || current.manualThreadId) return
       updateThreadState(threadId, () => ({ contextCompaction: null }))
     },
     [updateThreadState]
@@ -3305,6 +3360,13 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     (threadId: string, data: StreamData, options: StreamUpdateOptions = {}) => {
       if (isThreadRetired(threadId)) return
       const previousStreamData = streamDataRef.current[threadId]
+      const live = threadStatesRef.current[threadId]
+      if (!data.isLoading && (live?.childToolPhases || (live?.liveToolPhases && !live.scheduledTaskLoading))) {
+        updateThreadState(threadId, state => ({
+          ...(!state.scheduledTaskLoading && { liveToolPhases: undefined }),
+          childToolPhases: undefined
+        }))
+      }
       const wasLoading = previousStreamData?.isLoading === true
       const accumulator = getOrCreateLiveStreamAccumulator(threadId)
       if (data.isLoading && !wasLoading) {
@@ -3337,6 +3399,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           accumulator.baselineIds = nextBaselineIds
           seedLiveStreamBaselineFromMessages(threadId, streamDataRef.current[threadId]?.messages)
         }
+        accumulator.committedGuide = undefined
         accumulator.messages = []
         accumulator.normalizeMessageIds = createLiveStreamMessageIdNormalizer()
         accumulator.mergeMessages = createLiveStreamMessageMerger()
@@ -4362,6 +4425,12 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       }
 
       const commitLocalAlias = (): void => {
+        const batch = threadStatesRef.current[threadId]?.liveToolPhases
+        if (aliasRole === "assistant" && batch && batch.parentId === resolvedFromId) {
+          updateThreadState(threadId, () => ({
+            liveToolPhases: { ...batch, parentId: resolvedToId }
+          }))
+        }
         const accumulator = liveStreamAccumulatorsRef.current[threadId]
         if (accumulator) {
           accumulator.messages = replaceLiveStreamMessageId(
@@ -4529,6 +4598,41 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     [notifyStreamSubscribers, updateThreadState]
   )
 
+  const showCompaction = useCallback((threadId: string, compaction: ContextCompactionLifecycleEvent) => {
+    if (compaction.phase !== "started" &&
+        threadStatesRef.current[threadId]?.contextCompaction?.id !== compaction.id && compaction.manualThreadId) return
+    const existingTimer = contextCompactionDismissTimersRef.current[threadId]
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer)
+      delete contextCompactionDismissTimersRef.current[threadId]
+    }
+
+    updateThreadState(threadId, (prev) => {
+      const current = prev.contextCompaction
+      if (
+        compaction.phase !== "started" &&
+        current?.phase === "started" &&
+        current.id !== compaction.id
+      ) {
+        return {}
+      }
+      return { contextCompaction: compaction }
+    })
+
+    if (compaction.phase !== "started") {
+      const dismissMs =
+        compaction.phase === "completed"
+          ? CONTEXT_COMPACTION_COMPLETE_DISMISS_MS
+          : CONTEXT_COMPACTION_FAILED_DISMISS_MS
+      contextCompactionDismissTimersRef.current[threadId] = window.setTimeout(() => {
+        delete contextCompactionDismissTimersRef.current[threadId]
+        updateThreadState(threadId, (prev) =>
+          prev.contextCompaction?.id === compaction.id ? { contextCompaction: null } : {}
+        )
+      }, dismissMs)
+    }
+  }, [updateThreadState])
+
   // Handle custom events from ThreadStreamHolder (interrupts, workspace updates, etc.)
   const handleCustomEvent = useCallback(
     (threadId: string, data: CustomEventData) => {
@@ -4558,13 +4662,54 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
             data.rendererOnlyAlias === true
           )
           break
+        case "current_run_user_injected": {
+          const accumulator = liveStreamAccumulatorsRef.current[threadId]
+          if (accumulator?.active) {
+            accumulator.committedGuide = captureCommittedGuide(
+              accumulator.committedGuide,
+              accumulator.messages,
+              data.messages
+            )
+          }
+          break
+        }
+        case "child_tool_phase": {
+          const { invocation, toolPhase, subagentId } = data
+          if (invocation && toolPhase && toolPhase !== "returned" && toolPhase !== "failed" && subagentId) {
+            updateThreadState(threadId, state => {
+              const childToolPhases = new Map(state.childToolPhases)
+              childToolPhases.set(subagentId, recordToolPhase(childToolPhases.get(subagentId), invocation, toolPhase))
+              return { childToolPhases }
+            })
+          }
+          break
+        }
+        case "tool_phase": {
+          const { invocation, toolPhase } = data
+          if (invocation && toolPhase) {
+            updateThreadState(threadId, state => ({
+              liveToolPhases: recordToolPhase(state.liveToolPhases, invocation, toolPhase)
+            }))
+          }
+          break
+        }
         case "stream_retry_reset": {
+          if (threadStatesRef.current[threadId]?.liveToolPhases || threadStatesRef.current[threadId]?.childToolPhases) {
+            updateThreadState(threadId, () => ({ liveToolPhases: undefined, childToolPhases: undefined }))
+          }
           const accumulator = getOrCreateLiveStreamAccumulator(threadId)
-          const stableMessages = Array.isArray(data.messages) ? data.messages : []
+          const tail = Array.isArray(data.messages) ? data.messages : []
+          const guide = accumulator.committedGuide
+          const stableMessages =
+            guide &&
+            guide.id === data.workUserMessageId &&
+            !tail.some((m) => m.type === "human" && m.id === guide.id)
+              ? guide.messages.concat(tail)
+              : tail
           const discardedMessageIds = resolveDiscardedLiveMessageIds(
             new Set(Array.isArray(data.discardedMessageIds) ? data.discardedMessageIds : []),
             accumulator.messages,
-            stableMessages as LiveStreamMessage[],
+            stableMessages,
             getLiveStreamTranscriptIndex(threadStatesRef.current[threadId]?.messages ?? [])
               .messageIdentities
           )
@@ -4604,21 +4749,28 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           accumulator.mergeMessages = createLiveStreamMessageMerger()
           accumulator.projectCumulativeFrame = createLiveStreamCumulativeFrameProjector()
           accumulator.projectTimedMessages = createTimedLiveStreamMessageProjector()
-          accumulator.messageTimes = {}
+          accumulator.messageTimes = Object.fromEntries(
+            stableMessages.filter(hasMessageId).map(({ id }) => [id, accumulator.messageTimes[id]])
+          )
           accumulator.lastStartedAtMs = undefined
           for (const messageId of discardedMessageIds) {
             accumulator.baselineIds.delete(messageId)
           }
 
           const current = streamDataRef.current[threadId] ?? defaultStreamData
-          const messageAttempts = advanceMessageAttempts(
-            current.messageAttempts,
-            discardedMessageIds
-          )
+          const messageAttempts = advanceMessageAttempts(current.messageAttempts, discardedMessageIds)
+          // A terminal reset may have no next delta. Show confirmed work immediately.
+          const liveMessages =
+            accumulator.active && stableMessages.length
+              ? accumulateLiveStreamMessages(
+                  threadId,
+                  stableMessages.filter((m) => !m.id || !persistedDiscards.has(m.id))
+                )
+              : []
           streamDataRef.current[threadId] = {
             ...current,
             messages: stableMessages as StreamData["messages"],
-            liveMessages: [],
+            liveMessages,
             messageAttempts
           }
           publishMessageDiscard(threadId, discardedMessageIds, messageAttempts.revision)
@@ -4687,6 +4839,19 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
               status: (subagent.status || "running") as Subagent["status"]
             }))
             updateThreadState(threadId, (prev) => ({
+              ...(prev.childToolPhases && {
+                childToolPhases: new Map([...prev.childToolPhases].filter(([id]) =>
+                  incomingSubagents.some(child => child.id === id && child.status === "running")))
+              }),
+              ...(data.startedTask && {
+                toolCallStates: {
+                  ...prev.toolCallStates,
+                  [data.startedTask.id]: {
+                    id: data.startedTask.id, taskParentId: data.startedTask.parent,
+                    name: "task", status: "running" as const, updatedAt: new Date()
+                  }
+                }
+              }),
               subagents: mergeSubagentSnapshotWithHistory(prev.subagents, incomingSubagents, {
                 parentStreamHasStopped,
                 parentStreamIsActive,
@@ -4694,6 +4859,21 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
               })
             }))
           }
+          break
+        case "subagent_returned":
+          updateThreadState(threadId, (prev) => {
+            const index = prev.subagents.findIndex(child => child.id === data.subagentId)
+            const child = prev.subagents[index]
+            if (child?.status !== "running" || child.taskReturned || !child.toolCallId) return {}
+            const subagents = prev.subagents.slice()
+            subagents[index] = { ...child, taskReturned: true }
+            const task = prev.toolCallStates[child.toolCallId]
+            if (!task?.taskParentId || task.status !== "running") return { subagents }
+            return {
+              subagents,
+              toolCallStates: { ...prev.toolCallStates, [child.toolCallId]: { ...task, taskReturned: true } }
+            }
+          })
           break
         case "subagent_delta":
           if (data.subagentId && data.subagentPatch) {
@@ -4770,6 +4950,13 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           break
         case "subagent_transcript_message": {
           const subagentId = data.subagentId
+          const discarded = data.discardedLogIds
+          if (subagentId && discarded?.length) {
+            updateThreadState(threadId, prev => ({
+              subagentInternalLogs: prev.subagentInternalLogs.filter(entry =>
+                entry.subagentToolCallId !== subagentId || !discarded.includes(entry.id))
+            }))
+          }
           if (subagentId && data.subagentMessages?.length) {
             appendSubagentTranscriptMessages(threadId, subagentId, data.subagentMessages, {
               completeSnapshot: true
@@ -4877,11 +5064,26 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
             )
           }
           break
+        case "repetition_failed": {
+          const { userMessageId, workUserMessageId = userMessageId, reason } = data
+          if (!reason) break
+          updateThreadState(threadId, () => ({
+            error: reason,
+            errorDetail: null,
+            modelRetry: null,
+            queueAutoDrainSuppressed: true,
+            repetitionPause: { reason },
+            failedRepetitionMessageId: userMessageId
+          }))
+          if (workUserMessageId) recordCompactTurnOutcome(threadId, workUserMessageId, "failed")
+          break
+        }
         case "model_retry":
           if (typeof data.attempt === "number" && typeof data.maxRetries === "number") {
             updateThreadState(threadId, () => ({
               modelRetry: {
-                retryKind: data.retryKind === "completion_gate" ? "completion_gate" : "transport",
+                retryKind: data.retryKind === "completion_gate" || data.retryKind === "repetition"
+                  ? data.retryKind : "transport",
                 attempt: data.attempt!,
                 maxRetries: data.maxRetries!,
                 reason: data.reason ?? "",
@@ -4901,36 +5103,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           const compaction = parseContextCompactionLifecycleEvent(data.compaction)
           if (!compaction) break
 
-          const existingTimer = contextCompactionDismissTimersRef.current[threadId]
-          if (existingTimer !== undefined) {
-            window.clearTimeout(existingTimer)
-            delete contextCompactionDismissTimersRef.current[threadId]
-          }
-
-          updateThreadState(threadId, (prev) => {
-            const current = prev.contextCompaction
-            if (
-              compaction.phase !== "started" &&
-              current?.phase === "started" &&
-              current.id !== compaction.id
-            ) {
-              return {}
-            }
-            return { contextCompaction: compaction }
-          })
-
-          if (compaction.phase !== "started") {
-            const dismissMs =
-              compaction.phase === "completed"
-                ? CONTEXT_COMPACTION_COMPLETE_DISMISS_MS
-                : CONTEXT_COMPACTION_FAILED_DISMISS_MS
-            contextCompactionDismissTimersRef.current[threadId] = window.setTimeout(() => {
-              delete contextCompactionDismissTimersRef.current[threadId]
-              updateThreadState(threadId, (prev) =>
-                prev.contextCompaction?.id === compaction.id ? { contextCompaction: null } : {}
-              )
-            }, dismissMs)
-          }
+          showCompaction(threadId, compaction)
           break
         }
         case "error_detail":
@@ -5333,6 +5506,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     },
     [
       acceptLiveDurableNotice,
+      accumulateLiveStreamMessages,
       applyCoordinatorAssistantSnapshotMessage,
       applyMessageIdAlias,
       flushGoalSubturnComplete,
@@ -5341,8 +5515,10 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       notifyHookLogSubscribers,
       notifyStreamSubscribers,
       appendSubagentTranscriptMessages,
+      recordCompactTurnOutcome,
       refreshGoalUi,
       scheduleCoordinatorNotificationTurn,
+      showCompaction,
       updateThreadState
     ]
   )
@@ -5354,6 +5530,38 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       }
 
       const actions: ThreadActions = {
+        compactContext: async (instructions, botWorkId) => {
+          const state = threadStatesRef.current[threadId]
+          if (!state || state.contextCompaction?.phase === "started") return "cancelled"
+          const run = { id: crypto.randomUUID(), manualThreadId: threadId, startedAt: Date.now() }
+          const afterMessageId = state.messages.findLast(message => messageHasVisibleRow(message))?.id
+          showCompaction(threadId, { ...run, phase: "started" })
+          try {
+            const result = await window.api.threads.compact({
+              threadId, requestId: run.id, modelId: botWorkId ? "" : state.currentModel, botWorkId, instructions, afterMessageId
+            })
+            if (threadStatesRef.current[threadId]?.contextCompaction?.id !== run.id) return "cancelled"
+            if (result === "completed") {
+              // The last provider usage describes the raw input before compression.
+              if (isCompactionAnchor(afterMessageId)) {
+                updateThreadState(threadId, prev => ({
+                  tokenUsage: null,
+                  contextCompaction: null,
+                  compactionAnchors: compactionAnchors(prev.compactionAnchors, afterMessageId)
+                }))
+              } else {
+                updateThreadState(threadId, () => ({ tokenUsage: null }))
+                showCompaction(threadId, { ...run, phase: "completed", finishedAt: Date.now() })
+              }
+            } else {
+              updateThreadState(threadId, () => ({ contextCompaction: null }))
+            }
+            return result
+          } catch (error) {
+            showCompaction(threadId, { ...run, phase: "failed", finishedAt: Date.now() })
+            throw error
+          }
+        },
         syncDurableTranscript: async (requiredMessageIds: string[] = [], canApply?: () => boolean) => {
           if (canApply && !canApply()) return false
           const seq = durableTranscriptSyncGateRef.current.begin(threadId)
@@ -6119,13 +6327,15 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           })
           onPersist?.(error)
         },
-        replaceQueuedImage: (original, replacement) => {
-          let error: string | null = "图片消息已变更，请重新打开编辑。"
+        setQueueEdit: queueEdit => updateThreadState(threadId, () => ({ queueEdit })),
+        replaceQueuedDraft: (original, replacement, editing = true) => {
+          let error: string | null = "排队消息已变更，请重新打开编辑。"
           updateThreadState(threadId, state => {
-            if (!state.queuedMessages.includes(original)) return {}
+            // Retrying an image with a different model does not open the inline editor.
+            if ((state.queueEdit?.id === original.id) !== editing || !state.queuedMessages.includes(original)) return {}
             const next = state.queuedMessages.map(item => item === original ? replacement : item)
             error = persistQueuedMessages(threadId, next)
-            return error ? {} : { queuedMessages: next }
+            return error ? {} : { queuedMessages: next, queueEdit: editing ? undefined : state.queueEdit }
           })
           return error
         },
@@ -6170,7 +6380,20 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           }
         },
         setQueueAutoDrainSuppressed: (suppressed: boolean) => {
-          updateThreadState(threadId, () => ({ queueAutoDrainSuppressed: suppressed }))
+          // Editing, a guide fallback and old async uploads cannot lift a failure pause.
+          updateThreadState(threadId, state =>
+            !suppressed && state.repetitionPause ? {} : { queueAutoDrainSuppressed: suppressed }
+          )
+        },
+        resumeRepetitionQueue: (pause) => {
+          updateThreadState(threadId, state => {
+            if (pause !== state.repetitionPause) return {}
+            return {
+              queueAutoDrainSuppressed: false,
+              repetitionPause: undefined,
+              ...(state.error === pause.reason && { error: null, errorDetail: null })
+            }
+          })
         },
         recordCompactTurnOutcome: (userMessageId, outcome) => {
           recordCompactTurnOutcome(threadId, userMessageId, outcome)
@@ -6418,6 +6641,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       recordCompactTurnOutcome,
       rememberDurableMessageIds,
       refreshGoalUi,
+      showCompaction,
       updateThreadState
     ]
   )
@@ -6900,6 +7124,11 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           )
           persistedMessageTimeOrder = getMessageTimeOrder(thread.thread_values)
           const metadata = thread.metadata || {}
+          if (Array.isArray(metadata.compactionAnchors)) {
+            updateThreadState(threadId, previous => ({
+              compactionAnchors: compactionAnchors(metadata.compactionAnchors, ...(previous.compactionAnchors ?? []))
+            }))
+          }
           actions.setGitContext(getGitContextFromMetadata(metadata))
           if (metadata.workspacePath) {
             const workspacePath = metadata.workspacePath as string
@@ -7606,6 +7835,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         // Cleanup can send a final done after an error, so never reset on done.
         updateThreadState(threadId, () => ({
           scheduledTaskLoading: true,
+          liveToolPhases: undefined,
           ...(event.internalNotificationTurn ? {} : { error: null, errorDetail: null })
         }))
         return

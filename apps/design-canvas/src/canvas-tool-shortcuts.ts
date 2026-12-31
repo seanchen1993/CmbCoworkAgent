@@ -2,6 +2,8 @@ import type { Tool } from "@open-pencil/core"
 
 export const canvasTextControl = "input, textarea, select, [contenteditable]:not([contenteditable='false'])"
 
+// The managed app now binds V/H/Space through @open-pencil/vue's useEditorKeyboard.
+// This small controller remains available for isolated tests and non-managed fallbacks.
 export function createCanvasToolShortcuts(
   currentTool: () => Tool,
   setTool: (tool: Tool, options?: { held?: boolean }) => void,

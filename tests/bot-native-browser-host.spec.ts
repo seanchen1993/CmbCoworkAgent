@@ -34,6 +34,18 @@ app.on('window-all-closed', () => {});
 app.whenReady().then(async () => {
   const api = require(${JSON.stringify(resolve(process.env.BOT_TEST_APP_OUT ?? "out", "main/bots-browser-e2e.js"))});
   const { startElectronBotBrowser, BotBrowserService, BrowserService, syncBotBrowserProfile, BotBrowserWindow, showBotBrowserWindow } = api;
+  // Record actual Electron sheet requests without putting a dialog on the test machine.
+  const electron = require('electron');
+  const sheets = [];
+  const originalBox = electron.dialog.showMessageBox;
+  electron.dialog.showMessageBox = (parent, options) => {
+    if (!(parent instanceof BotBrowserWindow)) return originalBox(parent, options);
+    return new Promise(resolve => {
+      const answer = response => resolve({ response, checkboxChecked: false });
+      sheets.push({ message: options.message, answer });
+      options.signal?.addEventListener('abort', () => answer(1), { once: true });
+    });
+  };
   if (background) {
     BotBrowserWindow.prototype.show = function() {
       this.setIgnoreMouseEvents(true); this.setFocusable(false); this.setOpacity(0); this.showInactive();
@@ -123,8 +135,30 @@ app.whenReady().then(async () => {
     const uploaded = JSON.parse(await service.act('a', { action: 'upload', name: 'Upload', fileId: 'upload.txt' }, new AbortController().signal));
     assert.deepEqual(uploaded.upload, { filename: 'upload.txt', state: 'attached' });
     assert.equal(await pages[0].getByLabel('Upload').evaluate(input => input.files[0].name), 'upload.txt');
+    await pages[0].evaluate(() => {
+      const button = document.createElement('button');
+      button.textContent = 'Notify';
+      button.onclick = () => { alert('Page notice'); button.textContent = 'Notified'; };
+      document.body.append(button);
+    });
+    const notice = JSON.parse(await service.act('a', { action: 'click', role: 'button', name: 'Notify' }, new AbortController().signal));
+    assert.deepEqual(notice.alerts, ['Page notice']);
+    assert.equal(notice.dialog, undefined);
+    assert.match(notice.content, /Notified/);
+    await pages[0].evaluate(() => new Promise((resolve, reject) =>
+      navigator.geolocation.getCurrentPosition(
+        () => reject(new Error('unexpected location grant')),
+        () => { alert('Location unavailable'); resolve(); }
+      )
+    ));
+    const afterLocation = JSON.parse(await service.act('a', { action: 'observe', pageId: a.pageId }, new AbortController().signal));
+    assert.deepEqual(afterLocation.alerts, ['Location unavailable']);
+    assert.equal(sheets.length, 0);
+    assert.ok(electron.BaseWindow.getAllWindows().filter(w => w instanceof BotBrowserWindow).every(w => !w.isVisible()));
     const dialog = JSON.parse(await service.act('a', { action: 'click', role: 'button', name: 'Confirm' }, new AbortController().signal));
     assert.equal(dialog.dialog.message, 'Synthetic confirmation');
+    assert.equal(dialog.alerts, undefined);
+    assert.equal(sheets.length, 0);
     const dialogPreview = await service.preview('a', a.pageId);
     assert.equal(dialogPreview.pages.find(page => page.id === a.pageId).title, 'Bot browser fixture');
     assert.equal(dialogPreview.image, null);
@@ -173,15 +207,38 @@ app.whenReady().then(async () => {
     }
     assert.ok(blue[0] > 180 && blue[1] < 80 && blue[2] < 80, 'preview must refresh after the window is shown then hidden');
     await pages[0].goto(fixtureUrl);
+    await service.takeOver('a', a.pageId);
+    assert.equal(sheets.length, 0, 'a settled decision must never reopen on takeover');
+    await service.giveBack('a');
+    const pending = JSON.parse(await service.act('a', { action: 'click', role: 'button', name: 'Confirm' }, new AbortController().signal));
+    assert.equal(pending.dialog.type, 'confirm');
+    let showCard;
+    const card = new Promise(resolve => showCard = resolve);
+    const confirmation = service.act('a', { action: 'request_help', pageId: a.pageId, instruction: 'Inspect this choice' },
+      new AbortController().signal, waiting => { if (waiting) showCard(); });
+    await card;
+    assert.equal(sheets.length, 0);
+    assert.ok(electron.BaseWindow.getAllWindows().filter(w => w instanceof BotBrowserWindow).every(w => !w.isVisible()));
+    await service.takeOver('a', a.pageId);
+    for (let i = 0; i < 50 && !sheets.length; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(sheets.length, 1);
+    assert.equal(sheets[0].message, 'Synthetic confirmation');
+    const resolved = pages[0].waitForEvent('dialogclosed');
+    sheets[0].answer(1);
+    await resolved;
+    assert.equal(await pages[0].locator('#answer').textContent(), 'dismissed');
+    await service.giveBack('a');
+    await confirmation;
+    console.log('BOT_BACKGROUND_DIALOG_PASS');
     await service.takeOver('a');
     assert.equal((await service.preview('a')).control, 'human');
     // Exercise the actual trusted toolbar, not the App-side preview controls.
-    const toolbarFor = async (address) => {
+    const toolbarFor = async (address, returnLabel = '归还 Bot') => {
       for (let i = 0; i < 100; i++) {
         for (const candidate of toolbarBrowser.contexts()[0].pages()) {
           if (!candidate.url().startsWith('data:text/html')) continue;
           const input = candidate.getByRole('textbox', { name: '网页地址' });
-          if (await input.count() && await input.inputValue() === address && await candidate.getByRole('button', { name: '归还 Bot', exact: true }).isEnabled()) return candidate;
+          if (await input.count() && await input.inputValue() === address && await candidate.getByRole('button', { name: returnLabel, exact: true }).isEnabled()) return candidate;
         }
         await new Promise(resolve => setTimeout(resolve, 50));
       }
@@ -229,6 +286,7 @@ app.whenReady().then(async () => {
     const helpState = await service.preview('a');
     assert.equal(helpState.helpInstruction, 'Confirm the synthetic page');
     assert.equal(helpState.control, 'human');
+    assert.ok(electron.BaseWindow.getAllWindows().filter(w => w instanceof BotBrowserWindow).every(w => !w.isVisible()));
     // Other exact targets remain usable; they must not acquire the user's page or lease.
     const peer = JSON.parse(await service.act('b', { action: 'navigate', pageId: b.pageId, url: fixtureUrl + '/peer' }, new AbortController().signal));
     assert.equal(peer.pageId, b.pageId);
@@ -246,7 +304,7 @@ app.whenReady().then(async () => {
     assert.equal((await service.preview('a')).generation, helpState.generation);
     assert.equal((await service.preview('a')).helpInstruction, 'Confirm the synthetic page');
     await service.navigateAsHuman('a', a.pageId, fixtureUrl + '/help-confirmed');
-    const helpToolbar = toolbarBrowser.contexts()[0].pages().find(page => page.url().startsWith('data:text/html') && !page.isClosed());
+    const helpToolbar = await toolbarFor(fixtureUrl + '/help-confirmed', '归还并继续');
     await helpToolbar.getByRole('button', { name: '归还并继续', exact: true }).click();
     assert.equal(JSON.parse(await help).url, fixtureUrl + '/help-confirmed');
     // A native/out-of-band close must retire both Playwright's dialog and our cache.
@@ -349,6 +407,7 @@ app.whenReady().then(async () => {
       assert.ok(output.includes("BOT_WPS_LOGIN_PASS"), output)
       assert.ok(output.includes("BOT_OWNED_AUTOMATION_PASS"), output)
       assert.ok(output.includes("BOT_NATIVE_DIALOG_CLOSE_PASS"), output)
+      assert.ok(output.includes("BOT_BACKGROUND_DIALOG_PASS"), output)
       assert.ok(output.includes("SHARED_WORKBENCH_PASS"), output)
       assert.ok(output.includes("LAZY_PLAYWRIGHT_PASS"), output)
       assert.ok(output.includes("WORKBENCH_IDLE_PASS"), output)

@@ -375,6 +375,9 @@ function parseUserInputRequestResponse(
       Object.entries(isRecord(value.answers) ? value.answers : {}).flatMap(
         ([questionId, answer]) => {
           if (!isRecord(answer)) return []
+          if (answer.type === "skipped" && answer.questionId === questionId && status === "submitted") {
+            return [[questionId, "已跳过"]]
+          }
           if (answer.type === "other" && typeof answer.text === "string") {
             return [[questionId, answer.text]]
           }

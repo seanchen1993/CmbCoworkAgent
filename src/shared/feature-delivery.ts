@@ -1,9 +1,12 @@
 import type { ProjectMetricFilters, ProjectMetricGroup } from "./project-metrics"
 
 export const DEFAULT_FEATURE_IMPL_INDEX = "devclaw_feature_impl_info"
+export const UNCLASSIFIED_FEATURE_TYPE = "未分类"
 export const FEATURE_DELIVERY_STATES = ["待立项", "开发中", "测试中", "待上线", "已交付"] as const
 export const FEATURE_DELIVERY_COUNT_RULE =
   "同一特性在各实施组分别统计。组内每个项目编号各计一次，无项目编号的记录另计一次。"
+export const FEATURE_DELIVERY_SAME_DAY_TEST_NOTE =
+  "按北京时间，测试同日发起并结束的记录不纳入耗时统计。"
 export type FeatureDeliveryState = (typeof FEATURE_DELIVERY_STATES)[number]
 
 export const FEATURE_DELIVERY_PHASES = {
@@ -15,7 +18,7 @@ export const FEATURE_DELIVERY_PHASES = {
 export type FeatureDeliveryPhase = keyof typeof FEATURE_DELIVERY_PHASES
 
 export const FEATURE_DELIVERY_DATE_LABELS = {
-  approvedDate: "特性审批完成日期",
+  receiveFeatureTime: "收到特性时间",
   createDate: "立项日期",
   testDate: "首次发起 ST/UAT 时间",
   testEndDate: "首次 ST/UAT 结束时间",
@@ -29,8 +32,9 @@ export type FeatureDeliveryFilters = Pick<
   ProjectMetricFilters,
   "range" | "upperOrgLv1" | "selectedGroups" | "factRefreshKey"
 > & {
-  featureType?: string
+  featureTypes?: string[]
   detailState?: FeatureDeliveryState
+  detailKeyword?: string
   detailSort?: { phase: FeatureDeliveryPhase; order: "asc" | "desc" }
 }
 
@@ -45,7 +49,7 @@ export interface FeatureDeliveryRow {
   prjName: string
   pm: string
   state: FeatureDeliveryState
-  approvedDate: string
+  receiveFeatureTime: string
   syncedAt: string
   createDate: string
   testDate: string
@@ -82,7 +86,7 @@ export interface FeatureDeliveryPage {
 }
 
 const PHASE_ENDPOINTS = {
-  pendingDays: ["approvedDate", "createDate", "待立项"],
+  pendingDays: ["receiveFeatureTime", "createDate", "待立项"],
   developmentDays: ["createDate", "testDate", "开发中"],
   testingDays: ["testDate", "testEndDate", "测试中"],
   releaseDays: ["testEndDate", "onlineDate", "待上线"]

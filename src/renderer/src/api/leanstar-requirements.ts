@@ -11,11 +11,16 @@ import {
   getRequirementSpaceMockItem
 } from "./leanstar-requirements.mock"
 
+import { limitOrganizationTree } from "@/lib/requirement-organization-tree"
+
 const LEANSTAR_GATEWAY_URL = import.meta.env.VITE_LEANSTAR_REVIEW_GATEWAY_URL?.trim() || ""
 
 export type ProductRequirement = {
   id?: string | number
   code: string
+  epicCode?: string
+  digitalProduct?: { name?: string } | null
+  type?: string
   title: string
   status?: string
   priority?: string
@@ -262,7 +267,7 @@ async function requestFile(path: string, body: unknown): Promise<Blob> {
 export const leanstarRequirementsApi = {
   getKanbanTroops(userId = ""): Promise<KanbanTroopsResponse> {
     if (REQUIREMENT_SPACE_MOCK_ENABLED) {
-      return Promise.resolve({ kanbanUserOrgList: REQUIREMENT_SPACE_MOCK_KANBAN_TREE })
+      return Promise.resolve({ kanbanUserOrgList: limitOrganizationTree(REQUIREMENT_SPACE_MOCK_KANBAN_TREE) })
     }
     if (!DELIVERY_PLANNING_BASE_URL) return Promise.reject(new Error("未配置交付规划服务地址"))
     if (userId && typeof window !== "undefined") {
@@ -270,7 +275,12 @@ export const leanstarRequirementsApi = {
         const cached = window.localStorage.getItem(`${KANBAN_TROOPS_CACHE_PREFIX}${userId}`)
         if (cached) {
           const parsed = JSON.parse(cached) as KanbanTroopsResponse
-          if (Array.isArray(parsed?.kanbanUserOrgList)) return Promise.resolve(parsed)
+          if (Array.isArray(parsed?.kanbanUserOrgList)) {
+            return Promise.resolve({
+              ...parsed,
+              kanbanUserOrgList: limitOrganizationTree(parsed.kanbanUserOrgList)
+            })
+          }
         }
       } catch {
         // Invalid or unavailable storage does not prevent loading the organizations.
@@ -281,17 +291,18 @@ export const leanstarRequirementsApi = {
         if (!Array.isArray(result.kanbanUserOrgList)) {
           throw new Error("组织列表返回数据无效")
         }
+        const tree = { ...result, kanbanUserOrgList: limitOrganizationTree(result.kanbanUserOrgList) }
         if (userId && typeof window !== "undefined") {
           try {
             window.localStorage.setItem(
               `${KANBAN_TROOPS_CACHE_PREFIX}${userId}`,
-              JSON.stringify(result)
+              JSON.stringify(tree)
             )
           } catch {
             // Storage may be unavailable or full.
           }
         }
-        return result
+        return tree
       }
     )
   },
@@ -500,7 +511,11 @@ export const leanstarRequirementsApi = {
   }
 }
 
-export type RequirementDomain = { id: string; type: "DIGITAL_PRODUCT"; name: string }
+export type RequirementDomain = {
+  id: string
+  type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"
+  name: string
+}
 export type RequirementDomainSelection = {
   domain: RequirementDomain
   epicRequirementCode?: string
@@ -526,6 +541,66 @@ export async function listRequirementDigitalProducts(): Promise<RequirementDomai
   return (result.body?.content ?? []).map(({ id, name }) => ({ id, name, type: "DIGITAL_PRODUCT" }))
 }
 
+export async function getCurrentRequirementItGroup(): Promise<RequirementDomain> {
+  const userInfo = await window.api.models.getUserInfo()
+  // 原匹配规则要求机构 ID 完全相同，直接使用登录信息即可，无需查询组织树。
+  const id = userInfo?.originOrgId?.trim() || (import.meta.env.DEV ? "mock-org-001" : "")
+  if (!id) throw new Error("登录用户缺少机构 ID")
+  return { id, type: "IT_GROUP", name: userInfo?.pathName?.trim() || userInfo?.orgName?.trim() || id }
+}
+
+export async function listRequirement2gTroops(): Promise<RequirementDomain[]> {
+  if (import.meta.env.DEV)
+    return [
+      { id: "100024", type: "TROOP", name: "示例技术团队" },
+      { id: "100025", type: "TROOP", name: "示例研发团队" }
+    ]
+  const result = await request<{
+    returnCode?: string
+    errorMsg?: string
+    body?: Array<{ troopId: string; name: string }>
+  }>("/api/requirement-2g/spaces")
+  if (result.returnCode !== "SUC0000") throw new Error(result.errorMsg || "获取机构失败")
+  return (result.body ?? [])
+    .filter((item) => item.troopId)
+    .map((item) => ({ id: item.troopId, type: "TROOP", name: item.name || item.troopId }))
+}
+
+export async function listRequirement2gEpics(
+  troopId: string
+): Promise<Array<{ code: string; title: string }>> {
+  if (import.meta.env.DEV)
+    return [{ code: `IT${troopId}-E27`, title: "团体金融工作台2026云转型应用优化" }]
+  const result = await request<{ result?: Array<{ key: string; title: string }> }>(
+    "/api/requirement-2g/requirement-planing/epics-in-paging-by-conditions?pageNum=1&pageSize=200",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        troopId,
+        condition: {
+          epicStatus: ["CREATED", "CHECKING", "CHECKED_SUCCESS", "CHECKED_FAILURE", "IN_OPERATION"]
+        }
+      })
+    }
+  )
+  return (result.result ?? []).map((item) => ({ code: item.key, title: item.title }))
+}
+
+// 专题接口返回所有状态，只展示需求空间 3.0 允许选择的状态。
+const SELECTABLE_EPIC_STATUSES = new Set([
+  "CREATED",
+  "IN_ANALYSIS",
+  "CHECKING",
+  "CHECKED_FAILURE",
+  "CHECKED_SUCCESS",
+  "PROJECT_INITIATING",
+  "PROJECT_REJECTED",
+  "IN_OPERATION",
+  "PARTIALLY_RELEASED",
+  "RELEASED",
+  "COMPLETED"
+])
+
 export async function listRequirementEpics(
   domain: RequirementDomain
 ): Promise<Array<{ code: string; title: string }>> {
@@ -533,14 +608,16 @@ export async function listRequirementEpics(
     const mock: Record<string, Array<{ code: string; title: string }>> = {
       DP202212210012: [{ code: "E2604-0058", title: "市场W+优化2026" }],
       DP202212210013: [{ code: "E2604-0059", title: "客户服务体验提升" }],
-      DP202212210014: [{ code: "E2604-0060", title: "数字运营能力升级" }]
+      DP202212210014: [{ code: "E2604-0060", title: "数字运营能力升级" }],
+      "mock-org-001": [{ code: "IT2604-001", title: "示例开发组技改专题" }],
+      "mock-org-002": [{ code: "IT2604-002", title: "示例测试组技改专题" }]
     }
     return mock[domain.id] ?? []
   }
   const result = await request<{
     returnCode?: string
     errorMsg?: string
-    body?: { content?: Array<{ code: string; title: string }> }
+    body?: { content?: Array<{ code: string; title: string; status?: string }> }
   }>("/api/requirement/epic-requirements/page", {
     method: "POST",
     body: JSON.stringify({
@@ -550,5 +627,7 @@ export async function listRequirementEpics(
     })
   })
   if (result.returnCode !== "SUC0000") throw new Error(result.errorMsg || "获取专题列表失败")
-  return result.body?.content ?? []
+  return (result.body?.content ?? []).filter((item) =>
+    SELECTABLE_EPIC_STATUSES.has(item.status ?? "")
+  )
 }

@@ -1,8 +1,11 @@
+import { getBtwParentId } from "../../../shared/btw-chat"
 import type { WorkspaceFilePreviewWorkspacePathKind } from "../../../shared/workspace-file-preview"
 import type { BotDeliveredFileSource } from "../../../shared/bots/file-delivery"
-import { inferWorkspacePreviewPathKind, normalizeLexicalPath } from "./resource-preview-paths"
+import { inferWorkspacePreviewPathKind, normalizeLexicalPath, resolveResourcePreviewPaths } from "./resource-preview-paths"
 import { invalidateWorkspaceFilePreviewCache } from "./workspace-file-preview-cache"
 import type { SavedEditReplacement } from "./diff-utils"
+import { isHtmlPreviewFile, resolveHtmlPreviewBrowserUrl } from "./html-preview-browser-url"
+import { openResourcePanelOverlay } from "./resource-panel-overlay-events"
 
 export interface OpenResourcePreviewDetail {
   threadId: string
@@ -146,12 +149,38 @@ export function createOpenResourcePreviewDetail(
   }
 }
 
-export function emitOpenResourcePreview(detail: OpenResourcePreviewRequest, eventName = RESOURCE_PREVIEW_OPEN_EVENT): void {
-  window.dispatchEvent(
-    new CustomEvent<OpenResourcePreviewDetail>(eventName, {
-      detail: createOpenResourcePreviewDetail(detail)
-    })
-  )
+/** Reuse the browser's existing local-file support for explicit ordinary HTML clicks. */
+export function openWorkspaceHtmlInBrowser(
+  request: OpenResourcePreviewDetail, fallback: () => void, workspacePath?: string | null
+): boolean {
+  if (!isHtmlPreviewFile(request.filePath) || getBtwParentId(request.threadId) || request.turnFile || request.turnFileSource ||
+      request.externalPreviewGrant || request.botDeliverySource || request.botDelivery) return false
+  const platform = window.electron.process.platform
+  const open = (workspace: string | null) => {
+    if (!isCurrentOpenResourcePreviewIntent(request.threadId, request.intentId, 0)) return
+    const { fullPath } = resolveResourcePreviewPaths(request.filePath, workspace, platform, request.workspacePathKind)
+    if ((!workspace && request.workspacePathKind !== "absolute") ||
+        inferWorkspacePreviewPathKind(fullPath, platform) !== "absolute" ||
+        !openResourcePanelOverlay("browser", {
+          ownerThreadId: request.threadId,
+          browserUrl: resolveHtmlPreviewBrowserUrl(fullPath, null, platform)
+        })) fallback()
+  }
+  if (request.workspacePathKind === "absolute" || workspacePath !== undefined) open(workspacePath ?? null)
+  else if (typeof window.api?.workspace?.get === "function") void window.api.workspace.get(request.threadId).then(open, () => open(null))
+  else return false
+  return true
+}
+
+export function emitOpenResourcePreview(
+  detail: OpenResourcePreviewRequest, eventName = RESOURCE_PREVIEW_OPEN_EVENT, beforePreview?: () => void
+): void {
+  const request = createOpenResourcePreviewDetail(detail)
+  const dispatch = () => {
+    beforePreview?.()
+    window.dispatchEvent(new CustomEvent<OpenResourcePreviewDetail>(eventName, { detail: request }))
+  }
+  if (eventName !== RESOURCE_PREVIEW_OPEN_EVENT || !openWorkspaceHtmlInBrowser(request, dispatch)) dispatch()
 }
 
 export function openToolFilePreview(

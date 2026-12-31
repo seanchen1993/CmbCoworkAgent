@@ -1,3 +1,5 @@
+import type { DesignImportBaselineRef } from "../../../shared/requirement-design-source"
+import { captureHtmlRequirementBaseline, listDesignSnapshotFiles } from "./requirement-baseline"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
@@ -192,6 +194,7 @@ export class DesignUrlImportService {
       timer: ReturnType<typeof setTimeout>
       preparing?: boolean
       editingDirectory?: string
+      baseline?: DesignImportBaselineRef
     }
   >()
   constructor(
@@ -221,6 +224,16 @@ export class DesignUrlImportService {
       if (result.owner === owner) void this.finish(owner, requestId, false).catch(() => {})
   }
 
+  /** The first preview is built before the editing copy becomes a session. */
+  preparedPreviewPath(owner: number, id: string): string | undefined {
+    for (const pending of this.pending.values()) {
+      const directory = pending.editingDirectory
+      if (pending.owner === owner && !pending.preparing && directory &&
+          path.basename(directory) === `${id}_design-main`) return path.join(directory, "index.html")
+    }
+    return undefined
+  }
+
   async finish(owner: number, requestId: string, keep: boolean): Promise<boolean> {
     const pending = this.pending.get(requestId)
     if (!pending || pending.owner !== owner) return false
@@ -233,14 +246,15 @@ export class DesignUrlImportService {
   }
 
   adopt<T>(owner: number, requestId: string,
-    commit: (paths: { artifactPath: string; editingPath?: string }) => T
+    commit: (paths: { artifactPath: string; editingPath?: string; baseline?: DesignImportBaselineRef }) => T
   ): T {
     const pending = this.pending.get(requestId)
     if (!pending || pending.owner !== owner || pending.preparing)
       throw new Error("页面还原任务已过期，请重新抓取")
     const result = commit({
       artifactPath: path.join(pending.directory, "index.html"),
-      editingPath: pending.editingDirectory ? path.join(pending.editingDirectory, "index.html") : undefined
+      editingPath: pending.editingDirectory ? path.join(pending.editingDirectory, "index.html") : undefined,
+      baseline: pending.baseline
     })
     clearTimeout(pending.timer)
     this.pending.delete(requestId)
@@ -255,7 +269,7 @@ export class DesignUrlImportService {
     const pending = this.pending.get(requestId)
     if (!pending || pending.owner !== owner)
       return { success: false, error: "页面抓取任务已过期，请重新抓取" }
-    if (typeof sessionId !== "string" || !/^ds_[a-f0-9]{8}$/.test(sessionId))
+    if (typeof sessionId !== "string" || !/^ds_(?:[a-f0-9]{8}|[a-f0-9]{32})$/.test(sessionId))
       return { success: false, error: "设计会话标识无效" }
     if (pending.preparing || pending.editingDirectory)
       return { success: false, error: "页面已在准备编辑，请勿重复操作" }
@@ -273,11 +287,17 @@ export class DesignUrlImportService {
           force: false,
           errorOnExist: true
         })
+      const baseline = await captureHtmlRequirementBaseline({
+        artifactDirectory: directory, root: directory, entryPath: "index.html",
+        files: await listDesignSnapshotFiles(directory)
+      })
       if (this.pending.get(requestId) !== pending) throw new Error("页面抓取已取消，请重新抓取")
+      pending.baseline = baseline.ref
       return { success: true, artifactPath: path.join(directory, "index.html") }
     } catch (error) {
       if (created) await removeCaptureDirectory(directory)
       pending.editingDirectory = undefined
+      pending.baseline = undefined
       return { success: false, error: error instanceof Error ? error.message : "准备网页编辑失败" }
     } finally {
       pending.preparing = false

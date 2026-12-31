@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from "react"
-import { ArrowUpRight, ChevronRight, Clock3, Paperclip } from "lucide-react"
+import { ChevronRight, Clock3, Paperclip } from "lucide-react"
 import type { BotClient, BotSchedule, BotTask } from "../../../../shared/bots/contracts"
 import type { BotWorkItem } from "../../../../shared/bots/work"
+import { botFileLabel } from "../../../../shared/bots/file-delivery"
 import { nextWorkFollowup, recentWorkEvents } from "@/lib/bot/recent-activity"
+import type { ReferenceWork } from "./BotWorkReference"
 
 const timestamp = (time: number) =>
   new Date(time).toLocaleString("zh-CN", {
@@ -43,21 +45,29 @@ export function BotWorkTimeline({
   client,
   work,
   goal,
-  context
+  context,
+  runtime,
+  currentActivity,
+  onReference
 }: {
   client: Pick<BotClient, "im">
   work: BotWorkItem
   goal: string
   context: ActivityContext
+  runtime?: string
+  currentActivity?: React.ReactNode
+  onReference?: ReferenceWork
 }) {
   const [all, setAll] = useState(false)
   const { tasks, schedules, onSource } = context
   const events = useMemo(() => recentWorkEvents(work, tasks, goal), [work, tasks, goal])
   const next = nextWorkFollowup(work, schedules)
   const [files, setFiles] = useState<{ message: string; names: string[] }>()
-  const { botId, id, resultPublicationId: result, audienceKey } = work
+  const { botId, id, audienceKey } = work
+  // A sibling can locate the combined reply but does not own its sharing or file permissions.
+  const result = work.resultPublicationId ?? (work.timelinePublication?.combinedCount ? undefined : work.timelinePublication?.messageId)
   useEffect(() => {
-    if (!result || !client.im?.shareDetails) return
+    if (work.spaceId || !result || !client.im?.shareDetails) return
     let active = true
     // Reuse the read-only list of confirmed delivery labels. No file bytes or outbound sends.
     void client.im
@@ -72,7 +82,19 @@ export function BotWorkTimeline({
     return () => {
       active = false
     }
-  }, [client, botId, id, audienceKey, result])
+  }, [client, botId, id, audienceKey, result, work.spaceId])
+
+  function eventTitle(label: string, messageId?: string) {
+    const locate = messageId && onSource ? () => onSource(messageId) : undefined
+    if (!onReference && !locate) return <span>{label}</span>
+    const action = locate ? (onReference ? "回到原消息并引用任务" : "回到原消息") : "引用任务"
+    return (
+      <button type="button" title={action} aria-label={label + "，" + action}
+        onClick={onReference ? () => onReference(work, locate ? messageId : undefined) : locate}>
+        {label}
+      </button>
+    )
+  }
 
   return (
     <div className="bot-work-timeline">
@@ -86,17 +108,9 @@ export function BotWorkTimeline({
         {(all ? events : events.slice(0, 4)).map(({ id, label, time, text, tone, messageId }) => (
           <li key={id} data-tone={tone}>
             <div className="bot-event-line">
-              {messageId && onSource ? (
-                <button
-                  type="button"
-                  onClick={() => onSource(messageId)}
-                  title="回到原消息"
-                  aria-label={label + "，回到原消息"}
-                >
-                  {label} <ArrowUpRight size={13} aria-hidden="true" />
-                </button>
-              ) : (
-                <span>{label}</span>
+              {eventTitle(id === "state" && runtime ? runtime : label, messageId)}
+              {id === "state" && tone === "active" && (
+                <span className="bot-event-live">{currentActivity}</span>
               )}
               <time dateTime={new Date(time).toISOString()} title={timestamp(time)}>
                 {eventTime(time)}
@@ -116,7 +130,7 @@ export function BotWorkTimeline({
                   onClick={() => onSource?.(files.message)}
                 >
                   <Paperclip size={13} aria-hidden="true" />
-                  <span>{name}</span>
+                  <span>{botFileLabel(name)}</span>
                 </button>
               ))}
           </li>

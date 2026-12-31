@@ -12,7 +12,8 @@ import { BotError, type BotDefinition } from "../../shared/bots/contracts"
 import {
   botContinuationTaskId,
   isBotCommandNotificationMessageId,
-  isBotReactionNotificationMessageId
+  isBotReactionNotificationMessageId,
+  isBotWorkReviewInput
 } from "../../shared/bots/task-continuation"
 import { isBotRoutineSilent } from "../../shared/bots/routine-silence"
 import { isVisibleTranscriptMessage } from "../../shared/checkpoint-transcript"
@@ -51,7 +52,8 @@ export function privateChatLine(
     return null
   if (
     role === "user" &&
-    (botContinuationTaskId(message.id) ||
+    (isBotWorkReviewInput(message.id, message.content) ||
+      botContinuationTaskId(message.id) ||
       isBotCommandNotificationMessageId(message.id) ||
       isBotReactionNotificationMessageId(message.id))
   )

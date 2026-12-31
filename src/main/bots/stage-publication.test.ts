@@ -156,7 +156,7 @@ it("derives a pending question's audience from the turn and rechecks its origina
   for (const task of [main, work]) expect(store.questionGroupTarget(task)).toBeNull()
 })
 
-it.each(["private", "group"])("opens the selected report in the %s parent and sends only checked files", (mode) => {
+function reviewedReport(mode: "private" | "group") {
   const { store, bot, group } = fixture()
   const target = group("product")
   const parent = mode === "group"
@@ -202,6 +202,12 @@ it.each(["private", "group"])("opens the selected report in the %s parent and se
     return { source, publicationId: publication.requestId }
   }
   const first = publish(task, "first", "三个页面均已加载")
+  return { store, bot, group, work, target, publish, first }
+}
+
+it.each(["private", "group"] as const)("opens the selected report in the %s parent and sends only checked files", mode => {
+  const { store, bot, group, work, target, publish, first } = reviewedReport(mode)
+  if (mode === "group") expect(store.im.history(bot.id, target).items).toHaveLength(4)
   const next = store.enqueue({ botId: bot.id, workId: work.id, requestId: "again", message: "再检查一遍" })
   publish(next, "second", "第二轮检查完成")
   const details = store.stageDetails(bot.id, first.source)
@@ -215,12 +221,38 @@ it.each(["private", "group"])("opens the selected report in the %s parent and se
     const other = group("other")
     expect(() => store.shareWorkResult(bot.id, workId, messageId, other, [0], 1)).toThrow(/无法/)
     expect(store.im.history(bot.id, other).items).toHaveLength(0)
+    expect(store.im.history(bot.id, target).items).toHaveLength(0)
   }
   expect(() => store.shareWorkResult(bot.id, workId, messageId, target, [3], 1)).toThrow(/附件/)
-  expect(store.shareWorkResult(bot.id, workId, messageId, target, [0, 2], 1)).toBe("queued")
+  const share = () => store.shareWorkResult(bot.id, workId, messageId, target, [0, 2], 1)
+  expect(share()).toBe("queued")
+  expect(share()).toBe("queued")
   const items = store.im.history(bot.id, target).items
+  expect(items.every(item => item.state === "pending")).toBe(true)
   expect(items.filter(item => item.text === details.summary)).toHaveLength(1)
   expect(items.flatMap(item => item.files?.map(file => file.name) ?? []).sort()).toEqual(["first-1.png", "first-3.png"])
+})
+
+it.each(["accepted", "pending"] as const)("does not resend an attempted report when sharing its files after a revision (%s)", state => {
+  const { store, bot, work, target, publish, first } = reviewedReport("group")
+  const body = store.im.beginDelivery("text")!
+  store.im.delivered(body.id, state)
+  const next = store.enqueue({ botId: bot.id, workId: work.id, requestId: "again", message: "再检查一遍" })
+  publish(next, "second", "第二轮检查完成")
+  const shared = store.shareWorkResult(bot.id, work.id, first.publicationId, target, [1], 1)
+  expect(shared).toBe(state === "accepted" ? "queued" : "blocked")
+  expect(store.im.beginDelivery("text")).toBeNull()
+  const file = store.im.beginDelivery("file")
+  if (state === "accepted") expect(file?.files?.map(item => item.name)).toEqual(["first-2.png"])
+  else expect(file).toBeNull()
+})
+
+it("never reactivates a stopped report when the same attachment is selected for sharing", () => {
+  const { store, bot, work, target, first } = reviewedReport("group")
+  store.stopWorkDispatch(bot.id, work.id)
+  expect(store.shareWorkResult(bot.id, work.id, first.publicationId, target, [1], 1)).toBe("blocked")
+  expect(store.im.history(bot.id, target).items.map(item => item.state))
+    .toEqual(["blocked", "blocked", "blocked", "blocked"])
 })
 
 it("recognizes a standalone published result even with no preceding user message", () => {

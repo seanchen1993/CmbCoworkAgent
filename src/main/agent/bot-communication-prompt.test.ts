@@ -2,8 +2,28 @@ import { describe, expect, it, vi } from "vitest"
 import { getSystemPrompt } from "./runtime"
 import { BOT_COMMUNICATION_PROMPT } from "./bot-communication-prompt"
 import { renderBaseSystemPrompt } from "./system-prompt"
+import { withBotTemplate } from "../bots/template-scope"
+import type { BotDefinition } from "../../shared/bots/contracts"
 
 describe("Bot communication role selection", () => {
+  it.each(["standard", "shell-first", "shell-first-relaxed"] as const)(
+    "keeps the workbench browser priority out of Bot turns (%s)",
+    (toolStrategy) => {
+      const options = { toolStrategy, includeCurrentTime: false, includeSubagents: false }
+      const prompt = () => getSystemPrompt("/workspace", "none", options)
+      const workbench = prompt()
+      const heading = "### Browser Operation Priority"
+      expect(workbench).toContain(heading)
+      const expected = workbench.replace(/### Browser Operation Priority[\s\S]*?(?=### File Tools)/, "")
+      expect(getSystemPrompt("/workspace", "none", { ...options, botTaskExecution: true })).toBe(expected)
+      // Group and routine execution may have a Bot scope without a task_execution event.
+      expect(withBotTemplate({ id: "bot" } as BotDefinition, prompt)).toBe(expected)
+      const main = getSystemPrompt("/workspace", "none", { ...options, botCommunication: true })
+      expect(main).not.toContain(heading)
+      expect(main).toContain("Browser operations always belong to the executing task")
+      expect(prompt()).toBe(workbench)
+    }
+  )
   it("keeps the main Bot prefix stable across turns without changing ordinary runtime time policy", () => {
     vi.useFakeTimers()
     try {

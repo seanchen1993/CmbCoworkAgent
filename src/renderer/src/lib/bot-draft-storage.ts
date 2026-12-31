@@ -28,6 +28,10 @@ export function botConversationDraftKey(hostId: string, botId: string, workId?: 
   return BOT_CONVERSATION_DRAFT_PREFIX + JSON.stringify(workId ? [hostId, botId, workId] : [hostId, botId])
 }
 
+export function projectBotDraftId(threadId: string): string {
+  return `project-thread:${threadId}`
+}
+
 export function botThreadDraftKey(threadId: string): string {
   return `${BOT_CONVERSATION_DRAFT_PREFIX}thread:${threadId}`
 }
@@ -178,7 +182,8 @@ export function pruneBotDraftRecords(prefix: string, hostId: string, ids: readon
         const identity = JSON.parse(key.slice(prefix.length))
         ownsWork =
           Array.isArray(identity) &&
-          (identity.length === 3 || identity[2] === "topic") &&
+          (identity.length === 3 || identity[2] === "topic" ||
+            (identity[3] === "topic" && identity[2] === projectBotDraftId(identity[6]))) &&
           identity[0] === hostId &&
           ids.includes(identity[1]) &&
           typeof identity[2] === "string"

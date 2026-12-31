@@ -265,7 +265,7 @@ it("reads one exact sent document in display order, preserving parser anchors bu
     expect(result.file.content.slice(anchor.start, anchor.end)).toBe("【图 1】")
     expect(fixture.groupMessageImageInputs).toHaveBeenCalledWith("g", "msg", "document")
     expect(await invoke("preview-document", work, query)).toEqual(result)
-    expect(fixture.desktopMessagePreviewInputs).toHaveBeenCalledWith("b", "msg", "w", "document")
+    expect(fixture.desktopMessagePreviewInputs).toHaveBeenCalledWith("b", "msg", "w", "document", undefined)
     fixture.desktopMessagePreviewInputs.mockReturnValueOnce(files).mockReturnValueOnce([])
     await expect(invoke("preview-document", work, query)).rejects.toThrow("已变更")
     fixture.stableRead.mockRejectedValueOnce(new Error("private storage path"))
@@ -288,7 +288,7 @@ it("rejects excerpt-only and unbound originals and never reads metadata-only fil
   await expect(invoke("preview-document", scope, { filename, position: 0 })).resolves.toBeNull()
   await expect(invoke("preview-document", scope, { filename: "仅文件信息 · " + filename, position: 1 }))
     .resolves.toEqual({ file: { ...file, filePath: "", fileInfoOnly: true, content: "", truncated: false } })
-  expect(fixture.desktopMessagePreviewInputs).toHaveBeenCalledWith("b", "m", undefined, "document")
+  expect(fixture.desktopMessagePreviewInputs).toHaveBeenCalledWith("b", "m", undefined, "document", undefined)
   expect(fixture.stableOpen).not.toHaveBeenCalled()
 })
 

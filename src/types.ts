@@ -49,12 +49,28 @@ export interface IPCToolCallEvent {
 }
 
 // Raw stream event - forwards LangGraph stream chunks directly
+export interface WorkerToolPhaseEvent {
+  type: "worker_tool_phases"
+  workerThreadId: string
+  workerTurn: number
+  focusToken: string
+  phases: import("./shared/tool-phase").AgentToolBatch | null
+}
+
+export type WorkerFocusEvent = IPCStreamEvent | WorkerToolPhaseEvent
+
 export interface IPCStreamEvent {
   type: "stream"
   mode: "messages" | "values"
   data: unknown
   workerTurn?: number
+  /** Replace the failed segment of this worker's live view with its committed snapshot. */
+  resetWorkerDraft?: { workerThreadId: string; keepThroughId?: string; continuationId?: string }
   valuesSnapshotKind?: "full" | "append" | "tail"
+  /** Main owns the decision to retain or retract this stream's open draft. */
+  protectDraft?: boolean
+  /** Desktop Multi registers children on actual chain start, never from a proposal. */
+  deferSubagents?: boolean
 }
 
 export interface IPCDoneEvent {

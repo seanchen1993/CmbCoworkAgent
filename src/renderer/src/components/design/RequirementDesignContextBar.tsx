@@ -31,6 +31,7 @@ export function RequirementDesignContextBar({
   canvas,
   artifactPath,
   artifactMetadata,
+  onFlushDesign,
   disabledReason,
   onEntryChange,
   onOpenSession,
@@ -43,6 +44,7 @@ export function RequirementDesignContextBar({
   canvas?: boolean
   artifactPath?: string | null
   artifactMetadata?: Record<string, unknown> | null
+  onFlushDesign?: () => Promise<void>
   disabledReason?: string
   onEntryChange: (entry: ActiveRequirementDesignEntry) => void
   onOpenSession: (sessionId: string) => void
@@ -105,7 +107,7 @@ export function RequirementDesignContextBar({
             filePath: designEntry.requirementFilePath
           }
         ]
-    return files.map((file, index) => (
+    return files.filter(file => file.filePath).map((file, index) => (
       <span key={file.filePath} className="inline-flex items-center">
         {previewButton(
           file.filePath,
@@ -124,34 +126,60 @@ export function RequirementDesignContextBar({
     try {
       if (!canvas && !html.trim()) throw new Error("请先生成设计内容")
       if (!htmlId) throw new Error("设计会话尚未就绪")
+      const client = getDesignSessionClient()
+      const snapshot = client.get(htmlId)
+      const sessionWorkspacePath = snapshot?.workspacePath
+      if (!snapshot || !sessionWorkspacePath) throw new Error("请先选择设计工作目录")
+      const assertWorkspace = () => {
+        if (client.get(htmlId)?.workspaceRevision !== snapshot.workspaceRevision)
+          throw new Error("设计工作目录已切换，请重试保存")
+      }
+      if (entry.preserveDesignWorkspace) {
+        if (!entry.designPageKey || !entry.workspacePath) throw new Error("需求设计关联无效")
+        await onFlushDesign?.()
+        const status = await window.api.requirements.getDesignSourceStatus({ reqId: entry.requirementId })
+        if (!status.success || !status.manifestHash) throw new Error(!status.success ? status.error : "需求文档尚未生成")
+        const workspace = entry.workspacePath.replace(/\\/g, "/").replace(/\/+$/, "")
+        const file = entry.requirementFilePath.replace(/\\/g, "/")
+        const synced = await window.api.requirements.updateFunctionHtml({
+          reqId: entry.requirementId,
+          workspacePath: entry.workspacePath,
+          requirementFilePath: file.startsWith(`${workspace}/`) ? file.slice(workspace.length + 1) : file,
+          designPageKey: entry.designPageKey,
+          expectedManifestHash: status.manifestHash
+        })
+        if (synced.code === "STALE_MANIFEST") throw new Error("需求文档已更新，请重新同步")
+        if (!synced.success) throw new Error(synced.error || "同步需求数据失败")
+        await onEntryChange({ ...entry, designWorkspacePath: sessionWorkspacePath, htmlFile: synced.htmlFile, bindingReady: true })
+        showToast("设计页面已同步到需求")
+        return
+      }
 
       const artifactId = `${htmlId}_design-main`
-      const client = getDesignSessionClient()
-      const artifactWorkspace = (canvas
-        ? client.get(htmlId)?.workspacePath
-        : isRemote
-        ? client.get(htmlId)?.workspacePath || entry.workspacePath
-        : entry.workspacePath) ?? undefined
-      if (canvas && !artifactWorkspace) throw new Error("画布工作区不可用")
+      const artifactWorkspace = sessionWorkspacePath
+      const workspaceGuard = { sessionId: htmlId, expectedWorkspaceRevision: snapshot.workspaceRevision ?? 0 }
       let result = !canvas && artifactPath
         ? await window.api.design.saveArtifactFile(
             artifactPath,
             html,
             artifactWorkspace,
-            artifactMetadata ?? undefined
+            artifactMetadata ?? undefined,
+            workspaceGuard
           )
         : !canvas ? await window.api.design.saveArtifact(
             artifactId,
             html,
             artifactWorkspace,
-            artifactMetadata ?? undefined
+            artifactMetadata ?? undefined,
+            workspaceGuard
           ) : null
       if (result && !result.success && artifactPath) {
         result = await window.api.design.saveArtifact(
           artifactId,
           html,
           artifactWorkspace,
-          artifactMetadata ?? undefined
+          artifactMetadata ?? undefined,
+          workspaceGuard
         )
       }
       const htmlFile = canvas
@@ -159,11 +187,12 @@ export function RequirementDesignContextBar({
         : result?.filePath?.trim()
       if (!htmlFile || (!canvas && !result?.success)) throw new Error(result?.error || "保存设计文件失败")
 
+      assertWorkspace()
       if (!canvas) {
         await window.api.design.storeHtml(artifactId, html)
         await client.patch(htmlId, { artifactPath: htmlFile })
       }
-      const sessionWorkspacePath = client.get(htmlId)?.workspacePath || undefined
+      assertWorkspace()
       if (entry.source !== "space" && !isRemote) {
         const requirementFilePaths = getRequirementDesignFilePaths(entry)
         const synced = await window.api.requirements.updateFunctionHtml({
@@ -177,9 +206,9 @@ export function RequirementDesignContextBar({
         })
         if (!synced.success) throw new Error(synced.error || "同步需求数据失败")
       }
-      onEntryChange({
+      await onEntryChange({
         ...entry,
-        workspacePath: sessionWorkspacePath ?? entry.workspacePath,
+        designWorkspacePath: sessionWorkspacePath,
         htmlId,
         htmlFile,
         bindingReady: true
@@ -227,7 +256,7 @@ export function RequirementDesignContextBar({
               <FileText className="size-3" />
             </a>
           )}
-          {!isRemote &&
+          {!isRemote && (isFullPrd ? entry.requirementFilePath : entry.requirementOverviewFilePath) &&
             previewButton(
               isFullPrd ? entry.requirementFilePath : entry.requirementOverviewFilePath,
               isFullPrd ? "完整 PRD" : "需求文件"
@@ -281,7 +310,7 @@ export function RequirementDesignContextBar({
         <button
           type="button"
           onClick={() => sessionListRef.current?.scrollBy({ left: -260, behavior: "smooth" })}
-          className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-white hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 dark:hover:bg-background-interactive"
+          className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background-elevated hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 dark:hover:bg-background-interactive"
           aria-label="查看前面的设计会话"
         >
           <ChevronLeft className="size-3.5" />
@@ -306,7 +335,7 @@ export function RequirementDesignContextBar({
             return (
               <div
                 key={designEntry.htmlId}
-                className={`flex h-8 max-w-80 shrink-0 items-center rounded-md border bg-white transition-colors dark:bg-background-elevated ${
+                className={`flex h-8 max-w-80 shrink-0 items-center rounded-md border bg-background-elevated transition-colors dark:bg-background-elevated ${
                   active ? "border-primary/60 ring-1 ring-primary/20" : "border-slate-200 hover:border-primary/40 dark:border-border"
                 }`}
               >
@@ -352,7 +381,7 @@ export function RequirementDesignContextBar({
         <button
           type="button"
           onClick={() => sessionListRef.current?.scrollBy({ left: 260, behavior: "smooth" })}
-          className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-white hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 dark:hover:bg-background-interactive"
+          className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background-elevated hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 dark:hover:bg-background-interactive"
           aria-label="查看更多设计会话"
         >
           <ChevronRight className="size-3.5" />
@@ -360,7 +389,7 @@ export function RequirementDesignContextBar({
       </div>
 
       <div className="ml-3 flex shrink-0 items-center gap-2 border-l border-slate-200 pl-3 dark:border-border">
-        <TooltipProvider delayDuration={200}>
+        {!entry.noSyncToRequirement && <TooltipProvider delayDuration={200}>
           <Tooltip>
             <TooltipTrigger asChild>
               <span
@@ -388,11 +417,11 @@ export function RequirementDesignContextBar({
               <TooltipContent side="bottom">{effectiveDisabledReason}</TooltipContent>
             ) : null}
           </Tooltip>
-        </TooltipProvider>
+        </TooltipProvider>}
         <button
           type="button"
           onClick={() => returnToRequirementConversation(entry.requirementId)}
-          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-[11px] font-medium text-foreground transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 dark:border-border dark:bg-background-elevated dark:hover:bg-background-interactive"
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-slate-200 bg-background-elevated px-3 text-[11px] font-medium text-foreground transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 dark:border-border dark:bg-background-elevated dark:hover:bg-background-interactive"
         >
           <ArrowLeft className="size-3" />
           {isRemote ? "返回需求列表" : "返回需求"}

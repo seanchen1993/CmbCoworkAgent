@@ -9,6 +9,7 @@ import { parseSchedule } from "../../shared/bots/validation"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { LocalBotHost, type BotRunPort } from "./host"
 import { BotStore } from "./store"
+import { botConnectorIds } from "./connector-policy"
 import { createBotCollaborationTools, createBotScheduleTools } from "./tools"
 
 const cleanups: Array<() => Promise<void>> = []
@@ -81,11 +82,133 @@ const interval: BotScheduleInput = {
 }
 const DAY = 24 * 60 * 60 * 1000
 
+it("fires a project panel routine in the same project work after restart without a main-thread or group send", async () => {
+  const workspace = { kind: "project" as const, path: "/workspace/alpha", projectId: "alpha", projectName: "Alpha" }
+  const f = fixture({
+    workspaces: { resolve: async () => workspace, projects: async () => ({ items: [], nextCursor: null }) }
+  })
+  const botId = f.bot.id
+  f.store.setProjectConfig("alpha", botId)
+  const project = f.store.ensureProjectMainThread("alpha", () => {})
+  const schedule = await f.host.saveProjectSchedule(botId, interval,
+    { operationId: "routine-from-panel", projectMainThreadId: project.mainThreadId! })
+  await f.host.stop()
+  const { store } = f.reopen()
+  const work = store.getWork(botId, schedule.workId!)
+  expect(work).toMatchObject({ workspace, parentThreadId: project.mainThreadId, spaceId: project.spaceId })
+  expect(work.syncToGroup).toBeFalsy()
+  const [current] = store.schedules()
+  store.fireSchedule(current, "2030-01-01T00:20:00Z")
+  expect(f.triggers()).toMatchObject([{ workId: work.id, threadId: work.threadId, spaceId: project.spaceId }])
+  expect(f.triggers()[0].mockSource).toBeUndefined()
+})
+
+it.each([false, true])("pins a new project routine to its own workspace without an explicit directory (skill=%s)", async skill => {
+  const workspace = { kind: "project" as const, path: "/workspace/alpha", projectId: "alpha", projectName: "Alpha" }
+  const f = fixture({
+    workspaces: { resolve: async () => workspace, projects: async () => ({ items: [], nextCursor: null }) },
+    acquire: () => ({ release: vi.fn(), execute: signal => new Promise(resolve => {
+      signal.addEventListener("abort", () => resolve({ state: "completed" }), { once: true })
+    }) })
+  })
+  const botId = f.bot.id
+  f.store.setProjectConfig("alpha", botId)
+  const project = f.store.ensureProjectMainThread("alpha", () => {})
+  const explicitSkill = skill ? { name: "review", path: "/skills/review/SKILL.md" } : undefined
+  const request = f.store.enqueue({ botId, requestId: "routine", message: "Report regularly", explicitSkill },
+    { kind: "user" }, undefined, project.mainThreadId!)
+  f.host.resume()
+  await vi.waitFor(() => expect(f.store.getTask(request.id).state).toBe("running"))
+  f.store.recordPreparedInput(request.id, request.message)
+  let schedule: BotSchedule
+  if (skill) {
+    schedule = await f.host.saveSelectedSkillSchedule({ taskId: request.id, callId: "selected", key: "selected" }, interval)
+    expect(schedule.explicitSkill).toEqual(explicitSkill)
+  } else {
+    const [tool] = createBotScheduleTools(f.bot, request, () => f.host, new AbortController().signal)
+    const receipt = await tool.invoke({ type: "tool_call", name: tool.name, id: "new-routine",
+      args: { action: "save", requestKey: "new-routine", ...interval } })
+    expect(receipt.status, String(receipt.content)).not.toBe("error")
+    schedule = JSON.parse(String(receipt.content))
+  }
+  expect(f.host.getWork(botId, schedule.workId!)).toMatchObject({ workspace, spaceId: project.spaceId,
+    parentThreadId: project.mainThreadId, audienceKey: `space:${project.spaceId}` })
+})
+
+it("edits and delivers project reminders and observations only in the original project thread", async () => {
+  const delivered: string[] = []
+  const f = fixture({
+    scheduleObservationPublication: {
+      persist: (_bot, publication) => { delivered.push(publication.threadId) },
+      announce: vi.fn(async () => undefined)
+    },
+    acquire: (_bot, task) => !task.workId && task.origin.kind === "user" ? {
+      release: vi.fn(),
+      execute: signal => new Promise(resolve => {
+        signal.addEventListener("abort", () => resolve({ state: "completed" }), { once: true })
+      })
+    } : null
+  })
+  const botId = f.bot.id
+  f.store.setProjectConfig("alpha", botId)
+  const project = f.store.ensureProjectMainThread("alpha", () => {})
+  const request = f.store.enqueue({ botId, requestId: "project-schedule", message: "安排提醒和检查" },
+    { kind: "user" }, undefined, project.mainThreadId!)
+  f.host.resume()
+  await vi.waitFor(() => expect(f.store.getTask(request.id).state).toBe("running"))
+  f.store.recordPreparedInput(request.id, request.message)
+  const source = { taskId: request.id, callId: "dispatch", key: "dispatch" }
+  const { work } = f.store.createWork({ botId, operationId: "dispatch", title: "项目工作", goal: "准备资料" }, source)
+  const [tool] = createBotScheduleTools(f.bot, request, () => f.host, new AbortController().signal)
+  const save = async (id: string, fields: object) => {
+    const result = await tool.invoke({ type: "tool_call", name: tool.name, id,
+      args: { action: "save", requestKey: id, ...interval, ...fields } })
+    expect(result.status, String(result.content)).not.toBe("error")
+    return JSON.parse(String(result.content)) as BotSchedule
+  }
+  const reminder = await save("remind", { kind: "fixed_reminder" })
+  const monitor = await save("observe", { workMonitor: { workId: work.id, mode: "report" } })
+  expect(reminder).toMatchObject({ audienceKey: `space:${project.spaceId}`, fixedReminder: {} })
+  expect(monitor).toMatchObject({ audienceKey: reminder.audienceKey, workMonitor: { workId: work.id } })
+  expect(f.store.desktopOperationReceipts(request.id, { kind: "schedule_save" }).items).toHaveLength(2)
+  expect(() => f.host.saveSchedule(botId, interval, { id: monitor.id, version: monitor.version,
+    workMonitor: { workId: f.work.id, mode: "report" } })).toThrow("当前会话")
+  const edited = f.host.saveSchedule(botId, { ...interval, name: "项目内提醒" }, reminder)
+  expect(edited.audienceKey).toBe(reminder.audienceKey)
+  f.advance(600_001)
+  f.host.resume()
+  await vi.waitFor(() => expect(delivered).toEqual([project.mainThreadId, project.mainThreadId]))
+  const current = f.host.snapshot().schedules.find(item => item.id === edited.id)!
+  f.host.removeSchedule(current.id, current.version)
+  expect(f.store.schedules().map(item => item.id)).toEqual([monitor.id])
+})
+
+it("pauses a desktop reminder if the same Bot is unbound and then rebound to the project", () => {
+  const f = fixture(), botId = f.bot.id
+  f.store.setProjectConfig("alpha", botId)
+  const { mainThreadId } = f.store.ensureProjectMainThread("alpha", () => {})
+  const request = f.store.enqueue({ botId, requestId: "old-request", message: "稍后提醒我" },
+    { kind: "user" }, undefined, mainThreadId!)
+  f.store.transition(request.id, "running")
+  const reminder = f.store.saveSchedule(botId, interval, "2030-01-01T00:10:00Z", undefined, undefined, undefined, {
+    input: { kind: "fixed_reminder" }, source: { taskId: request.id, callId: "remind", key: "remind" }
+  })
+  f.store.settle(request.id, "completed", null)
+  f.store.setProjectConfig("alpha", null)
+  f.store.setProjectConfig("alpha", botId)
+  expect(f.store.ensureProjectMainThread("alpha", () => {}).mainThreadId).toBe(mainThreadId)
+  f.advance(600_001)
+  f.store.fireSchedule(reminder, "2030-01-01T00:20:00Z")
+  expect(f.store.schedules()).toMatchObject([{ id: reminder.id, enabled: false, nextRunAt: null }])
+  expect(f.triggers()).toEqual([])
+  expect(f.store.pendingScheduledWorkPublications()).toEqual([])
+})
+
 it.each(["private", "group"])("saves a user-delegated %s routine once and rejects automatic re-delegation", async surface => {
   const f = fixture({ acquire: (_bot, task) => task.origin.kind === "bot" && task.origin.requestedRoutine
     ? { release() {}, execute: async () => { throw new Error("a fixed creation request needs no model call") } }
     : null })
-  const b = f.store.create({ name: "B", instructions: "", color: "#123456", modelRef: null })
+  const b = f.store.create({ name: "B", instructions: "", color: "#123456", modelRef: null, allowedConnectorIds: ["reports", "private"] })
   const userQuote = "请让 B 每十分钟检查报告"
   const scheduledMessage = "请让 Owner 每十分钟检查报告"
   const group = surface === "group" ? f.store.saveGroup({ name: "Ops", memberIds: [f.bot.id, b.id] }) : undefined
@@ -114,6 +237,9 @@ it.each(["private", "group"])("saves a user-delegated %s routine once and reject
   f.store.fireSchedule(routine, "2030-01-01T00:20:00Z")
   const [tick] = f.triggers()
   expect(tick).toMatchObject({ botId: b.id, message: scheduledMessage, origin: { kind: "schedule" } })
+  expect(botConnectorIds(f.store, tick)).toEqual([])
+  f.store.update({ ...f.bot, expectedVersion: f.bot.version, allowedConnectorIds: ["reports"] })
+  expect(botConnectorIds(f.store, tick)).toEqual(["reports"])
   if (group) expect(tick.threadId).toBe(`group-${group.id}-${b.id}`)
   f.store.transition(tick.id, "running")
   expect(JSON.parse(await delegate(tick.id, f.bot.id, scheduledMessage))).toMatchObject({ ok: false, error: expect.stringContaining("用户直接") })
@@ -2245,7 +2371,7 @@ describe("read-only scheduled work observations", () => {
     const waiting = f.store.changeWork(f.bot.id, f.work.id, f.store.getWork(f.bot.id, f.work.id).version,
       source.callId, "continue", source)
     expect(waiting).toMatchObject({ executionState: "interrupted", resultReviewState: "waiting" })
-    expect.soft(resolveBotWorkStatus(waiting).label).toBe("已阻塞 · 排队中")
+    expect.soft(resolveBotWorkStatus(waiting).label).toBe("已阻塞 · 等待核查")
     f.store.settle(user.id, "completed", null)
     f.store.flushReplies()
     const resumed = f.store.nextQueued([])!
@@ -2255,7 +2381,7 @@ describe("read-only scheduled work observations", () => {
     f.store.transition(resumed.id, "running")
     const checking = f.store.getWork(f.bot.id, f.work.id)
     expect(checking).toMatchObject({ executionState: "interrupted", resultReviewState: "checking" })
-    expect.soft(resolveBotWorkStatus(checking).label).toBe("已阻塞 · 正在执行")
+    expect.soft(resolveBotWorkStatus(checking).label).toBe("已阻塞 · 核查中")
     expect(f.store.getWorkResultReview(resumed.id)?.outcome.state).toBe("interrupted")
     const summary = kind === "ready" ? "The saved report checks out" : "The saved report is missing its final page"
     expect(f.store.commitWorkResultReview(resumed.id,

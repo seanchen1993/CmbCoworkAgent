@@ -10,22 +10,18 @@ import type {
   BotWorkFeatureSnapshot,
   BotWorkQuestion
 } from "../../../../shared/bots/work"
-import type { ManagedRunModelSelection } from "../../../../shared/managed-run-model"
+import { botWorkTitle } from "../../../../shared/message-title"
 import type { UserInputResponse } from "@/types"
 import { boardStatusTargets, hasUnfinishedBoardExecution, isAgedChatWork } from "./board-format"
 
 export interface BoardPreferences {
   search: string
-  hideChatOrigin: boolean
   selectedWorkId: string | null
-  showClosedColumns?: boolean
 }
 
 export const EMPTY_BOARD_PREFERENCES: BoardPreferences = {
   search: "",
-  hideChatOrigin: false,
-  selectedWorkId: null,
-  showClosedColumns: false
+  selectedWorkId: null
 }
 
 export function boardCreationState(projectId: string | undefined, config: BotProjectConfig | null | undefined, deleted = false) {
@@ -35,11 +31,10 @@ export function boardCreationState(projectId: string | undefined, config: BotPro
   return config ? "ready" : "bind"
 }
 
-export function splitBoardColumn(items: BotBoardWorkSummary[], hideChatOrigin: boolean, now = Date.now()) {
+export function splitBoardColumn(items: BotBoardWorkSummary[], now = Date.now()) {
   const visible: BotBoardWorkSummary[] = []
   const aged: BotBoardWorkSummary[] = []
   for (const work of items) {
-    if (hideChatOrigin && work.taskOriginKind === "chat") continue
     if (work.boardStatus === "in_progress" && work.pendingApprovalRequestId == null && work.nextWakeupAt == null &&
         !hasUnfinishedBoardExecution(work) && isAgedChatWork(work, now)) aged.push(work)
     else visible.push(work)
@@ -62,10 +57,11 @@ export async function completeAgedBoardWorks(board: Pick<BotBoardClient, "batchC
 }
 
 export function taskDraftFields(title: string, goal: string, botId: string, projectId?: string) {
-  if (!title.trim()) return { error: "请填写任务标题。" } as const
   if (!goal.trim()) return { error: "请填写任务要求。" } as const
   if (!projectId && !botId) return { error: "请选择负责 Bot。" } as const
-  return { input: { title: title.trim(), goal: goal.trim(), ...(projectId ? { projectId } : { botId }) } } as const
+  return { input: {
+    title: title.trim() || botWorkTitle(goal), goal: goal.trim(), ...(projectId ? { projectId } : { botId })
+  } } as const
 }
 
 export type OpenWorkThread = (work: BotBoardWorkItem, target?: "execution" | "parent") => void
@@ -105,12 +101,6 @@ export const FEATURE_SESSION_PHASE_LABELS: Record<BotFeatureSession["phase"], st
   unknown: "状态暂不可用"
 }
 
-export const FEATURE_MODEL_OPTIONS: ReadonlyArray<{ value: ManagedRunModelSelection; label: string }> = [
-  { value: "default", label: "默认模型" },
-  { value: "ultra", label: "Pro 模型" },
-  { value: "idle-ultra", label: "闲时模型" }
-]
-
 const PRIORITY_FEATURE_SESSION_PHASES = new Set<BotFeatureSession["phase"]>([
   "running",
   "question",
@@ -140,38 +130,20 @@ export function mergeFeatureSnapshot(
   }
 }
 
-export function resolveDefaultFeatureTargetThreadId(
-  snapshot: Pick<BotWorkFeatureSnapshot, "managedRun" | "sessions"> | null | undefined
-): string {
-  const managed = snapshot?.managedRun
-  if (managed?.status === "running" && managed.currentThreadId) {
-    return managed.currentThreadId
-  }
-  const sessions = (snapshot?.sessions ?? []).filter(session => session.phase !== "unavailable")
-  if (!sessions.length) return NEW_FEATURE_SESSION_TARGET
-  const priority = sessions.find(session => PRIORITY_FEATURE_SESSION_PHASES.has(session.phase))
-  return priority?.threadId ?? sessions[0].threadId
-}
-
-export function resolveEffectiveFeatureTarget(
+export function resolveFeatureTarget(
   snapshot: Pick<BotWorkFeatureSnapshot, "managedRun" | "sessions"> | null | undefined,
   selectedThreadId?: string | null
-): { targetThreadId: string; locked: boolean } {
+): string | undefined {
   const managed = snapshot?.managedRun
-  if (managed?.status === "running") {
-    return {
-      targetThreadId: managed.currentThreadId ?? resolveDefaultFeatureTargetThreadId(snapshot),
-      locked: true
-    }
-  }
-  if (selectedThreadId === NEW_FEATURE_SESSION_TARGET) {
-    return { targetThreadId: NEW_FEATURE_SESSION_TARGET, locked: false }
-  }
-  const sessions = (snapshot?.sessions ?? []).filter(session => session.phase !== "unavailable")
-  if (selectedThreadId && sessions.some(session => session.threadId === selectedThreadId)) {
-    return { targetThreadId: selectedThreadId, locked: false }
-  }
-  return { targetThreadId: resolveDefaultFeatureTargetThreadId(snapshot), locked: false }
+  if (managed?.status === "running") return managed.currentThreadId
+  if (!snapshot?.sessions) return undefined
+  if (selectedThreadId === NEW_FEATURE_SESSION_TARGET) return selectedThreadId
+  const sessions = snapshot.sessions.filter(session => session.phase !== "unavailable")
+  if (selectedThreadId) return sessions.find(session => session.threadId === selectedThreadId)?.threadId
+  if (!sessions.length) return NEW_FEATURE_SESSION_TARGET
+  if (sessions.length === 1) return sessions[0].threadId
+  const running = sessions.filter(session => session.phase === "running")
+  return running.length === 1 ? running[0].threadId : undefined
 }
 
 export function resolveFeatureOpenThreadId(
@@ -186,6 +158,16 @@ export function resolveFeatureOpenThreadId(
   if (sessions[0]) return sessions[0].threadId
   if (managed?.currentThreadId) return managed.currentThreadId
   return snapshot.attentions?.find(attention => Boolean(attention.threadId))?.threadId
+}
+
+/** A saved selection or old chat link can outlive the board it was opened from. */
+export async function readBoardWork(
+  board: Pick<BotBoardClient, "get">, workId: string, projectId?: string, botId?: string
+): Promise<BotBoardWorkItem> {
+  const work = await board.get(workId)
+  if (work.id !== workId || (projectId !== undefined && work.projectId !== projectId) ||
+      (botId !== undefined && work.botId !== botId)) throw new Error("当前项目中找不到该任务。")
+  return work
 }
 
 export async function readBoardQuestion(

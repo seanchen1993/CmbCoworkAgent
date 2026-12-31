@@ -959,9 +959,8 @@ Use this tool to run commands, scripts, tests, builds, and other shell operation
     "post-FS strip middleware is keyed on the access policy"
   )
   assert(
-    RUNTIME_SRC.includes(
-      '...(mainFilesystemEnabled ? [createFsMiddleware("\\n", mainToolStrategy)] : []),\n      ...postFsToolDocStripMiddleware,'
-    ),
+    /const mainFiles = mainFilesystemEnabled\s*\? createFsMiddleware\("\\n", mainToolStrategy, mainFilesystemToolDescriptions\)\s*: undefined/.test(RUNTIME_SRC) &&
+      /\.\.\.\(mainFiles \? \[mainFiles\] : \[\]\),\s*\.\.\.postFsToolDocStripMiddleware,/.test(RUNTIME_SRC),
     "post-FS strip runs immediately after the deepagents fs middleware"
   )
 }

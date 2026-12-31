@@ -20,6 +20,7 @@ vi.mock("../components/bots/BotAvatar", () => ({ BotAvatar: () => null }))
 import { BotGroupEditor } from "../components/bots/BotGroupEditor"
 import { BotImGroupConnection } from "../components/bots/BotImGroupConnection"
 import { ImGroupComposer } from "../components/bots/ImGroupComposer"
+import { BotContextBanner } from "../components/bots/BotContextBanner"
 import { configurablePublicationMode } from "./bot-group-publication"
 
 afterEach(() => vi.unstubAllGlobals())
@@ -69,6 +70,17 @@ const room: BotImConversation = {
   activity: { kind: "im", id: "payments", version: 1, updatedAt: 1, unread: false, preview: "" }
 }
 const bot = { id: "xiaor", name: "小 R" } as BotDefinition
+
+it("keeps the discussion header clear while retaining sync and legacy sharing notices", () => {
+  const banner = (mode: "connect_current" | "reuse_bot_thread", sync = false) =>
+    renderToStaticMarkup(createElement(BotContextBanner, {
+      bot: { ...bot, threadContext: { threadId: "main", revision: 1, groupLabel: room.title, mode } }, sync
+    }))
+  expect(banner("connect_current")).toBe("")
+  expect(banner("connect_current", true)).toContain("当前交流同步到「支付群」")
+  expect(banner("reuse_bot_thread")).toContain("主对话与「支付群」共享")
+})
+
 const connection = (group: BotImConversation) => renderToStaticMarkup(createElement(BotImGroupConnection, {
   bot, group, status: { connected: true, available: true }, binding: null, busy: false,
   refreshing: false, waitingReceipt: false, onRefresh: vi.fn(), onDisconnect: vi.fn(),
@@ -90,24 +102,30 @@ it("uses the saved group mode outside settings only when the current binding sup
 
 it("defaults existing groups to key updates and shows which messages the Bot can reference", () => {
   const html = connection(room)
-  expect(html).toContain("<legend>App 里的哪些消息会发到本群？</legend>")
+  expect(html).toContain("<legend>哪些内容同步到招乎群？</legend>")
   expect(html.match(/type="radio"/g)).toHaveLength(3)
+  expect(html).toContain("同步工作交流")
   expect(html).toMatch(/checked=""[^>]*\/><span><strong>关键更新/)
-  expect(html).toContain("群里交办的事，Bot 只报重点")
-  expect(html).toContain("你来决定哪些进展发到群里")
-  expect(html).toContain("需要确认时 Bot 会来问，有了结果也会告诉大家")
-  expect(html).toContain("原话不会自动发群")
+  expect(html).toContain("同步群内交办的任务结果和交付文件")
+  expect(html).toContain("手动分享进展，群内任务仍自动汇报结果")
+  expect(html).not.toContain("@ 成员不会改变同步方式")
+  expect(html).not.toContain("请 Bot 代为 @")
+  expect(html).toContain("开启同步前的聊天记录不会补发")
   expect(html).toContain("可能提到你们在 App 聊过的事")
-  expect(connection({ ...room, spaceProjectId: "board" })).not.toContain("App 里的哪些消息会发到本群？")
+  expect(connection({ ...room, spaceProjectId: "board" })).not.toContain("哪些内容同步到招乎群？")
 })
 
 it("describes what group members receive when syncing, without implying access to a separate Bot chat", () => {
   const synced = connection({ ...room, publicationMode: "sync_conversation" })
-  expect(synced).toContain("除了关键更新，群里还能看到你在 App 里直接发给「小 R」的消息和 Bot 的回复")
+  expect(synced.match(/type="radio"/g)).toHaveLength(3)
+  expect(synced).toMatch(/checked=""[^>]*\/><span><strong>同步工作交流/)
   expect(synced).toContain("开启同步前的聊天记录不会补发")
   expect(synced).not.toContain("原话不会自动发群")
   const separate = connection({ ...room, contextMode: "independent", publicationMode: "sync_conversation" })
-  expect(separate).toContain("你在本群的 App 对话里发的消息和 Bot 的回复")
+  expect(separate.match(/type="radio"/g)).toHaveLength(3)
+  expect(separate).toContain("自动同步任务结果、交付文件和协作请求")
+  expect(separate).toContain("同步日常对话、任务进展和附件")
+  expect(separate).toContain("由你选择发群内容，群内交办仍会回复")
   expect(separate).not.toContain("直接发给「小 R」")
   expect(separate).not.toContain("可能提到你们在 App 聊过的事")
 })
@@ -123,8 +141,30 @@ it.each([
   }))
   expect(html).toContain(`placeholder="${label}"`)
   expect(html.includes('aria-label="发群方式"')).toBe(intent !== "group")
+  if (intent === "app") expect(html).toContain('title="关键更新 · 支付群"')
   expect(html).toContain('aria-label="添加文件"')
   expect(html).not.toContain("<select")
+})
+
+it.each(["key_updates", "manual", "sync_conversation"] as const)(
+  "shows the same in-composer menu for project posts (%s) when channel controls are available", publicationMode => {
+    const conversation = { ...room, spaceProjectId: "project", publicationMode }
+    const renderComposer = (hasChannels: boolean) => renderToStaticMarkup(createElement(ImGroupComposer, {
+      client: { hostId: "local", im: { setPublicationMode: vi.fn() } } as unknown as BotClient,
+      conversation, intent: publicationMode === "sync_conversation" ? "group" : "app",
+      channelHint: hasChannels ? { label: "同步至支付群" } : undefined
+    }))
+    expect(renderComposer(true)).toContain('aria-label="发群方式"')
+    expect(renderComposer(false)).not.toContain('aria-label="发群方式"')
+  }
+)
+
+it("keeps the audience visible without a channel management shortcut when settings are unavailable", () => {
+  const html = renderToStaticMarkup(createElement(ImGroupComposer, {
+    client: { hostId: "local" } as BotClient, conversation: room, intent: "app", channelHint: { label: "仅本人" }
+  }))
+  expect(html).toContain("仅本人")
+  expect(html).not.toMatch(/查看消息渠道|aria-haspopup="dialog"|aria-label="发群方式"/)
 })
 
 it("lets users draft offline with one cue in the empty group composer", () => {

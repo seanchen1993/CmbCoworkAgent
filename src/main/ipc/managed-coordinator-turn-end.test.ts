@@ -14,6 +14,65 @@ const file = ts.createSourceFile(
   true,
   ts.ScriptKind.TS
 )
+
+// Exercise the actual controller registrations in invoke, resume and interrupt.
+const continuation = file.statements.find(
+  (node) => ts.isFunctionDeclaration(node) && node.name?.text === "registerManagedContinuation"
+)
+const registrations = [...file.text.matchAll(
+  /activeRuns\.set\(threadId, nextAbortController\)([\s\S]*?)streamChannelByRunController\.set/g
+)]
+if (!continuation || registrations.length !== 3) throw new Error("Missing controller registration")
+const [invoke, resume, interrupt] = registrations.map(([, code]) => {
+  const compiled = ts.transpileModule(continuation.getText(file) + "\n" + code, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText
+  return (state: object, source: string, activeRunId: string | undefined) => {
+    const nextAbortController = new AbortController()
+    const managedRunByController = new WeakMap<AbortController, string>()
+    const suppressAfterStop = vi.fn()
+    const scope = {
+      threadId: "thread", nextTurnState: state, nextAbortController, managedRunByController,
+      metadata: { runId: "run" }, latestMetadata: { runId: "run" }, initialInvokeMetadata: { runId: "old" },
+      readHarnessFeatureMetadata: (metadata: unknown) => metadata,
+      isActiveManagedRunSession: (id: string, runId: string) => id === "thread" && runId === activeRunId,
+      managedExecution: source === "managed",
+      isTrustedCoordinatorNotificationInvoke: source === "coordinator",
+      isWorkflowNotificationInvoke: source === "workflow",
+      isBotInternalTurnInvoke: false,
+      pendingNotificationScheduler: { suppressAfterStop }
+    }
+    new Function(...Object.keys(scope), compiled)(...Object.values(scope))
+    return { runId: managedRunByController.get(nextAbortController), suppressAfterStop }
+  }
+})
+
+describe("managed turn ownership", () => {
+  it.each(["coordinator", "workflow"])("only attributes a current %s summary", (source) => {
+    const summary = invoke({}, source, "run")
+    expect(summary.runId).toBe("run")
+    expect(summary.suppressAfterStop).not.toHaveBeenCalled()
+    expect(invoke({}, source, undefined).runId).toBeUndefined()
+    expect(invoke({}, source, "other").runId).toBeUndefined()
+  })
+
+  it.each([["resume", resume], ["interrupt", interrupt]] as const)(
+    "preserves the original turn across %s and rechecks the active run",
+    (_, restore) => {
+      const state = {}
+      expect(invoke(state, "managed", undefined).runId).toBe("run")
+      const restored = restore(state, "", "run")
+      expect(restored.runId).toBe("run")
+      expect(restored.suppressAfterStop).toHaveBeenCalledWith("thread", false)
+      expect(restore(state, "", undefined).runId).toBeUndefined()
+      expect(restore({ managedRunId: "old" }, "", "run").runId).toBeUndefined()
+      expect(restore({}, "", "run").runId).toBe("run")
+      expect(invoke(state, "manual", "run").runId).toBeUndefined()
+      expect(restore(state, "", "run").runId).toBeUndefined()
+    }
+  )
+})
+
 const terminalFactory = file.statements.find(
   (node): node is ts.FunctionDeclaration =>
     ts.isFunctionDeclaration(node) && node.name?.text === "createAutoModeTerminal"

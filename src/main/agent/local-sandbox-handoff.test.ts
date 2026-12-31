@@ -5,6 +5,8 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { AsyncRWLock } from "./async-lock"
+import { runAdmittedTool, waitForToolApproval } from "./tool-admission"
 import { ApprovalStore } from "./approval-store"
 import { FailureFuseHaltError } from "./failure-fuse"
 import { LocalSandbox } from "./local-sandbox"
@@ -57,10 +59,12 @@ describe("LocalSandbox execute handoff", () => {
       [
         'const fs = require("node:fs")',
         'fs.appendFileSync("launches", process.pid + "\\n")',
+        'fs.writeFileSync("generated.txt", "building")',
         'console.log("phase-before")',
         "const keepAlive = setInterval(() => {",
         '  if (!fs.existsSync("release")) return',
         "  clearInterval(keepAlive)",
+        '  fs.writeFileSync("generated.txt", "finished")',
         '  console.log("phase-after", process.pid)',
         "}, 25)",
         ""
@@ -78,6 +82,7 @@ describe("LocalSandbox execute handoff", () => {
     if (command.status !== "background") throw new Error(command.result.output)
     const { taskId } = command
     expect(command.output).toContain(taskId)
+    expect(command.output).toContain("before relying on generated files")
     expect(LocalSandbox.hasActiveBackgroundTasks(sandbox.runId)).toBe(true)
     expect(sandbox.getTaskOutput(taskId)).toBeNull()
     expect(sandbox.getTaskOutput(taskId, ownerId)).toMatchObject({ completed: false })
@@ -96,16 +101,11 @@ describe("LocalSandbox execute handoff", () => {
       { timeout: 10_000 }
     )
     const firstLaunch = (await readFile(path.join(root, "launches"), "utf8")).trim()
+    expect(await sandbox.read("generated.txt")).toContain("building")
     const terminal = sandbox.waitForTaskOutput(taskId, { ownerId, timeoutMs: 15_000 })
     originTurn.abort()
 
-    let successorDone = false
-    const successor = sandbox.execute("node --version").then((response) => {
-      successorDone = true
-      return response
-    })
-    await delay(120)
-    expect(successorDone).toBe(false)
+    await expect(sandbox.execute("node --version")).rejects.toMatchObject({ stage: "background" })
     expect(sandbox.getTaskOutput(taskId, ownerId)?.completed).toBe(false)
     await writeFile(path.join(root, "release"), "")
     const result = await terminal
@@ -113,8 +113,9 @@ describe("LocalSandbox execute handoff", () => {
     if (!("result" in result)) throw new Error(result.status)
     expect(result.result.output).toContain("phase-before")
     expect(result.result.output).toContain("phase-after " + firstLaunch)
+    expect(await sandbox.read("generated.txt")).toContain("finished")
     expect((await readFile(path.join(root, "launches"), "utf8")).trim()).toBe(firstLaunch)
-    await expect(successor).resolves.toMatchObject({ exitCode: 0 })
+    await expect(sandbox.execute("node --version")).resolves.toMatchObject({ exitCode: 0 })
     await vi.waitFor(() => expect(LocalSandbox.hasActiveBackgroundTasks(sandbox.runId)).toBe(false))
   }, 30_000)
 
@@ -528,6 +529,38 @@ public static class BreakawayProbe {
     },
     30_000
   )
+
+  it("preserves a background retry approval that outlives the launch receipt", async () => {
+    const { sandbox } = await fixture()
+    const answer = deferred<ApprovalDecision>()
+    const asked = deferred<void>()
+    const orchestrator = new ToolOrchestrator(new ApprovalStore(), vi.fn(), (req) =>
+      waitForToolApproval(req, () => {
+        asked.resolve()
+        return answer.promise
+      }), () => true)
+    const retry = orchestrator.maybeRetryOutsideSandbox.bind(orchestrator)
+    vi.spyOn(orchestrator, "maybeRetryOutsideSandbox").mockImplementation(
+      (command, cwd, _mode, result, syntax, execution) =>
+        retry(command, cwd, "unelevated", result, syntax, execution)
+    )
+    sandbox.setOrchestrator(orchestrator)
+    const raw = vi.spyOn(sandbox, "executeRaw")
+      .mockResolvedValueOnce({ output: "Permission denied", exitCode: 1, truncated: false })
+      .mockResolvedValueOnce({ output: "retried", exitCode: 0, truncated: false })
+    const receipt = await runAdmittedTool(new AsyncRWLock(), "write", async () => {
+      const launched = await sandbox.executeBackground("node --version")
+      await asked.promise
+      return launched
+    }, undefined, true)
+    answer.resolve({ type: "approve", tool_call_id: "retry" })
+    const id = receipt.match(/id:\s*([a-f0-9]+)/)?.[1]
+    expect(id).toBeTruthy()
+    await expect(sandbox.waitForTaskOutput(id!)).resolves.toMatchObject({
+      status: "completed", result: { exitCode: 0, output: "retried" }
+    })
+    expect(raw).toHaveBeenCalledTimes(2)
+  })
 
   it("prevents a stopped explicit task from starting an approved bypass retry", async () => {
     const { sandbox } = await fixture()

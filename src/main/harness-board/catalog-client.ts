@@ -1,3 +1,4 @@
+import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import { assertHarnessConfigAvailable, FEATURE_V2_FILE } from "./config-v2"
 import { stat } from "node:fs/promises"
 import type { BotBoardProject } from "../../shared/bots/work"
@@ -48,6 +49,7 @@ async function createBundledWorker(): Promise<Worker> {
 }
 
 export class HarnessCatalogClient {
+  private readonly idle = new WorkerIdleRetirement()
   private worker: Worker | null = null
   private workerPromise: Promise<Worker> | null = null
   private closing = false
@@ -90,13 +92,21 @@ export class HarnessCatalogClient {
     if (this.closing) throw new Error("Harness catalog worker client is closing")
     if (this.worker) return this.worker
     if (this.workerPromise) return this.workerPromise
-    this.workerPromise = this.workerFactory()
-      .then((worker) => {
+    this.workerPromise = this.idle.open(this.workerFactory)
+      .then(async (worker) => {
         if (this.closing) {
-          void worker.terminate()
+          await worker.terminate()
           throw new Error("Harness catalog worker client is closing")
         }
         this.worker = worker
+        this.idle.watch(worker, () => {
+          if (this.worker !== worker || this.closing || this.latestByScope.size > 0 || this.pending.size > 0) {
+            return false
+          }
+          this.worker = null
+          this.workerPromise = null
+          return true
+        })
         worker.on("message", this.handleResponse)
         worker.on("error", (error) => this.failWorker(worker, error))
         worker.on("exit", (code) => {
@@ -328,12 +338,13 @@ export class HarnessCatalogClient {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    this.idle.stop()
     for (const scope of this.latestByScope.keys()) this.cancelScope(scope)
     const startingWorker = this.workerPromise
     const worker = this.worker ?? (startingWorker ? await startingWorker.catch(() => null) : null)
     this.worker = null
     this.workerPromise = null
-    if (!worker) return
+    if (!worker) return this.idle.waitForRetirement()
     await worker.terminate()
   }
 }

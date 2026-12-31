@@ -44,7 +44,7 @@ import { BotMessageActions } from "@/components/bots/BotMessageActions"
 import { BotDeliveredFiles } from "@/components/bots/BotDeliveredFile"
 import { splitBotInlineReasoning } from "@/lib/bot-inline-reasoning"
 import { botExecutionIssueLabel, botToolResultStatus } from "@/lib/bot-tool-result-status"
-import { isBotExecutionTool, visibleBotDelivery } from "@/lib/bot-execution-visibility"
+import { visibleBotDelivery } from "@/lib/bot-execution-visibility"
 import {
   CornerDownRight,
   Reply,
@@ -79,6 +79,7 @@ import {
   parseUserVisibleBuiltinBrowserContent,
   stripBuiltinBrowserPrompt
 } from "@/features/builtin-browser/chat-integration"
+import { toolPhaseLabel } from "@/lib/live-tool-phases"
 import { getWorkerToolUiKey } from "@/lib/worker-tool-result-key"
 import { DurationShow } from "./DurationShow"
 import { formatMessageTimeLabel, getAssistantStartTime } from "@/lib/message-bubble-timing"
@@ -225,6 +226,7 @@ function getToolPreviewPath(toolCall: {
 }
 
 const BOT_TOOL_STATUS_LABELS: Record<ToolCallStatus, string> = {
+  returned: "已返回，等待汇总",
   result_unloaded: "结果未载入",
   queued: "等待执行",
   awaiting_approval: "等待确认",
@@ -237,6 +239,8 @@ const BOT_TOOL_STATUS_LABELS: Record<ToolCallStatus, string> = {
 
 function getToolStatusMeta(status: ToolCallStatus): { label: string; className: string } {
   switch (status) {
+    case "returned":
+      return { label: BOT_TOOL_STATUS_LABELS.returned, className: "text-muted-foreground" }
     case "result_unloaded":
       return { label: "结果未载入", className: "text-muted-foreground" }
     case "completed":
@@ -1259,7 +1263,11 @@ function MessageBubbleImpl({
   }
 
   return withReplyMenu(
-    <div data-message-bubble="assistant" className="group overflow-hidden space-y-1.5">
+    <div
+      data-message-bubble="assistant"
+      data-file-only={hasDeliveredFiles && !content && message.tool_calls?.every(call => call.name === "bot_deliver_files") || undefined}
+      className="group overflow-hidden space-y-1.5"
+    >
       {shouldShowMessageHead && !compact?.hideAssistantHead && (
         <div data-message-meta className="flex flex-wrap items-center gap-x-2 gap-y-1 mb-4">
           <CmbDevClawLogo className="size-5 shrink-0 object-contain" />
@@ -1441,15 +1449,12 @@ function MessageBubbleImpl({
                   </React.Fragment>
                 )
 
-              if (presentation === "bot" && !showExecutionDetails && foldedToolCalls.has(toolId)) return null
-
-              if (
-                presentation === "bot" &&
-                !showExecutionDetails &&
-                (isBotExecutionTool(resolvedToolCall, result) ||
-                  resolvedToolCall.name === "bot_deliver_files") &&
-                (inferredStatus === "failed" || inferredStatus === "interrupted")
-              )
+              // Compact Bot chat shows product cards above and only unresolved
+              // user-facing actions below. Never fall back to a raw tool error.
+              if (presentation === "bot" && !showExecutionDetails) {
+                if (foldedToolCalls.has(toolId) || (inferredStatus !== "failed" && inferredStatus !== "interrupted")) return null
+                const label = botExecutionIssueLabel(resolvedToolCall)
+                if (!label) return null
                 return (
                   <div key={toolId} className="bot-execution-issue">
                     <button
@@ -1459,7 +1464,7 @@ function MessageBubbleImpl({
                       onClick={() => toggleToolExpansion(toolId, isHtmlTool)}
                     >
                       <Info size={14} aria-hidden="true" />
-                      <span>{botExecutionIssueLabel(resolvedToolCall, inferredStatus === "interrupted")}</span>
+                      <span>{label}</span>
                       {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                       <span className="sr-only">查看执行详情</span>
                     </button>
@@ -1475,23 +1480,7 @@ function MessageBubbleImpl({
                     )}
                   </div>
                 )
-
-              if (
-                presentation === "bot" &&
-                !showExecutionDetails &&
-                isBotExecutionTool(resolvedToolCall, result) &&
-                  (inferredStatus === "running" ||
-                    inferredStatus === "completed" ||
-                    inferredStatus === "queued" ||
-                    inferredStatus === "awaiting_approval")
-              )
-                return null
-
-              // Bot chat has explicit product cards above; unknown tool families
-              // must never fall back to the developer transcript UI. Full details
-              // remain available through the existing execution-process toggle.
-              if (presentation === "bot" && !showExecutionDetails)
-                return null
+              }
 
               if (compact && (resolvedToolCall.name === "workflow" || resolvedToolCall.name === "structured_output")) {
                 const displayStatus = (result && getCompactToolResultStatus(resolvedToolCall, result, inferredStatus)) ?? inferredStatus
@@ -1578,7 +1567,7 @@ function MessageBubbleImpl({
                       {/* 状态指示器 */}
                       {compactFallback ? (
                         fallbackStatus !== "completed" && <span className={fallbackStatus === "failed" ? "compact-issue" : "text-muted-foreground"}>
-                          {BOT_TOOL_STATUS_LABELS[fallbackStatus]}
+                          {toolPhaseLabel(toolState) ?? BOT_TOOL_STATUS_LABELS[fallbackStatus]}
                         </span>
                       ) : <div
                         className={`shrink-0 px-2 py-0.5 text-[10px] font-medium rounded ${
@@ -1587,9 +1576,8 @@ function MessageBubbleImpl({
                             : statusMeta.className
                         }`}
                       >
-                        {presentation === "bot"
-                          ? BOT_TOOL_STATUS_LABELS[inferredStatus]
-                          : statusMeta.label}
+                        {toolPhaseLabel(toolState) ??
+                          (presentation === "bot" ? BOT_TOOL_STATUS_LABELS[inferredStatus] : statusMeta.label)}
                       </div>}
                     </div>
                   </div>

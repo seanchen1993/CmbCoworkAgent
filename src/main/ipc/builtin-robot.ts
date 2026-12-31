@@ -1,3 +1,5 @@
+import type { IpcMainInvokeEvent } from "electron"
+import { normalizeConversationSubject, type ConversationSubject } from "../../shared/conversation-subject"
 import { BrowserWindow, type IpcMain } from "electron"
 import type {
   BuiltinRobotGrantableFeature,
@@ -84,14 +86,14 @@ function nonEmptyString(value: unknown, label: string): string {
   return value.trim()
 }
 
-function remoteAccessToggle(value: unknown): { id: string; enabled: boolean } {
+function remoteAccessToggle(value: unknown): { id: string | ConversationSubject; enabled: boolean } {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("远程授权参数无效")
   }
   const input = value as Record<string, unknown>
   if (typeof input.enabled !== "boolean") throw new Error("远程授权参数无效")
   return {
-    id: nonEmptyString(input.id, "授权目标"),
+    id: typeof input.id === "string" ? nonEmptyString(input.id, "授权目标") : normalizeConversationSubject(input.id as ConversationSubject),
     enabled: input.enabled
   }
 }
@@ -115,7 +117,10 @@ function featureRemoteAccessToggle(value: unknown): {
 
 let statusSubscriptionRegistered = false
 
-export function registerBuiltinRobotHandlers(ipcMain: IpcMain): void {
+export function registerBuiltinRobotHandlers(
+  ipcMain: IpcMain,
+  trustedDesignRenderer: (event: IpcMainInvokeEvent) => boolean = () => false
+): void {
   if (!statusSubscriptionRegistered) {
     statusSubscriptionRegistered = true
     builtinRobotManager.subscribe(broadcastStatus)
@@ -133,6 +138,8 @@ export function registerBuiltinRobotHandlers(ipcMain: IpcMain): void {
     "builtinRobot:setThreadRemoteAccess",
     (_event, value: unknown): Promise<BuiltinRobotRemoteAccessOverview> => {
       const input = remoteAccessToggle(value)
+      if (typeof input.id !== "string" && input.id.kind === "design" && !trustedDesignRenderer(_event))
+        throw new Error("请在桌面设计会话配置招乎授权")
       return builtinRobotManager.setThreadRemoteAccess(input.id, input.enabled)
     }
   )

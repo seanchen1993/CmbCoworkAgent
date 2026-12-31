@@ -25,10 +25,9 @@ export interface BotReactionClient {
   subscribe(listener: (event: BotChangeEvent) => void): () => void
 }
 type Projection = BotMessageReactionState & { revision: number }
+// Change events and caller-created targets need not have the same field order.
 const scopeKeyFor = (target: BotReactionTarget) =>
-  JSON.stringify(
-    target.kind === "bot" ? ["bot", target.botId, target.workId ?? null] : ["group", target.groupId]
-  )
+  JSON.stringify(target, ["kind", "botId", "workId", "groupId", "projectId", "threadId"])
 
 /** A projection of host-owned reactions for loaded rows, never another message store. */
 export function BotMessageReactionsProvider({
@@ -50,12 +49,7 @@ export function BotMessageReactionsProvider({
   children: ReactNode
 }) {
   const scopeKey = scopeKeyFor(target)
-  const scope = useMemo(() => {
-    const [kind, id, workId] = JSON.parse(scopeKey) as string[]
-    return kind === "group"
-      ? { kind: "group" as const, groupId: id }
-      : { kind: "bot" as const, botId: id, ...(workId ? { workId } : {}) }
-  }, [scopeKey])
+  const scope = useMemo(() => JSON.parse(scopeKey) as BotReactionTarget, [scopeKey])
   const session = useMemo(() => ({ client, scope, active: enabled }), [client, scope, enabled])
   const idsKey = JSON.stringify([...new Set(messageIds)])
   const ids = useMemo(() => JSON.parse(idsKey) as string[], [idsKey])

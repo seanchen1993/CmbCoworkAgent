@@ -38,6 +38,7 @@ export function BotMemoryPanel({
   client,
   peers,
   groupId,
+  projectMainThreadId,
   groupLabels,
   onBack
 }: {
@@ -45,6 +46,7 @@ export function BotMemoryPanel({
   client: BotClient
   peers: BotDefinition[]
   groupId?: string
+  projectMainThreadId?: string
   groupLabels?: ReadonlyMap<string, string>
   onBack?(): void
 }) {
@@ -66,11 +68,11 @@ export function BotMemoryPanel({
   const refreshRef = useRef<() => void>(() => {})
   const lock = useRef(false)
   const mounted = useRef(true)
-  const recipients = peers.filter((bot) => bot.id !== botId && !bot.archived)
+  const recipients = projectMainThreadId ? [] : peers.filter((bot) => bot.id !== botId && !bot.archived)
   const recipientAvailable = recipients.some((bot) => bot.id === recipient)
   const groupLabel = (id: string) => groupLabels?.get(id) ?? "原群聊（记录不可用）"
   const scopeLabel = (scope?: BotMemoryScope) =>
-    scope?.kind === "group" ? `群内 · ${groupLabel(scope.groupId)}` : botMemoryScopeLabel(scope)
+    scope?.kind === "group" && !projectMainThreadId ? `群内 · ${groupLabel(scope.groupId)}` : botMemoryScopeLabel(scope)
   const editingGroupId =
     groupId ??
     (editing && editing !== "new" && editing.scope?.kind === "group"
@@ -88,14 +90,17 @@ export function BotMemoryPanel({
       try {
         while (dirty && !disposed) {
           dirty = false
-          const result = await client.listMemory(botId, groupId)
+          const result = await client.listMemory(botId, groupId, ...(projectMainThreadId ? [projectMainThreadId] : []))
           if (!disposed) {
             setEntries(result)
             setReadError(null)
           }
         }
       } catch (cause) {
-        if (!disposed) setReadError(botErrorMessage(cause))
+        if (!disposed) {
+          if (projectMainThreadId) setEntries(null)
+          setReadError(botErrorMessage(cause))
+        }
       } finally {
         pending = false
       }
@@ -116,7 +121,7 @@ export function BotMemoryPanel({
       unsubscribe()
       window.removeEventListener("focus", onFocus)
     }
-  }, [botId, client, groupId])
+  }, [botId, client, groupId, projectMainThreadId])
   const edit = (entry: BotMemory | "new") => {
     setScopeKind(
       entry === "new" ? (groupId ? "group" : "private") : (entry.scope?.kind ?? "private")
@@ -135,7 +140,7 @@ export function BotMemoryPanel({
     setError(null)
     try {
       await operation()
-      const result = await client.listMemory(botId, groupId)
+      const result = await client.listMemory(botId, groupId, ...(projectMainThreadId ? [projectMainThreadId] : []))
       if (mounted.current) {
         setEntries(result)
         setEditing(null)
@@ -178,12 +183,14 @@ export function BotMemoryPanel({
         {memoryEnabled
           ? "在对话中读取和保存长期记忆。"
           : "已暂停读取和保存，已有记忆仍可管理。"}
-        {groupId && `此开关适用于「${bot.name}」的私聊和所有群聊。`}
+        {projectMainThreadId
+          ? `此开关适用于「${bot.name}」的所有对话和项目。`
+          : groupId && `此开关适用于「${bot.name}」的私聊和所有群聊。也会影响已绑定的项目。`}
       </p>
     </BotDetailCard>
   )
   const memories = (
-    <BotDetailCard title={groupId ? "群聊可用记忆" : "全部记忆"} actions={
+    <BotDetailCard title={projectMainThreadId ? "项目可用记忆" : groupId ? "群聊可用记忆" : "全部记忆"} actions={
       <button
         className="bot-icon-button"
         aria-label="添加记忆"
@@ -193,11 +200,16 @@ export function BotMemoryPanel({
         <Plus size={16} />
       </button>
     }>
+      {projectMainThreadId && !editing && (
+        <p role="note" aria-label="记忆使用范围说明" className="mb-3 text-xs leading-relaxed text-muted-foreground">
+          「项目内」仅用于当前项目及其任务。修改或删除「Bot 共享」记忆会影响此 Bot 的所有对话。
+        </p>
+      )}
       {!groupId && !editing && (
         <p role="note" aria-label="记忆使用范围说明" className="mb-3 text-xs leading-relaxed text-muted-foreground">
           <span className="whitespace-nowrap">「仅私聊」</span>限私聊，
           <span className="whitespace-nowrap">「Bot 共享」</span>适用于此 Bot 的所有对话，
-          <span className="whitespace-nowrap">「群内」</span>限所属群。
+          <span className="whitespace-nowrap">「群内」</span>限所属群。项目内记忆请在对应项目管理。
         </p>
       )}
       {(error || readError) && (
@@ -240,7 +252,7 @@ export function BotMemoryPanel({
                 // check, including memories whose original group no longer exists.
                 ...(unchanged ? {} : { scope }),
                 ...(editing === "new" ? {} : { id: editing.id, expectedVersion: editing.version })
-              })
+              }, projectMainThreadId)
             )
           }}
         >
@@ -260,7 +272,7 @@ export function BotMemoryPanel({
               <SelectContent align="end">
                 <SelectItem value="shared">Bot 共享</SelectItem>
                 {(groupId || (editing !== "new" && editing.scope?.kind === "group")) && (
-                  <SelectItem value="group">{groupId ? "群内" : "原群内"}</SelectItem>
+                  <SelectItem value="group">{projectMainThreadId ? "项目内" : groupId ? "群内" : "原群内"}</SelectItem>
                 )}
                 {!groupId && <SelectItem value="private">仅私聊</SelectItem>}
               </SelectContent>
@@ -268,9 +280,11 @@ export function BotMemoryPanel({
           </div>
           <p className="text-xs text-muted-foreground">
             {scopeKind === "shared"
-              ? "此 Bot 的私聊和各群均可使用。"
+              ? "此 Bot 的私聊、群聊和所有项目均可使用。"
               : scopeKind === "group"
-                ? `所属群：${editingGroupId ? groupLabel(editingGroupId) : "原群聊"}。仅用于该群及其任务。`
+                ? projectMainThreadId
+                  ? "仅用于当前项目及其任务。"
+                  : `所属群：${editingGroupId ? groupLabel(editingGroupId) : "原群聊"}。仅用于该群及其任务。`
                 : "仅私聊及其任务使用。"}
           </p>
           <label className="bot-field">
@@ -412,7 +426,7 @@ export function BotMemoryPanel({
                     disabled={busy}
                     aria-label="确认删除记忆"
                     onClick={() =>
-                      void mutate(() => client.removeMemory(botId, entry.id, entry.version))
+                      void mutate(() => client.removeMemory(botId, entry.id, entry.version, projectMainThreadId))
                     }
                   >
                     <Check size={16} />

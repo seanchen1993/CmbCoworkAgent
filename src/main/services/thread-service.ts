@@ -1,6 +1,7 @@
 import Store from "electron-store"
 import type { ChatProject } from "../../shared/chat-project"
 import { MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
+import type { NewThreadModelPriority } from "../../shared/new-thread-model-priority"
 import { v4 as uuid } from "uuid"
 import { createThread as dbCreateThread } from "../db"
 import { getAgentModeFromMetadata } from "../agent/coordinator-mode"
@@ -10,7 +11,7 @@ import {
   resolveHarnessFeatureCurrentStage,
   DEFAULT_HARNESS_REQUEST_USER_INPUT_CONFIG
 } from "../harness-board/service"
-import { getOpenworkDir, readGlobalWorkspacePathProvenance } from "../storage"
+import { getOpenworkDir, getStoredDefaultModelId, readGlobalWorkspacePathProvenance } from "../storage"
 import type { Thread } from "../types"
 import { getDefaultModel } from "../ipc/models"
 import { getSelectableModelConfigOrDefault } from "../models/registry"
@@ -26,7 +27,12 @@ const settingsStore = new Store({
 
 export async function createThreadService(
   metadata?: Record<string, unknown>,
-  options: { managedWorkspace?: boolean; newWorkspaceProject?: ChatProject; preferMaodou?: boolean; beforeCreate?: () => void } = {}
+  options: {
+    managedWorkspace?: boolean
+    newWorkspaceProject?: ChatProject
+    modelPriority?: NewThreadModelPriority
+    beforeCreate?: () => void
+  } = {}
 ): Promise<Thread> {
   const threadId = uuid()
   const nextMetadata: Record<string, unknown> = { ...(metadata ?? {}) }
@@ -122,14 +128,17 @@ export async function createThreadService(
 
   const hasModel = Object.prototype.hasOwnProperty.call(nextMetadata, "model")
   if (!hasModel) {
-    const initialModel = options.preferMaodou
-      ? getSelectableModelConfigOrDefault(MAODOU_PRO_MODEL_REF)
+    // Only desktop creation opts in. A saved default may itself be PRO without
+    // opting the conversation into the special quota fallback route.
+    const preferMaodou = options.modelPriority === "maodou"
+    const initialModel = options.modelPriority
+      ? getSelectableModelConfigOrDefault(preferMaodou ? MAODOU_PRO_MODEL_REF : getStoredDefaultModelId())
       : null
     const defaultModelId = initialModel?.ref ?? getDefaultModel()
     if (defaultModelId) {
       nextMetadata.model = defaultModelId
     }
-    if (initialModel?.ref === MAODOU_PRO_MODEL_REF) nextMetadata.preferMaodou = true
+    if (preferMaodou && initialModel?.ref === MAODOU_PRO_MODEL_REF) nextMetadata.preferMaodou = true
   }
 
   const title = (nextMetadata.title as string) || `Thread ${new Date().toLocaleDateString()}`

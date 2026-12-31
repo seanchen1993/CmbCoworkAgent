@@ -4,7 +4,7 @@ import type { GitPanelFileSummary } from "./git-panel-change-metadata"
 export interface GitPanelRepository {
   path: string
   branch: string | null
-  source: "workspace" | "authorized"
+  source: "workspace" | "authorized" | "bot-work"
 }
 
 export interface GitPanelSnapshot {
@@ -13,7 +13,12 @@ export interface GitPanelSnapshot {
 }
 
 export interface GitPanelOperationOptions extends GitPanelSnapshot {
+  designReviewId?: string
+  designPush?: boolean
+  designAutoApproved?: boolean
   worktreePath?: string
+  /** Preview only, never accepted as a write authorization. */
+  botWorkRepository?: boolean
   panelRepository?: boolean
   knowledgeBaseId?: string
 }

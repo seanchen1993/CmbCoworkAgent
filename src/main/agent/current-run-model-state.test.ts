@@ -2,12 +2,39 @@ import { AIMessage } from "@langchain/core/messages"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   clearCurrentRunMessageQueue,
-  createCurrentRunMessageQueueMiddleware
+  createCurrentRunMessageQueueMiddleware,
+  queueCurrentRunMessage,
+  setCurrentRunMessageQueueOwner
 } from "./current-run-message-queue"
 
 afterEach(() => clearCurrentRunMessageQueue("model-state"))
 
 describe("optional primary model activity", () => {
+  it("resets result comparisons only on actual user injection at either model boundary", async () => {
+    const injected = vi.fn()
+    const threadId = "model-state"
+    setCurrentRunMessageQueueOwner(threadId, "round")
+    const middleware = createCurrentRunMessageQueueMiddleware(
+      "round",
+      undefined,
+      undefined,
+      undefined,
+      injected
+    )
+    const runtime = { configurable: { thread_id: threadId } }
+    const before = middleware.beforeModel as (state: unknown, runtime: unknown) => Promise<unknown>
+    const after = middleware.afterModel as { hook: typeof before }
+    queueCurrentRunMessage(threadId, { id: "a", content: "A", beforeInject: () => false }, "round")
+    await before({ messages: [] }, runtime)
+    expect(injected).not.toHaveBeenCalled()
+    queueCurrentRunMessage(threadId, { id: "b", content: "B" }, "round")
+    expect(injected).not.toHaveBeenCalled()
+    await before({ messages: [] }, runtime)
+    expect(injected).toHaveBeenCalledOnce()
+    queueCurrentRunMessage(threadId, { id: "c", content: "C" }, "round")
+    await after.hook({ messages: [new AIMessage({ id: "model", content: "done" })] }, runtime)
+    expect(injected).toHaveBeenCalledTimes(2)
+  })
   it("bounds activity to the pending model promise and keeps the original response", async () => {
     const states: boolean[] = []
     const middleware = createCurrentRunMessageQueueMiddleware("round", (active) =>

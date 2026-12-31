@@ -1,7 +1,10 @@
+import type { stopFeatureTarget } from "./feature-control"
 import type { FeatureOwner } from "./feature-store"
 
 /** A linked thread may later be run by the desktop. Only the particular Bot submission owns this signal. */
 export class BotFeatureTurns {
+  // Cardless stops have no durable operation. Keep their original target and result for this task only.
+  readonly stops = new Map<string, Map<string, { input: string; result: ReturnType<typeof stopFeatureTarget> }>>()
   private readonly turns = new Map<
     string,
     {

@@ -292,7 +292,10 @@ describe("work activity projection query boundaries", () => {
        OR EXISTS(SELECT 1 FROM bot_workflow_refs r WHERE r.retired_at IS NULL AND r.source_task_id IN (
          SELECT wf_owner.id FROM bot_tasks wf_owner WHERE wf_owner.work_id=w.id OR json_extract(wf_owner.origin_json,'$.rootWorkId')=+w.id
        ))) AS background_busy`
-      const priorSql = sql.replace((f.store as any).workActivityProjection(), priorProjection)
+      // Detail reads include the timeline receipt. Replace the matching projection in each query.
+      const priorSql = sql
+        .replace((f.store as any).workActivityProjection("detail"), priorProjection)
+        .replace((f.store as any).workActivityProjection("display"), priorProjection)
       expect(priorSql).not.toBe(sql)
       const before = f.db.exec(priorSql, bindings)[0]
       const after = f.db.exec(sql, bindings)[0]

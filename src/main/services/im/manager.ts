@@ -1,4 +1,6 @@
-import { app } from "electron"
+import { getDb } from "../../db"
+import { onDesignAuthorizationsChanged } from "../design/conversation-execution"
+import { normalizeConversationSubject, type ConversationSubject } from "../../../shared/conversation-subject"
 import { ImDeliveryOrder } from "./delivery-order"
 import { BotImChannelService } from "./bot-channel-service"
 import type { LocalBotHost } from "../../bots/host"
@@ -7,6 +9,7 @@ import type { AgentRunDelivery } from "../../agent/agent-run-service"
 import {
   deleteLegacyChatXRobotCredentials,
   getBuiltinRobotSettings,
+  getBuiltinRobotSimulator as localSimulator,
   getUserInfo,
   hasLegacyChatXRobotCredentials,
   saveBuiltinRobotSettings
@@ -26,6 +29,8 @@ import { imCardReceiptRouter } from "./card-receipt-router"
 import { imConversationStateStore } from "./conversation-state"
 import { imEventStore } from "./event-store"
 import { ImGatewayWsClient, type ImGatewayWsStatus } from "./gateway-ws-client"
+import { directoryEndpoint, searchDirectory, type DirectoryContext } from "./user-directory"
+import { USER_DIRECTORY_PATH } from "../../../shared/user-directory"
 import { normalizeImGatewayUrlOverride } from "./gateway-url"
 import { ImUnifiedBotService } from "./service"
 import { imFeatureBindingService } from "./feature-binding-service"
@@ -43,16 +48,6 @@ function environmentGatewayUrl(): string | null {
     }
   ).env
   return env?.VITE_UNIFIED_IM_GATEWAY_WS_URL?.trim() || null
-}
-
-// The dev server owns both the loopback socket and the disposable login.
-function localSimulator() {
-  if (!import.meta.env.DEV || !process.env.ELECTRON_RENDERER_URL || app.isPackaged) return null
-  const port = process.env.CMB_DEV_ZHAOHU_PORT
-  const token = process.env.CMB_DEV_ZHAOHU_TOKEN
-  const page = process.env.CMB_DEV_ZHAOHU_PAGE
-  if (!port || !/^\d{1,5}$/.test(port) || !token || !page?.startsWith(`http://127.0.0.1:${port}/`)) return null
-  return { url: `ws://127.0.0.1:${port}/ws`, token, page }
 }
 
 function configuredGatewayUrl(): string | null {
@@ -80,13 +75,33 @@ function diagnosticGatewayUrl(): string | null {
   }
 }
 
-function currentIdentity(): { token: string | null; error: string | null } {
+function directoryContext(): DirectoryContext {
+  const simulator = localSimulator()
+  if (simulator) {
+    return {
+      url: new URL(USER_DIRECTORY_PATH, simulator.page).href,
+      token: simulator.token,
+      scope: botImScopeId("local-dev-zhaohu", simulator.token)
+    }
+  }
+  const gateway = configuredGatewayUrl()
+  const url = directoryEndpoint(
+    gateway, import.meta.env.MAIN_VITE_IM_DIRECTORY_HTTP_URL, import.meta.env.MAIN_VITE_IM_DIRECTORY_ST_HTTP_URL
+  )
+  if (!url) throw new Error("当前招乎环境未配置通讯录，可先建群再邀请成员。")
+  const { token, account, error } = currentIdentity()
+  if (!token) throw new Error(error || "请先登录 App 再查询通讯录。")
+  return { url, token, scope: botImScopeId(url, gateway ?? "", account || token) }
+}
+
+function currentIdentity(): { token: string | null; account?: string; error: string | null } {
   const simulator = localSimulator()
   if (simulator) return { token: simulator.token, error: null }
   try {
     const user = getUserInfo()
     return {
       token: user?.ystIdToken?.trim() || null,
+      account: user?.ystId || user?.sapId,
       error: null
     }
   } catch {
@@ -106,13 +121,28 @@ export class BuiltinRobotManager {
     this.getBotHost = resolver
   }
   botChannelStatus(): Awaited<ReturnType<import("../../../shared/bots/im-channel").BotImClient["status"]>> {
+    const reason = this.client?.groupCreationUnavailableReason?.()
+    const realm = botGatewayIdentity()
+    const { account, token } = currentIdentity()
     return {
       connected: this.client?.isAuthenticated() ?? false,
       available: this.client?.supportsBotChannel() ?? false,
-      scope: botImScopeId(botGatewayIdentity(), this.gatewayStatus.principalId ?? ""),
+      ...(this.client?.supportsGroupCreation?.() ? { groupCreation: true } : {}),
+      ...(reason ? { groupCreationUnavailableReason: reason } : {}),
+      scope: botImScopeId(realm, this.gatewayStatus.principalId ?? ""),
+      accountScope: botImScopeId(realm, token ? account || token : ""),
       simulatorUrl: localSimulator()?.page
     }
   }
+  // Directory access is independent of the IM socket and enabled/connected switches.
+  searchUsers(keyword: unknown) {
+    return searchDirectory(keyword, directoryContext)
+  }
+
+  directoryScope(): string {
+    return directoryContext().scope
+  }
+
   requireBotChannel(): BotImChannelService {
     if (!this.botChannel || !this.client?.supportsBotChannel())
       throw new Error("请在内置机器人设置中连接支持 Bot 接入的网关")
@@ -138,6 +168,8 @@ export class BuiltinRobotManager {
   }
   private managerError: string | null = null
   private activeIdentityToken: string | null = null
+  private activeAccount?: string
+  private activeEndpoint?: string | null
   private confirmedRoute: ImGrantRouteIdentity | null = null
   private routeReconciliation: Promise<void> = Promise.resolve()
   private getAgentRunDelivery: () => AgentRunDelivery | null = () => null
@@ -169,8 +201,16 @@ export class BuiltinRobotManager {
 
   reconnect(): Promise<BuiltinRobotStatus> {
     return this.enqueue(async () => {
-      await this.stopNow()
-      await this.startNow()
+      // Use the same disconnect/resume path as a dropped socket. Replacing the
+      // channel permanently closes the pending questions it owns.
+      if (this.client && this.botChannel?.realm === botImScopeId(botGatewayIdentity()) &&
+          getBuiltinRobotSettings().enabled && this.activeIdentityToken &&
+          this.activeIdentityToken === currentIdentity().token && !this.client.isReconnectBlocked()) {
+        this.client.reconnect()
+      } else {
+        await this.stopNow()
+        await this.startNow()
+      }
       return this.getStatus()
     })
   }
@@ -187,6 +227,12 @@ export class BuiltinRobotManager {
       const identity = currentIdentity()
       if (!getBuiltinRobotSettings().enabled) {
         this.emitStatus()
+      } else if (this.client && identity.account && identity.account === this.activeAccount &&
+          identity.token && this.activeIdentityToken && identity.token !== this.activeIdentityToken &&
+          configuredGatewayUrl() === this.activeEndpoint && !this.client.isReconnectBlocked()) {
+        // The same account can also rotate its token from the settings/enterprise login path.
+        this.activeIdentityToken = identity.token
+        this.client.reconnect()
       } else if (!this.client || identity.token !== this.activeIdentityToken) {
         await this.stopNow()
         await this.startNow()
@@ -304,6 +350,10 @@ export class BuiltinRobotManager {
     return this.getStatus()
   }
 
+  notifyDesignAuthorizationChanged(): void {
+    this.emitStatus()
+  }
+
   getRemoteAccessOverview(): BuiltinRobotRemoteAccessOverview {
     const resolvedPrincipal = this.resolveGrantPrincipal(false)
     const resolvedRoute = this.resolveGrantRoute(false)
@@ -313,9 +363,17 @@ export class BuiltinRobotManager {
       routeAvailable: Boolean(resolvedRoute.route),
       routeReason: resolvedRoute.reason,
       activeRoute: resolvedRoute.status,
+      designConversations: !getDb().exec("SELECT 1 FROM sqlite_schema WHERE name = 'design_sessions'")[0]?.values.length
+        ? [] : (getDb().exec(`SELECT id, workspace_path, json_extract(meta, '$.title')
+        FROM design_sessions WHERE workspace_path IS NOT NULL AND json_valid(meta)
+        ORDER BY json_extract(meta, '$.updatedAt') DESC`)[0]?.values ?? [])
+        .flatMap(([id, workspacePath, title]) => typeof id === "string" && typeof workspacePath === "string"
+          ? [{ id, workspacePath, title: typeof title === "string" ? title : "设计会话" }]
+          : []),
       threadGrants: imRemoteAccessService.listThreadGrants().map((grant) => ({
         kind: "thread",
         grantId: grant.grantId,
+        subjectKind: grant.subjectKind,
         threadId: grant.threadId,
         title: grant.titleSnapshot,
         state: grant.state,
@@ -345,11 +403,15 @@ export class BuiltinRobotManager {
   }
 
   setThreadRemoteAccess(
-    threadId: string,
+    target: string | ConversationSubject,
     enabled: boolean
   ): Promise<BuiltinRobotRemoteAccessOverview> {
     return this.enqueue(async () => {
-      if (enabled) {
+      const subject = normalizeConversationSubject(target)
+      const threadId = subject.id
+      if (subject.kind === "design") {
+        await imRemoteAccessService.setDesignAccess(enabled ? this.requireGrantRoute() : undefined, threadId, enabled)
+      } else if (enabled) {
         await imRemoteAccessService.enableThread({
           route: this.requireGrantRoute(),
           threadId
@@ -418,13 +480,13 @@ export class BuiltinRobotManager {
       deliveryOrder: new ImDeliveryOrder((source, key) => {
         if (source === "switch") return imEventStore.sessionLinks.headCardOrder(key)
         if (source === "reply") return imEventStore.headDeliveryOrder(key)
-        return this.botChannel?.headDeliveryOrder(key) ?? null
+        return this.botChannel?.headDeliveryOrder(key, source) ?? null
       }),
       url: configuredGatewayUrl,
       token: () => currentIdentity().token,
       appVersion: this.appVersion,
       onAuthenticationRequired: async (rejectedToken) => {
-        if (localSimulator()) return false
+        if (localSimulator() || this.client !== client) return false
         const latestStoredToken = currentIdentity().token
         if (latestStoredToken && latestStoredToken !== rejectedToken) {
           this.activeIdentityToken = latestStoredToken
@@ -432,7 +494,7 @@ export class BuiltinRobotManager {
         }
         const refreshedUser = await refreshEnterpriseLogin()
         const refreshedToken = refreshedUser?.ystIdToken?.trim() || currentIdentity().token
-        if (!refreshedToken || refreshedToken === rejectedToken) return false
+        if (this.client !== client || !refreshedToken || refreshedToken === rejectedToken) return false
         this.activeIdentityToken = refreshedToken
         return true
       },
@@ -470,6 +532,9 @@ export class BuiltinRobotManager {
         this.emitStatus()
       },
       onCardReceipt: async (receipt) => {
+        const session = client.getStatus().sessionId
+        await this.botChannel?.recoverPendingInteractions(receipt.conversationKey)
+        if (this.client !== client || !session || client.getStatus().sessionId !== session) return
         await imCardReceiptRouter.handle(receipt)
       },
       onRoutesSynchronized: async (routes, principalId, defaultConversationKey) => {
@@ -513,9 +578,14 @@ export class BuiltinRobotManager {
           this.confirmedRoute.conversationKey === conversationKey) ||
         (this.botChannel?.isRouteConfirmed(conversationKey, principalId) ?? false),
       onStatusChange: (status) => {
-        if (this.gatewayStatus.connectionState === "online" && status.connectionState !== "online")
-          this.botChannel?.disconnected()
+        if (this.client !== client) return
+        const wasOnline = this.gatewayStatus.connectionState === "online"
+        const fenced = status.authenticationFailed || client.isReconnectBlocked()
+        if (status.connectionState !== "online" && (wasOnline || fenced))
+          this.botChannel?.disconnected(fenced)
         this.gatewayStatus = status
+        if (!wasOnline && status.connectionState === "online")
+          void this.botChannel?.recoverPendingInteractions()
         this.emitStatus()
         if (status.connectionState === "online") {
           const activeService = this.service
@@ -553,6 +623,8 @@ export class BuiltinRobotManager {
       this.botChannel.start()
     }
     this.activeIdentityToken = identity.token
+    this.activeAccount = identity.account
+    this.activeEndpoint = configuredGatewayUrl()
     try {
       await service?.recoverAndStart()
       client.start()
@@ -579,6 +651,8 @@ export class BuiltinRobotManager {
     this.service = null
     this.client = null
     this.activeIdentityToken = null
+    this.activeAccount = undefined
+    this.activeEndpoint = undefined
     this.confirmedRoute = null
     this.routeReconciliation = Promise.resolve()
     const stopping = service?.stop()
@@ -711,3 +785,4 @@ export class BuiltinRobotManager {
 }
 
 export const builtinRobotManager = new BuiltinRobotManager()
+onDesignAuthorizationsChanged(() => builtinRobotManager.notifyDesignAuthorizationChanged())

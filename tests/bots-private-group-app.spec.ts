@@ -179,17 +179,6 @@ async function main() {
         if (user.includes("在原清单补齐各项验收条件")) reply = completed
         else if (user.includes("LIVE_WORK_GOAL")) reply = incomplete
         else reply = dataResult
-      } else if (user.includes("LIVE_TO_IM")) {
-        if (!used.includes("bot_send_message"))
-          call = {
-            name: "bot_send_message",
-            args: {
-              groupId,
-              groupSource: "zhaohu",
-              content: "LIVE_IM_BRIEF 请沿用群内讨论整理需求清单，列出需求范围和验收条件。"
-            }
-          }
-        else reply = "已交办到招乎群，后续结果留在该群。"
       } else if (user.includes("LIVE_FINDING")) {
         if (!used.length) call = { name: "execute", args: { command: "echo rows24_duplicates3" } }
         else if (!used.includes("bot_work_create")) call = { name: "bot_work_create", args: {
@@ -199,6 +188,18 @@ async function main() {
       } else if (user.includes("LIVE_LATE_TOOL")) {
         if (!used.includes("execute")) call = { name: "execute", args: { command: "echo 3" } }
         else reply = "核对结果为 3。"
+      } else if (user.includes("LIVE_RECOVER_LOOKUP")) {
+        if (!used.length) call = { name: "bot_work_read", args: { workId: "missing-work-for-lookup" } }
+        else {
+          const lastReceipt = text(messages.slice(index + 1).findLast((m: { role: string }) => m.role === "tool")?.content)
+          if (!used.includes("bot_work_list")) {
+            assert.match(lastReceipt, /"ok":false/, "the agent still sees the failed lookup")
+            call = { name: "bot_work_list", args: {} }
+          } else {
+            assert.match(lastReceipt, /"bot-work-receipt"/)
+            reply = "已重新核对任务列表。"
+          }
+        }
       } else if (user.includes("LIVE_OWNER_DM")) {
         if (used.includes("bot_work_create")) throw Error("Unexpected second DM acknowledgement")
         call = { name: "bot_work_create", args: {
@@ -221,7 +222,7 @@ async function main() {
         else reply = "指定目录不存在，任务未创建。请提供可用目录。"
       } else if (user.includes("LIVE_IM_BRIEF")) {
         assert.ok(!all.includes("PRIVATE_SECRET"), "group must not inherit private history")
-        assert.ok(all.includes("原群讨论"), "handoff must reuse target group's existing history")
+        assert.ok(all.includes("原群讨论"), "a group request must reuse its own group's existing history")
         if (!used.includes("bot_work_create"))
           call = {
             name: "bot_work_create",
@@ -553,12 +554,12 @@ async function main() {
       await settle()
       await page!.locator('.bots-conversation button[type="submit"]').last().click()
     }
-    const selectGroup = async (source: "App 群聊" | "招乎群聊", text: string) => {
+    const selectAppGroup = async (text: string) => {
       await fill("@")
       await page!
         .getByRole("option")
         .filter({ hasText: "产品协作群" })
-        .filter({ hasText: source })
+        .filter({ hasText: "App 群聊" })
         .click()
       await page!.keyboard.insertText(" " + text)
       await settle()
@@ -590,12 +591,27 @@ async function main() {
     await fill("PRIVATE_SECRET 这是私聊内容，请勿转到任何群。")
     await send()
     await idle()
-    await selectGroup("招乎群聊", "LIVE_TO_IM 请交办到这个群。")
+    await fill("@")
+    const options = page.getByRole("option")
+    await options.filter({ hasText: "App 群聊" }).waitFor()
+    assert.equal(await options.filter({ hasText: "招乎群聊" }).count(), 0)
+    assert.equal(await options.filter({ hasText: "产品协作群" }).count(), 1)
     await page.screenshot({ path: join(out, "artifacts/group-app-selected.png") })
-    await send()
-    await page
-      .getByRole("button", { name: "已交办到招乎群 · 产品协作群", exact: true })
-      .waitFor({ timeout: 60000 })
+    await page.keyboard.press("Escape")
+    await fill("")
+    const openImGroup = async () => {
+      await page!.getByRole("button", { name: "招乎群聊：产品协作群", exact: true }).click()
+      await page!.locator(".bot-im-compose textarea").waitFor()
+    }
+    await openImGroup()
+    const audience = page.getByRole("button", { name: "发群方式" })
+    if (await audience.count()) {
+      await audience.click()
+      await page.getByRole("menuitem", { name: /本轮同步到群/ }).click()
+    }
+    const groupInput = page.locator(".bot-im-compose textarea")
+    await groupInput.fill("LIVE_IM_BRIEF 请沿用群内讨论整理需求清单，列出需求范围和验收条件。")
+    await groupInput.press("Enter")
     await wait(
       () => replies.some((r) => r.message.content === groupSummary),
       "parent summary delivered through WS"
@@ -611,7 +627,6 @@ async function main() {
     assert.equal(workTurns.length, 2, "the original execution and exactly one follow-up must run")
     assert.ok(workTurns[0].workId && workTurns[0].workId === workTurns[1].workId)
     assert.equal(workTurns[0].threadId, workTurns[1].threadId)
-    await page.getByRole("button", { name: "已交办到招乎群 · 产品协作群", exact: true }).click()
     const chat = page.locator(".bots-conversation")
     await chat.getByText(groupSummary, { exact: true }).waitFor()
     assert.equal(await chat.locator(".bot-execution-issue").count(), 0, "recovered review has no error banner")
@@ -659,7 +674,7 @@ async function main() {
     assert.ok(!JSON.stringify(budgetReplies).includes("Foreground execution budget"))
     assert.ok(!JSON.stringify(budgetReplies).includes("bot-foreground-continuation"))
     assert.equal(mainCalls("LIVE_BUDGET").length, 8)
-    await page.getByRole("button", { name: "已交办到招乎群 · 产品协作群", exact: true }).click()
+    await openImGroup()
     const visible = await page.locator(".bots-conversation").innerText()
     assert.ok(!visible.includes("执行遇到问题"), "budget handoff is not a user-facing error")
     assert.ok(!visible.includes("Foreground execution budget"))
@@ -718,8 +733,12 @@ async function main() {
     assert.ok(dmReplies.every(r => r.conversationKey === dmBinding.conversationKey))
     assert.equal(mainCalls("LIVE_OWNER_DM").length, 1)
     await chat.getByText(dataResult, { exact: true }).last().waitFor()
+    await fill("LIVE_RECOVER_LOOKUP 核对最新的任务列表。")
+    await send()
+    await chat.getByText("已重新核对任务列表。", { exact: true }).waitFor()
+    await idle()
     assert.equal(await issueProbe.evaluate(state => { state.observer.disconnect(); return state.flashed }), false,
-      "a nonblocking host control must not flash while the original Bot conversation is open")
+      "neither a host control nor a self-corrected lookup should flash a failure in chat")
     await issueProbe.dispose()
     await writeFile(join(out, "artifacts/feedback-validation.json"), JSON.stringify({
       mode: "controlled-model-real-electron-local-ws", normalDispatchModelCalls: 1,
@@ -789,11 +808,11 @@ async function main() {
     await fill("LIVE_DISPATCH_FAIL 请在指定目录处理。")
     await send()
     await chat.getByText("指定目录不存在，任务未创建。请提供可用目录。", { exact: true }).waitFor()
-    await chat.getByRole("button", { name: /任务交办遇到问题/ }).waitFor()
+    await chat.getByRole("button", { name: /任务交办未确认/ }).waitFor()
     await idle()
     if (process.env.BOT_FEEDBACK_ONLY === "1") { assert.deepEqual(errors, []); passed = true; return }
     await page.getByText("私人助手", { exact: true }).first().click()
-    await selectGroup("App 群聊", "LIVE_TO_APP 请交办到这个 App 群。")
+    await selectAppGroup("LIVE_TO_APP 请交办到这个 App 群。")
     await send()
     await idle()
     await page.getByRole("button", { name: "已发送到 App 群 · 产品协作群", exact: true }).waitFor()
@@ -825,7 +844,7 @@ async function main() {
     }
     // Rejection before admission: retained payload and its real ellipsis/trash controls.
     await mode("reject")
-    await selectGroup("招乎群聊", "LIVE_DELETE 保留后删除这条草稿。")
+    await selectAppGroup("LIVE_DELETE 保留后删除这条草稿。")
     await composer().evaluate((element) => {
       const data = new DataTransfer()
       data.items.add(new File(["本地隔离测试附件"], "brief.md", { type: "text/markdown" }))
@@ -1015,8 +1034,8 @@ async function main() {
         threadId = result.work.threadId
         await page.getByRole("button", { name: "进入任务：运行中补充验收任务", exact: true }).click()
         const task = page.locator(`[data-chat-thread-id="${threadId}"]`)
-        await task.getByRole("button", { name: "获取控制权", exact: true }).click()
-        await task.locator('[data-control-state="user"]').waitFor()
+        await task.waitFor()
+        assert.equal(await task.locator("[data-control-state]").count(), 0)
       }
       await fill(`STEER_HOLD_${kind}`)
       await send()

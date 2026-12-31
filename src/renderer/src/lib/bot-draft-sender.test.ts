@@ -1014,6 +1014,22 @@ it("keeps a rejected image draft editable under a fresh request identity", async
   expect(f.report).toHaveBeenCalledWith(expect.stringContaining("没有可用视觉模型"))
 })
 
+it("rechecks project user quotes in the original project, rejecting foreign task references", async () => {
+  const f = fixture()
+  const reply = { id: "old", ordinal: 2, role: "user" as const, text: "项目要求" }
+  const messageReply = vi.fn().mockResolvedValue(reply)
+  const sender = new BotDraftSender({ ...f.client, messageReply }, "bot-1", f.queue, f.report, f.changed,
+    Date.now, undefined, undefined, undefined, "project")
+  f.patch({ botReplyTo: reply, botWorkReference: { botId: "bot-1", workId: "w", threadId: "t", parentThreadId: "other", title: "检查" } })
+  await sender.send(f.draft())
+  expect(messageReply).not.toHaveBeenCalled()
+  expect(f.client.send).not.toHaveBeenCalled()
+  f.patch({ botWorkReference: undefined })
+  await sender.send(f.draft())
+  expect(messageReply).toHaveBeenCalledExactlyOnceWith("bot-1", reply.id, undefined, "project")
+  expect(f.client.send).toHaveBeenCalledWith(expect.objectContaining({ replyToId: reply.id }))
+})
+
 it("retries a main-composer task reference with the original destination after reload", async () => {
   const f = fixture()
   const ref = { botId: "bot-1", workId: "w", threadId: "work-thread", parentThreadId: "main", title: "检查" }

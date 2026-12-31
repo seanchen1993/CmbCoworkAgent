@@ -77,6 +77,10 @@ export type WorkspaceFilePreviewSource =
       workspacePathKind?: WorkspaceFilePreviewWorkspacePathKind
       /** Bot group previews resolve the retained shared directory, not a member's thread. */
       botGroupId?: string
+      /** A project main thread and Bot must still be bound at the time of a library read. */
+      botProjectOwnerId?: string
+      /** Ordinary task links retain the task thread. Its parent determines the live project. */
+      botProjectWork?: { workId: string; parentThreadId: string }
       externalGrant?: never
       knowledgeBaseId?: never
     }
@@ -86,6 +90,8 @@ export type WorkspaceFilePreviewSource =
       filePath: string
       threadId?: never
       botGroupId?: never
+      botProjectOwnerId?: never
+      botProjectWork?: never
       workspacePathKind?: never
     }
   | {
@@ -93,6 +99,8 @@ export type WorkspaceFilePreviewSource =
       filePath: string
       threadId?: never
       botGroupId?: never
+      botProjectOwnerId?: never
+      botProjectWork?: never
       externalGrant?: never
       workspacePathKind?: never
     }

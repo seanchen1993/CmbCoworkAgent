@@ -10,6 +10,7 @@ import type { BotStore, PendingWorkUpdate } from "./store"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { isBotRoutineSilent } from "../../shared/bots/routine-silence"
 import { isBoardCommentTurn, needsBoardResponse } from "./work-result-settlement"
+import { matchesBoardExecution } from "./work-update-policy"
 
 export interface BotWorkCompletionVerificationResult {
   verified: boolean
@@ -54,8 +55,10 @@ export function parseBoardDraft(input: unknown): CreateBotDraftWorkInput {
 }
 
 const modelSelectionSchema = z.enum(["default", "ultra", "idle-ultra"])
-const featureStartSchema = z.object({
-  mode: z.enum(["manage", "session"]),
+const featureOptionsSchema = z.object({
+  workspacePath: z.string().trim().min(1).optional(),
+  scheduledAt: z.string().trim().min(1).optional(),
+  threadId: identifier.optional(),
   modelSelection: modelSelectionSchema.optional(),
   message: z.string().trim().min(1).max(30000).optional()
 }).strict()
@@ -64,7 +67,7 @@ export function parseBoardOperation(input: unknown): BotBoardWorkOperation {
   return parse(operation.strict(), input)
 }
 export function parseBoardStartWork(input: unknown): BotBoardStartWorkInput {
-  return parse(operation.extend({ featureStart: featureStartSchema.optional() }).strict(), input)
+  return parse(operation.extend({ featureStart: featureOptionsSchema.extend({ mode: z.enum(["manage", "session"]) }).optional() }).strict(), input)
 }
 export function parseBoardCorrection(input: unknown): BotBoardCorrection {
   return parse(z.union([
@@ -75,15 +78,15 @@ export function parseBoardCorrection(input: unknown): BotBoardCorrection {
 export function parseBoardComment(input: unknown): BotBoardCommentInput {
   return parse(operation.extend({
     message: z.string().trim().min(1).max(30000),
-    targetThreadId: identifier.optional()
+    targetThreadId: identifier.optional(),
+    keepBlocked: z.boolean().optional(),
+    questionOnly: z.boolean().optional()
   }).strict(), input)
 }
 export function parseBoardControlFeature(input: unknown): BotBoardControlFeatureInput {
   return parse(operation.extend({
-    action: z.enum(["manage", "session", "stop", "interrupt"]),
-    modelSelection: modelSelectionSchema.optional(),
-    threadId: identifier.optional(),
-    message: z.string().trim().min(1).max(30000).optional()
+    ...featureOptionsSchema.shape,
+    action: z.enum(["manage", "session", "stop", "interrupt"])
   }).strict(), input)
 }
 export function parseBoardMeta(input: unknown) {
@@ -153,16 +156,18 @@ export class BotWorkBoardLifecycle {
       if (status === "blocked" && work.blockedInfo?.kind === "browser")
         throw new BotError("CONFLICT", "请先在上方完成或跳过浏览器接管")
 
+      if ((input.questionOnly && status !== "in_review") || (input.keepBlocked && status !== "blocked"))
+        throw new BotError("CONFLICT", "任务状态已变化，请刷新后重新提问")
       this.store.recordBoardComment(work.id, "user", "comment:" + input.operationId, input.message)
       // The queued user turn stays behind the original question until it is answered.
-      if (status === "blocked" && work.blockedInfo?.kind !== "user_input") {
+      if (status === "blocked" && work.blockedInfo?.kind !== "user_input" && !input.keepBlocked) {
         this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, status, "in_progress",
           { actor: "user", bumpEpoch: true, clearDispatchStop: true })
       } else if (status === "in_progress" && work.dispatchStopped) {
         this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, status, status,
           { clearDispatchStop: true })
       }
-      this.enqueue(work, input.message, "comment", input.operationId)
+      this.enqueue(work, input.message, "comment", input.operationId, input)
     })
   }
 
@@ -285,11 +290,13 @@ export class BotWorkBoardLifecycle {
     })
   }
 
-  private enqueue(work: BotBoardWorkItem, message: string, action: string, operationId: string): void {
+  private enqueue(work: BotBoardWorkItem, message: string, action: string, operationId: string, comment?: BotBoardCommentInput): void {
     const key = createHash("sha256").update(operationId).digest("hex")
     this.store.enqueue({ botId: work.botId, workId: work.id, message,
       requestId: action === "start" ? `work-start-${work.id}` : `board-${action}-${key}` },
-      { kind: "user", ...(action === "comment" ? { boardComment: true as const } : {}) })
+      { kind: "user", ...(comment && { boardComment: true as const }),
+        ...(comment?.keepBlocked && { keepBlocked: true as const }),
+        ...(comment?.questionOnly && { questionOnly: true as const }) })
   }
 
   private requireStatus(work: BotBoardWorkItem, expected: BotBoardWorkItem["boardStatus"]): void {
@@ -306,12 +313,7 @@ export class BotWorkBoardLifecycle {
     const workId = task.workId ?? (task.origin.kind === "work_result" ? task.origin.workId : undefined)
     if (!workId || task.claimedBoardEpoch == null) return
     const work = this.store.boardSettlementWork(workId, task.botId)
-    if (!work) return undefined
-    if (!work.deletionPending && !work.deletionCommitted && task.claimedBoardEpoch === work.boardEpoch &&
-        task.boundBoardStatus === work.boardStatus &&
-        (work.boardStatus === "in_progress" || (work.boardStatus === "in_review" && task.workId)) &&
-        (!work.featureSlug || work.completionPolicy === "auto_on_criteria")) return work
-    return undefined
+    return work && matchesBoardExecution(task, work) ? work : undefined
   }
 
   async verifyCompletion(task: BotTask, report: BotWorkOutcomeReport | undefined) {
@@ -346,7 +348,7 @@ export class BotWorkBoardLifecycle {
     }) => this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, work.boardStatus, to,
       { ...fields, actor: state === "completed" ? "bot" : "system" })
     if (state === "failed" || state === "interrupted" || state === "outcome_unknown") {
-      if (work.boardStatus === "in_review") return
+      if (work.boardStatus === "in_review" || work.boardStatus === "blocked") return
       const summary = error || "执行未正常结束，请检查已有结果"
       const keepLastCheck = state === "failed" && (work.lastCheck?.lastSuccessAt != null ||
         (task.origin.kind === "schedule" && task.origin.taskWakeup?.mode === "check_in"))
@@ -359,8 +361,10 @@ export class BotWorkBoardLifecycle {
       return
     }
     if (state !== "completed") return
+    // Keep attachments on their reply independently of permission to change the review.
     if (options.attachments?.length && !reviewPending && !task.mockSource && !work.featureSlug &&
-        (work.boardStatus === "in_progress" || work.boardStatus === "in_review") &&
+        (work.boardStatus === "in_progress" || work.boardStatus === "in_review" ||
+          (work.boardStatus === "blocked" && isBoardCommentTurn(task))) &&
         ((work.taskOriginKind === "manual" && ["user", "schedule", "notification"].includes(task.origin.kind)) ||
           (work.taskOriginKind === "chat" && isBoardCommentTurn(task))))
       this.store.saveBoardAttachments(task.id, options.attachments)
@@ -368,14 +372,20 @@ export class BotWorkBoardLifecycle {
       // Preserve the final answer without inferring a status or duplicating a posted comment.
       if (!reviewPending && !options.boardComment && needsBoardResponse(task, work)) {
         const answer = splitBotInlineReasoning(options.answer ?? "").body.trim()
-        const body = answer && !isBotRoutineSilent(answer) ? answer : options.attachments?.length ? "已交付文件" : ""
+        const body = answer && !isBotRoutineSilent(answer) ? answer :
+          options.attachments?.length ? "已交付文件" : ""
         if (body)
           this.store.recordWorkUpdateNote(task, { key: "answer", body: body.length <= 30000 ? body :
             body.slice(0, 29970) + "\n\n…其余内容见完整对话。" }, false)
       }
       return
     }
-    const explicitProgress = options.updateNote && task.origin.kind !== "schedule"
+    // Older executions had separate status and comment tools. A submitted result
+    // still needs one visible note when the comment tool was omitted.
+    const note = options.updateNote ?? (task.legacyWorkUpdates && !options.boardComment &&
+      report.status === "in_review" && needsBoardResponse(task, work)
+      ? { key: "answer", body: report.summary } : undefined)
+    const explicitProgress = note && task.origin.kind !== "schedule"
     const check: BotWorkLastCheck = {
       checkedAt: now, summary: verification?.reason || report.summary,
       status: verification?.verified === false || report.status === "blocked" ? "failed"
@@ -393,9 +403,9 @@ export class BotWorkBoardLifecycle {
     const previous = work.lastCheck
     const repeated = previous?.status === check.status && previous.waitingOn === check.waitingOn &&
       (check.status === "waiting_external" || previous.summary === check.summary)
-    if (options.updateNote && report.status !== "complete_request" &&
+    if (note && report.status !== "complete_request" &&
         (options.attachments?.length || report.status !== "in_progress" || (check.status !== "unchanged" && !repeated)))
-      this.store.recordWorkUpdateNote(task, options.updateNote, !!reviewPending)
+      this.store.recordWorkUpdateNote(task, note, !!reviewPending)
     if (report.status === "blocked") {
       if (reviewPending) {
         this.store.recordBoardReviewIntent(task, "blocked", report.blockedReason || report.summary, report.actionHint)
@@ -413,7 +423,7 @@ export class BotWorkBoardLifecycle {
     if (report?.status === "complete_request" && work.completionPolicy === "auto_on_criteria" && verification) {
       if (verification.verified && meaningful(verification.evidence ?? report.evidence) && !runtimePending &&
           !this.store.boardWorkPending(work, task.id)) {
-        if (options.updateNote) this.store.recordWorkUpdateNote(task, options.updateNote, !!reviewPending)
+        if (note) this.store.recordWorkUpdateNote(task, note, !!reviewPending)
         transition("done", { lastCheck: check })
       } else {
         transition("in_progress", { lastCheck: { ...check, status: "failed",
@@ -431,7 +441,10 @@ export class BotWorkBoardLifecycle {
         this.store.recordBoardReviewIntent(task, "ready_for_review", report.summary)
         return
       }
-      transition("in_review", { lastCheck: check, review: { kind: "delivery", summary: report.summary, sinceAt: now } })
+      const peerSubmission = this.store.peerSubmission(task, work)
+      transition("in_review", { lastCheck: check, review: {
+        kind: "delivery", summary: report.summary, sinceAt: now, ...(peerSubmission ? { peerSubmission } : {})
+      } })
     } else {
       transition("in_progress", { lastCheck: check })
     }

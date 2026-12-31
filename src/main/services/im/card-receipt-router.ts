@@ -151,12 +151,17 @@ export class ImCardReceiptRouter {
       const recovered = (receipt.kind === "user_input" || receipt.kind === undefined) && receipt.conversationKey
         ? botInteractionRoutes.workInputs?.recoverQuestion?.({ cardTag: receipt.tag }, receipt.principalId, receipt.conversationKey) : undefined
       if (recovered && receipt.conversationKey) {
-        const message = await this.dependencies.userInput.resolveCardAnswers({ requestId: recovered.request.requestId,
-          principalId: receipt.principalId, conversationKey: receipt.conversationKey, feedback: receipt.feedback })
-        if (receipt.interactionId && !botInteractionRoutes.workInputs?.recoverQuestion?.(
-            { cardTag: receipt.tag }, receipt.principalId, receipt.conversationKey))
-          this.dependencies.cards.closeForgotten(receipt.interactionId, buildAnsweredCard({ targetLabel: recovered.title, outcome: "已回答", answers: [] }))
-        return message
+        const { interactionId } = receipt
+        return this.dependencies.userInput.resolveCardAnswers({
+          requestId: recovered.request.requestId,
+          principalId: receipt.principalId,
+          conversationKey: receipt.conversationKey,
+          feedback: receipt.feedback,
+          closeRecovered: outcome => {
+            if (interactionId) this.dependencies.cards.closeForgotten(interactionId,
+              buildAnsweredCard({ targetLabel: recovered.title, outcome, answers: [] }))
+          }
+        })
       }
       const durableFeedback = (receipt.kind === "user_input" || receipt.kind === undefined) && receipt.conversationKey
         ? botInteractionRoutes.workInputs?.feedback({ cardTag: receipt.tag }, receipt.principalId, receipt.conversationKey) : null

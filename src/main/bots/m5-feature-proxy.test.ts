@@ -90,6 +90,7 @@ vi.mock("../storage", () => ({
   getBuiltinRobotSettings: () => ({ enabled: false }),
   getGlobalRoutingMode: () => "default"
 }))
+vi.mock("../harness-board/managed-run-scheduler", () => ({ managedRunScheduler: { get: () => null } }))
 vi.mock("../harness-board/managed-run-store", () => ({
   managedRunStore: {
     getLatestRun: io.getLatestRun,
@@ -428,6 +429,21 @@ describe("M5 特性代理卡直连原生项目模式 + 全量卡点 UI 直通", 
     expect(store.recentTasks()).toEqual([])
   })
 
+  it.each(["start", "manage"])("%s 托管使用指定的已有会话，不取最近会话", async mode => {
+    const { host, draft } = await createFixture()
+    const card = draft("feat-1")
+    registerNativeThread("chosen", "proj-1", "feat-1", { updatedAt: 100 })
+    registerNativeThread("latest", "proj-1", "feat-1", { updatedAt: 200 })
+    if (mode === "start") {
+      await host.startWork({ ...op(card, mode), featureStart: { mode: "manage", threadId: "chosen" } })
+    } else {
+      await host.controlFeatureWork({ ...op(card, mode), action: "manage", threadId: "chosen" })
+    }
+    expect(io.startManagedRun).toHaveBeenCalledWith(
+      expect.objectContaining({ existingThreadId: "chosen" }), expect.any(Object)
+    )
+  })
+
   it("commentBoardWork 不创建 Bot 子会话：托管中锁定纠偏、非托管支持切换/新建带 slashSkill 原生会话", async () => {
     const { host, store, draft } = await createFixture()
     const card = draft("feat-1")
@@ -708,7 +724,7 @@ describe("M5 特性代理卡直连原生项目模式 + 全量卡点 UI 直通", 
     expect(store.features.sessions(workFeatureOwnerId(card.id))).toHaveLength(1)
   })
 
-  it("bot_work_create 工具传入 featureSlug 时明确拒绝并引导改用 bot_feature_update", async () => {
+  it("bot_work_create 不暴露 featureSlug 且拒绝将其作为普通任务执行", async () => {
     const { host, bot, config, waitRunning } = await createFixture(true)
     const mainTask = await waitRunning(
       (await host.sendProjectMessage("proj-1", {
@@ -719,12 +735,11 @@ describe("M5 特性代理卡直连原生项目模式 + 全量卡点 UI 直通", 
     )
     const tools = createBotWorkTools(mainTask, () => host, new AbortController().signal)
     const createTool = tools.find((tool) => tool.name === "bot_work_create")!
-    const response = await createTool.invoke(
-      { requestKey: "rk-1", title: "需求一", featureSlug: "feat-1" },
-      { toolCall: { id: "call-1", args: { requestKey: "rk-1", title: "需求一", featureSlug: "feat-1" } } } as never
-    )
-    const content = typeof response === "string" ? response : String(response.content)
-    expect(content).toContain("bot_feature_update")
+    const schema = createTool.schema as import("zod").ZodObject
+    expect(schema.shape).not.toHaveProperty("featureSlug")
+    const args = { requestKey: "rk-1", title: "需求一" }
+    expect(schema.safeParse(args).success).toBe(true)
+    expect(schema.safeParse({ ...args, featureSlug: "feat-1" }).success).toBe(false)
     expect(config.mainThreadId).toBeTruthy()
   })
 })

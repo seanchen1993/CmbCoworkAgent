@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest"
 import type { Message, ToolCallState } from "@/types"
 import type { BotWorkSummary } from "../../../shared/bots/work"
-import { isBotExecutionTool, projectBotExecution } from "./bot-execution-visibility"
-import { botToolControlReceipt, isBotContinuationReceipt } from "../../../shared/bots/turn-feedback"
-import { botWorkCardIds, botWorkReceipt, loadBotWorkCardTitles } from "./bot-work-receipt"
+import { isBotExecutionTool, orderWorkDeliveryRows, projectBotExecution } from "./bot-execution-visibility"
+import { botMessageDate } from "./bot-message-date"
+import { botToolControlReceipt, isBotContinuationReceipt, isBotToolControlError } from "../../../shared/bots/turn-feedback"
+import { botToolResultStatus } from "./bot-tool-result-status"
+import { botWorkCardIds, botWorkReceipt, loadBotWorkCards } from "./bot-work-receipt"
 import { getWorkerToolUiKey } from "./worker-tool-result-key"
 const created_at = new Date(2026, 9, 14)
 
@@ -22,13 +24,134 @@ const result = (id: string, is_error = false, content = "done"): Message => ({
   created_at,
   is_error
 })
+const details = (messages: Message[]) =>
+  projectBotExecution(messages, false, new Set(), null, undefined, undefined, { showExecutionDetails: true })
+
+describe("Bot task delivery order", () => {
+  const prompt: Message = { id: "request", role: "user", content: "核对报表", created_at }
+  const reply: Message = { id: "reply", role: "assistant", content: "已核对三页。", created_at }
+  const delivery = (id: string) => [call(id, "bot_deliver_files"), result(id, false, JSON.stringify({
+    kind: "bot-file-delivery", receiptThread: "thread-" + "a".repeat(64), receiptWorkId: "work",
+    files: [{ name: id + ".png", filePath: id + ".png", size: 23 }]
+  }))]
+  function display(messages: Message[], active?: string, gap?: number, showExecutionDetails = false) {
+    const view = projectBotExecution(messages, !!active, new Set(), null, undefined, "work", { showExecutionDetails })
+    const visible = messages.flatMap((m, i) =>
+      m.role === "tool" || m.id === "quiet" || view.hiddenMessages.has(m.id) ? [] : [i])
+    return orderWorkDeliveryRows(messages, visible, view.deliveryRows, view.foldedTools, active, gap)
+      .map(i => messages[i].id)
+  }
+  it("keeps original file identities and batch order below the reply, with raw execution order in details", () => {
+    const messages = [prompt, ...delivery("first"), ...delivery("second"), call("report", "bot_work_update"), result("report"), reply]
+    const original = messages.slice()
+    expect(display(messages)).toEqual(["request", "reply", "first", "second"])
+    expect(display(messages, undefined, undefined, true)).toEqual(["request", "first", "second", "report", "reply"])
+    expect(messages).toEqual(original)
+  })
+  it("holds the active file row while text streams, and releases file-only or stopped deliveries", () => {
+    const files = [prompt, ...delivery("files")]
+    expect(display(files, "request")).toEqual(["request"])
+    expect(display([...files, reply], "request")).toEqual(["request", "reply"])
+    expect(display(files)).toEqual(["request", "files"])
+    expect(display(files, "another-request")).toEqual(["request", "files"])
+  })
+  it("does not add a time break between a reply and its earlier receipt", () => {
+    const later = { ...reply, created_at: new Date(created_at.getTime() + 5000) }
+    const [files] = delivery("report")
+    expect(botMessageDate(files, later)).toBeNull()
+    expect(botMessageDate(files)).not.toBeNull()
+    expect(botMessageDate(prompt, later)).not.toBeNull()
+  })
+  it("never carries files across a user message, missing history or an interactive row", () => {
+    const files = [prompt, ...delivery("files")]
+    expect(display([...files, { ...prompt, id: "quiet" }, reply])).toEqual(["request", "files", "reply"])
+    expect(display([...files, reply], undefined, files.length)).toEqual(["request", "files", "reply"])
+    expect(display([...files, call("input", "request_user_input"), reply])).toEqual(["request", "files", "input", "reply"])
+    expect(display([...files, { ...prompt, id: "next" }, ...delivery("new"), reply]))
+      .toEqual(["request", "files", "next", "reply", "new"])
+  })
+  it("preserves inline text and failed deliveries, and leaves unverified files hidden", () => {
+    const [files, receipt] = delivery("report")
+    expect(display([prompt, { ...files, content: "第一版" }, receipt, reply])).toEqual(["request", "report", "reply"])
+    expect(display([prompt, files, { ...receipt, is_error: true }, reply])).toEqual(["request", "report", "reply"])
+    expect(display([prompt, files, result("report", false, "invalid"), reply])).toEqual(["request", "reply"])
+  })
+})
 
 describe("Bot execution presentation", () => {
   const a = "38607a85-e47b-4fcb-a144-abcca82a9991"
   const b = "58fe9172-e236-4e3e-84ff-353b15cf1911"
 
+  it.each(["bot_work_update", "bot_work_report_outcome", "bot_work_comment_add"])(
+    "keeps stale %s guards out of both views, including legacy history, without dropping the answer",
+    name => {
+      const step = call("update", name)
+      const key = getWorkerToolUiKey(step.id, "call-update", 0)
+      const live = new Map([[key, { status: "failed" as const }]])
+      for (const showExecutionDetails of [false, true]) {
+        const pending = projectBotExecution([step], true, new Set(), null, live, undefined, { showExecutionDetails })
+        expect(pending.hiddenMessages.has(step.id)).toBe(true)
+        for (const receipt of [
+          { ok: false, code: "WORK_UPDATE_UNAVAILABLE", retryable: false, action: "return_final_answer" },
+          { ok: false, error: "任务状态已变化，本轮上报已失效" },
+          { ok: false, error: "当前执行无法发布任务评论" }
+        ]) {
+          const failed = result(step.id, true, JSON.stringify(receipt))
+          const messages = [step, failed]
+          const view = projectBotExecution(messages, false, new Set(), null, undefined, undefined, { showExecutionDetails })
+          expect([...view.hiddenMessages]).toEqual([step.id])
+          expect(view.foldedTools.has(key)).toBe(true)
+          expect(botToolResultStatus(step.tool_calls![0], failed)).toBe("failed")
+          const mixed = [{ ...step, content: "已核对两张截图。" }, failed]
+          const visible = projectBotExecution(mixed, false, new Set(), null, undefined, undefined, { showExecutionDetails })
+          expect(visible.hiddenMessages.size).toBe(0)
+          expect(visible.foldedTools.has(key)).toBe(true)
+        }
+      }
+      // A different error or tool must remain diagnosable even if its text looks similar.
+      for (const content of ["broken", '{"ok":false,"error":"任务状态已变化，本轮上报已失效。"}',
+        '{"ok":false,"code":"WORK_UPDATE_UNAVAILABLE","retryable":true,"action":"return_final_answer"}']) {
+        expect(details([step, result(step.id, true, content)]).foldedTools.size).toBe(0)
+      }
+      expect(details([call("update", "mcp__external"),
+        result("update", true, '{"ok":false,"error":"当前执行无法发布任务评论"}')]).foldedTools.size).toBe(0)
+    }
+  )
+
+  it("does not turn a failed browser reference or corrected lookup into a chat issue", () => {
+    const messages = [
+      call("ref", "bot_browser"), result("ref", true, '{"ok":false,"error":"stale ref"}'),
+      call("read", "bot_work_read"), result("read", true, '{"ok":false,"error":"work not found"}'),
+      call("fresh", "bot_work_list"), result("fresh"),
+      { id: "final", role: "assistant", content: "已核对任务列表。", created_at } as Message
+    ]
+    for (const active of [true, false])
+      expect([...projectBotExecution(messages, active).hiddenMessages]).toEqual(["ref", "read", "fresh"])
+    expect(details(messages).hiddenMessages.size).toBe(0)
+  })
+
+  it.each(["bot_send_message", "bot_deliver_files", "bot_work_create", "bot_work_send", "bot_delegate", "bot_skill_dispatch"])(
+    "defers an unconfirmed %s until the turn settles, including receipts without retry IDs", name => {
+      const step = call("handoff", name)
+      const messages = [step, result(step.id, true, "unconfirmed")]
+      expect(projectBotExecution(messages, true).hiddenMessages.has(step.id)).toBe(true)
+      expect(projectBotExecution(messages, false).foldedTools.size).toBe(0)
+      expect(details(messages).foldedTools.size).toBe(0)
+    }
+  )
+
+  it("distinguishes a host cancellation from a send whose receipt is missing", () => {
+    const step = call("post", "bot_send_message")
+    const live = new Map([[getWorkerToolUiKey("post", "call-post", 0), { status: "interrupted" as const }]])
+    expect(projectBotExecution([step], false, new Set(), null, live).foldedTools.size).toBe(0)
+    const cancelled = result("post", false,
+      "Tool call bot_send_message with id call-post was cancelled - another message came in before it could be completed.")
+    expect(projectBotExecution([step, cancelled], false).hiddenMessages.has(step.id)).toBe(true)
+    expect(details([step, cancelled]).hiddenMessages.size).toBe(0)
+  })
+
   it("folds only the host's bound control receipt or an exact historic guard, keeping mixed text, cards and approvals", () => {
-    const message = call("review", "execute")
+    const message = call("review", "bot_work_send")
     const key = getWorkerToolUiKey(message.id, "call-review", 0)
     const content = botToolControlReceipt("result_review_scope", message.tool_calls![0])
     const control = { ...result("review", true, content), id: "bot-control-" + a }
@@ -44,39 +167,41 @@ describe("Bot execution presentation", () => {
     expect(projectBotExecution([message, result("review", true, historical)], false).hiddenMessages.has("review")).toBe(true)
     for (const unproven of [result("review", true, content), result("review", true, historical + " File not found."),
       { ...control, id: "provider-result", provider_source_id: control.id },
-      { ...control, content: botToolControlReceipt("result_review_scope", { name: "execute", id: "other" }) },
+      { ...control, content: botToolControlReceipt("result_review_scope", { name: "bot_work_send", id: "other" }) },
       { ...control, content: botToolControlReceipt("result_review_scope", { name: "write_file", id: "call-review" }) }]) {
       expect(projectBotExecution([message, unproven], false).foldedTools.size).toBe(0)
     }
-    expect(projectBotExecution([call("review", "mcp__external"), result("review", true, historical)], false).foldedTools.size).toBe(0)
+    expect(isBotToolControlError({ name: "mcp__external", id: "call-review" }, result("review", true, historical))).toBe(false)
     expect(projectBotExecution([{ ...message, content: "核对完成。" }, control], false).hiddenMessages.size).toBe(0)
     expect(projectBotExecution([message, control], true, new Set(["call-review"])).foldedTools.size).toBe(0)
     expect(projectBotExecution([message, control], true, new Set(), null, undefined, undefined, { approvalKeys: new Set([key]) }).foldedTools.size).toBe(0)
   })
 
-  it("retires only attempts covered by the same native retry, even with competing operations and mixed outcomes", () => {
-    const name = "bot_browser"
+  it("keeps one notice per unconfirmed delivery and settles only the host-confirmed attempts", () => {
+    const name = "bot_deliver_files"
     const group = (id: string, op: string, index: number, failure: boolean, tool = name) =>
-      [call(id, tool), { ...result(id, failure, failure ? "page unavailable" : '{"ok":true}'),
+      [call(id, tool), { ...result(id, failure, failure ? "missing file" : '{"ok":true}'),
         id: `bot-${failure ? "attempt" : "recovery"}-${op}-${index}` }]
-    const messages = [...group("initial", a, 1, true), ...group("later-failure", a, 2, true),
-      ...group("another-page", b, 1, true), ...group("retried", a, 1, false)]
+    const messages = [...group("initial", a, 1, true), ...group("another-file", b, 1, true), ...group("retried", a, 1, false)]
     const projection = projectBotExecution(messages, false)
     expect(projection.hiddenMessages.has("initial")).toBe(true)
     const recovery = messages[messages.length - 1]
     const recoveryReplay = { ...recovery, id: `${recovery.id}::cmb-same-role-duplicate:tool:2` }
     expect(projectBotExecution([...messages.slice(0, -1), recoveryReplay], false).hiddenMessages.has("initial")).toBe(true)
-    expect(projection.hiddenMessages.has("later-failure")).toBe(false)
-    expect(projection.hiddenMessages.has("another-page")).toBe(false)
+    expect(projection.hiddenMessages.has("another-file")).toBe(false)
+    const repeated = projectBotExecution([...messages, ...group("again", b, 2, true), ...group("partial-recovery", b, 1, false)], false)
+    expect(repeated.hiddenMessages.has("another-file")).toBe(true)
+    expect(repeated.hiddenMessages.has("again")).toBe(false)
+    expect(projectBotExecution([...messages, ...group("again", b, 2, true)], false).hiddenMessages.has("another-file")).toBe(true)
     for (const extra of [
       ...group("other-tool", b, 1, false, "bot_schedule"),
-      call("claimed", "bot_browser", "已经处理好了"),
-      result("claimed", false, '{"recoveredToolResults":["another-page"]}')
+      call("claimed", name, "已经处理好了"),
+      result("claimed", false, '{"recoveredToolResults":["another-file"]}')
     ]) messages.push(extra)
-    expect(projectBotExecution(messages, false).hiddenMessages.has("another-page")).toBe(false)
+    expect(projectBotExecution(messages, false).hiddenMessages.has("another-file")).toBe(false)
     const failedRetry = group("rejected", b, 1, false)
     failedRetry[1].is_error = true
-    expect(projectBotExecution([...messages, ...failedRetry], false).hiddenMessages.has("another-page")).toBe(false)
+    expect(projectBotExecution([...messages, ...failedRetry], false).hiddenMessages.has("another-file")).toBe(false)
   })
 
   it("waits for the current step's receipt without flashing a raw error, restores an unconfirmed failure at end of turn", () => {
@@ -90,11 +215,15 @@ describe("Bot execution presentation", () => {
     expect(projectBotExecution([start, step, failed], true).hiddenMessages.has("work")).toBe(true)
     expect(projectBotExecution([start, step, failed], false).hiddenMessages.has("work")).toBe(false)
     expect(projectBotExecution([start, step, failed, { ...start, id: "next" }], true).hiddenMessages.has("work")).toBe(false)
-    expect(projectBotExecution([start, step, failed], true, new Set(), "needs-user").hiddenMessages.has("work")).toBe(false)
+    expect(projectBotExecution([start, step, failed], true, new Set(), "needs-user").hiddenMessages.has("work")).toBe(true)
+    expect(projectBotExecution([start, step, result("work", true)], true).hiddenMessages.has("work")).toBe(true)
+    expect(projectBotExecution([step, result("work", true)], true).hiddenMessages.has("work")).toBe(true)
+    const gate: Message = { ...start, id: "gate", content: "[[CMB_TURN_COMPLETION_GATE_V1:retry]]" }
+    expect(projectBotExecution([start, step, failed, gate], true).hiddenMessages.has("work")).toBe(true)
     expect(projectBotExecution([start, step, failed], true, new Set(["call-work"])).hiddenMessages.has("work")).toBe(false)
   })
 
-  it("folds a structured nonexecuted continuation but never hides an errored receipt", () => {
+  it("never treats an errored receipt as a handoff and preserves it in execution details", () => {
     const content = JSON.stringify({ kind: "bot-foreground-continuation", version: 1,
       reason: "foreground_budget", executed: false, instruction: "continue the remaining work" })
     expect(isBotContinuationReceipt({ content })).toBe(true)
@@ -103,7 +232,7 @@ describe("Bot execution presentation", () => {
     const message = call("budget", "execute")
     const normal = projectBotExecution([message, result("budget", false, content)], false)
     expect(normal.hiddenMessages.has(message.id)).toBe(true)
-    const failed = projectBotExecution([message, result("budget", true, content)], false)
+    const failed = details([message, result("budget", true, content)])
     expect(failed.hiddenMessages.size).toBe(0)
     expect(failed.foldedTools.size).toBe(0)
   })
@@ -162,9 +291,22 @@ describe("Bot execution presentation", () => {
       { id: "renamed", botId: "owner", title: "New title" },
       { id: "deleted", botId: "another-bot", title: "Unrelated title" }
     ] as BotWorkSummary[])
-    const titles = await loadBotWorkCardTitles({ summaries }, "owner", ids, () => true)
+    const cards = await loadBotWorkCards({ summaries }, "owner", ids, () => true)
     expect(summaries).toHaveBeenCalledWith("owner", ["deleted", "renamed"], true)
-    expect([...titles]).toEqual([["renamed", "New title"]])
+    expect([...cards]).toEqual([["renamed", { title: "New title" }]])
+  })
+  it("offers references only on available cards from this project thread", async () => {
+    const source = { id: "mine", threadId: "child", parentThreadId: "alpha", botId: "owner", spaceId: "space", title: "同名" }
+    const summaries = vi.fn(async () => [source, { ...source, id: "old", boardStatus: "cancelled" },
+      { ...source, id: "beta", parentThreadId: "beta" }, { ...source, id: "private", spaceId: null }] as BotWorkSummary[])
+    const cards = await loadBotWorkCards({ summaries }, "owner", ["mine", "old", "beta", "private"], () => true, "alpha")
+    expect(summaries).toHaveBeenCalledOnce()
+    expect([...cards]).toEqual([
+      ["mine", { title: "同名", reference: {
+        botId: "owner", workId: "mine", threadId: "child", parentThreadId: "alpha", title: "同名"
+      } }],
+      ["old", { title: "同名" }]
+    ])
   })
   it("keeps usable history sources visible and folds empty search results", () => {
     const message = call("history", "bot_work_search")
@@ -227,6 +369,19 @@ describe("Bot execution presentation", () => {
       expect(botWorkReceipt(tool, { content: returned.content, is_error: true }, "owner")).toBeNull()
     }
   )
+  it.each(["start", "send", "stop"])("uses standard tool visibility for Feature %s", action => {
+    const message = call("feature", "bot_feature_update")
+    const tool = message.tool_calls![0]
+    tool.args = { action, slug: "测试特性" }
+    const returned = result("feature", false, JSON.stringify({
+      kind: "bot-work-receipt", operation: tool.name,
+      receipt: { ...tool.args, projectId: "project", ...(action === "stop"
+        ? { outcome: "stopped", verifiedIdle: true } : { accepted: true }) }
+    }))
+    const messages = [message, returned]
+    expect(projectBotExecution(messages, false).hiddenMessages.has(message.id)).toBe(true)
+    expect(details(messages).hiddenMessages.size).toBe(0)
+  })
   it.each([
     [true, "已继续原任务"],
     [false, "任务未变更"],
@@ -311,7 +466,7 @@ describe("Bot execution presentation", () => {
     )
   })
 
-  it("folds live subagent records while preserving approvals and exceptional results", () => {
+  it("keeps subagent failures in execution details and preserves approvals", () => {
     const task = call("child", "task")
     expect(isBotExecutionTool(task.tool_calls![0])).toBe(true)
     const live = new Map<string, Pick<ToolCallState, "status">>([
@@ -329,8 +484,8 @@ describe("Bot execution presentation", () => {
       )
     ]) {
       const view = projectBotExecution([task, returned], false, new Set())
-      expect(view.hiddenMessages.size).toBe(0)
-      expect(view.foldedTools.size).toBe(0)
+      expect([...view.hiddenMessages]).toEqual(["child"])
+      expect(details([task, returned]).foldedTools.size).toBe(0)
     }
   })
 
@@ -371,10 +526,9 @@ describe("Bot execution presentation", () => {
           .hiddenMessages.size
       ).toBe(1)
     }
-    expect(
-      projectBotExecution([launch, result("launch", true, receipt)], false, new Set())
-        .hiddenMessages.size
-    ).toBe(0)
+    const failed = [launch, result("launch", true, receipt)]
+    expect(projectBotExecution(failed, false).hiddenMessages.has("launch")).toBe(true)
+    expect(details(failed).hiddenMessages.size).toBe(0)
   })
 
   it.each([
@@ -382,7 +536,7 @@ describe("Bot execution presentation", () => {
     ["search_tool", '{"tools":[]}'],
     ["inspect_tool", '{"loaded_tools":[]}'],
     ["invoke_deferred_tool", '{"ok":true,"data":{"total":"9.33"}}']
-  ])("folds MCP data tool %s without hiding replies, errors or Mod cards", (name, content) => {
+  ])("folds MCP data tool %s and its retries without hiding replies or Mod cards", (name, content) => {
     const messages = [
       call("data", name),
       result("data", false, content),
@@ -400,11 +554,14 @@ describe("Bot execution presentation", () => {
       result("card")
     ]
     const view = projectBotExecution(messages, true, new Set(["call-card"]))
-    expect([...view.hiddenMessages]).toEqual(["data"])
+    expect([...view.hiddenMessages]).toEqual(["data", "error", "cancelled"])
     expect([...view.foldedTools]).toEqual([
       getWorkerToolUiKey("data", "call-data", 0),
-      getWorkerToolUiKey("answer", "call-answer", 0)
+      getWorkerToolUiKey("answer", "call-answer", 0),
+      getWorkerToolUiKey("error", "call-error", 0),
+      getWorkerToolUiKey("cancelled", "call-cancelled", 0)
     ])
+    expect(details(messages).hiddenMessages.size).toBe(0)
     expect(isBotExecutionTool(messages[0].tool_calls![0])).toBe(true)
     expect(isBotExecutionTool(messages[6].tool_calls![0], { content: messages[7].content })).toBe(
       true
@@ -420,13 +577,14 @@ describe("Bot execution presentation", () => {
       "inspect_tool",
       '{"loaded_tools":[{"tool_id":"allowed","schema":{}},{"tool_id":"missing","error":"Tool not found"}]}'
     ]
-  ])("keeps native %s failures visible without an is_error flag", (name, content) => {
+  ])("keeps native %s failures without an is_error flag in diagnostics only", (name, content) => {
     const message = call("error", name)
     const receipt = { content }
     expect(isBotExecutionTool(message.tool_calls![0], receipt)).toBe(true)
     const view = projectBotExecution([message, result("error", false, content)], true, new Set())
-    expect(view.hiddenMessages.size).toBe(0)
-    expect(view.foldedTools.size).toBe(0)
+    expect([...view.hiddenMessages]).toEqual(["error"])
+    expect(botToolResultStatus(message.tool_calls![0], receipt)).toBe("failed")
+    expect(details([message, result("error", false, content)]).foldedTools.size).toBe(0)
   })
 
   it.each(["search_tool", "inspect_tool", "invoke_deferred_tool"])(
@@ -488,14 +646,10 @@ describe("Bot execution presentation", () => {
     'Error: No background task found with id "missing-1017Y".',
     "Task polling aborted: conversation was cancelled by user.",
     "[Hook blocked] denied"
-  ])("keeps exceptional task_output records available for the compact issue UI: %s", (content) => {
-    const view = projectBotExecution(
-      [call("output", "task_output"), result("output", false, content)],
-      true,
-      new Set()
-    )
-    expect(view.hiddenMessages.size).toBe(0)
-    expect(view.foldedTools.size).toBe(0)
+  ])("keeps exceptional task_output records in execution details: %s", (content) => {
+    const messages = [call("output", "task_output"), result("output", false, content)]
+    expect([...projectBotExecution(messages, true).hiddenMessages]).toEqual(["output"])
+    expect(details(messages).foldedTools.size).toBe(0)
   })
 
   it.each([
@@ -526,7 +680,7 @@ describe("Bot execution presentation", () => {
     expect(view.foldedTools.size).toBe(1)
   })
 
-  it("keeps missing and explicitly failed task_output results visible", () => {
+  it("waits for a missing task_output and silently handles an explicit failure", () => {
     const output = call("output", "task_output")
     expect(projectBotExecution([output], true, new Set()).foldedTools.size).toBe(0)
     expect(
@@ -538,29 +692,20 @@ describe("Bot execution presentation", () => {
         true,
         new Set()
       ).foldedTools.size
-    ).toBe(0)
+    ).toBe(1)
   })
 
   it.each(["", "\n[Output was truncated due to size limits]"])(
-    "keeps execute failures visible and folds successes based on the final receipt: %s",
+    "keeps final command status accurate while folding both outcomes: %s",
     (suffix) => {
       const historicalSuccess = "[Command succeeded with exit code 0]"
       const historicalFailure = "[Command failed with exit code 7]"
       for (const active of [false, true]) {
-        const failure = projectBotExecution(
-          [
-            call("execute", "execute"),
-            result(
-              "execute",
-              false,
-              `${historicalSuccess}\ncurrent stdout\n${historicalFailure}${suffix}`
-            )
-          ],
-          active,
-          new Set()
-        )
-        expect(failure.hiddenMessages.size).toBe(0)
-        expect(failure.foldedTools.size).toBe(0)
+        const step = call("execute", "execute")
+        const receipt = result("execute", false, `${historicalSuccess}\ncurrent stdout\n${historicalFailure}${suffix}`)
+        expect(botToolResultStatus(step.tool_calls![0], receipt)).toBe("failed")
+        expect([...projectBotExecution([step, receipt], active).hiddenMessages]).toEqual(["execute"])
+        expect(details([step, receipt]).foldedTools.size).toBe(0)
         const success = projectBotExecution(
           [
             call("execute", "execute"),
@@ -579,7 +724,7 @@ describe("Bot execution presentation", () => {
     }
   )
 
-  it("only folds a pending question behind its real inline card and preserves returned errors", () => {
+  it("preserves the live question card without an extra warning for failed attempts", () => {
     const question = call("question", "request_user_input")
     expect(projectBotExecution([question], true, new Set()).hiddenMessages.size).toBe(0)
     expect([
@@ -592,9 +737,10 @@ describe("Bot execution presentation", () => {
     expect(
       projectBotExecution([question, result("question", true)], true, new Set(), "call-question")
         .hiddenMessages.size
-    ).toBe(0)
+    ).toBe(1)
+    expect(details([question, result("question", true)]).hiddenMessages.size).toBe(0)
   })
-  it("folds completed directory and memory reads but preserves errors and the user-facing answer", () => {
+  it("folds directory and memory operations including conflicts but keeps the answer", () => {
     const tools = [
       "bot_list_peers",
       "bot_memory_search",
@@ -611,9 +757,9 @@ describe("Bot execution presentation", () => {
       result("answer")
     )
     const view = projectBotExecution(messages, false, new Set())
-    expect([...view.hiddenMessages]).toEqual(tools)
+    expect([...view.hiddenMessages]).toEqual([...tools, "conflict"])
     expect(view.foldedTools.has(getWorkerToolUiKey("answer", "call-answer", 0))).toBe(true)
-    expect(view.foldedTools.has(getWorkerToolUiKey("conflict", "call-conflict", 0))).toBe(false)
+    expect(details(messages).foldedTools.has(getWorkerToolUiKey("conflict", "call-conflict", 0))).toBe(false)
   })
   it("folds successful execution records while preserving messages and delivered files", () => {
     const messages = [
@@ -643,7 +789,7 @@ describe("Bot execution presentation", () => {
     ])
     expect(messages).toHaveLength(10)
   })
-  it("folds unknown records but keeps pending, failed, cancelled and interactive presentations", () => {
+  it("folds internal errors and cancellations but keeps pending and interactive presentations", () => {
     const messages = [
       call("pending"),
       call("failed"),
@@ -669,13 +815,15 @@ describe("Bot execution presentation", () => {
       result("mod")
     ]
     const view = projectBotExecution(messages, false, new Set(["call-mod"]))
-    expect([...view.hiddenMessages]).toEqual(["custom"])
-    expect([...view.foldedTools]).toEqual([getWorkerToolUiKey("custom", "call-custom", 0)])
+    const folded = ["failed", "failed-command", "cancelled", "custom"]
+    expect([...view.hiddenMessages]).toEqual(folded)
+    expect([...view.foldedTools]).toEqual(folded.map(id => getWorkerToolUiKey(id, "call-" + id, 0)))
+    expect(details(messages).foldedTools.size).toBe(0)
   })
   it.each([
     ["bot_request_browser_help", {}],
     ["bot_browser", { action: "request_help" }]
-  ] as const)("settles %s history without hiding live handoffs or exceptions", (name, args) => {
+  ] as const)("shows the live %s handoff but folds cancelled steps", (name, args) => {
     const message = call("handoff", name)
     message.tool_calls![0].args = args
     const tool = message.tool_calls![0]
@@ -700,11 +848,11 @@ describe("Bot execution presentation", () => {
         `Tool call ${name} with id ${tool.id} was cancelled - another message came in before it could be completed.`
       )
     ]) {
-      // Exceptions use the existing compact issue UI rather than disappearing with successes.
       expect(isBotExecutionTool(tool, exceptional)).toBe(true)
       expect(
         projectBotExecution([message, exceptional], false, new Set()).hiddenMessages.size
-      ).toBe(0)
+      ).toBe(1)
+      expect(details([message, exceptional]).hiddenMessages.size).toBe(0)
     }
   })
   it("keeps hidden thinking rows out of layout, then reveals their actual reply", () => {
@@ -722,7 +870,7 @@ describe("Bot execution presentation", () => {
     messages[1] = { ...messages[1], content: "<think>private</think>正文" }
     expect([...projectBotExecution(messages, true, new Set()).hiddenMessages]).toEqual([])
   })
-  it("folds live execution shells without hiding approvals, failures or interactive UI", () => {
+  it("folds live failures without hiding approvals or interactive UI", () => {
     const messages = [
       call("running"),
       call("queued", "execute"),
@@ -746,12 +894,12 @@ describe("Bot execution presentation", () => {
     states.set(getWorkerToolUiKey("failed", "call-failed", 0), { status: "failed" })
     expect([
       ...projectBotExecution(messages, true, new Set(["call-mod"]), null, states).hiddenMessages
-    ]).toEqual(["running", "queued", "unknown"])
+    ]).toEqual(["running", "queued", "interrupted", "failed", "unknown"])
     expect(projectBotExecution(messages, false, new Set(), null, states).hiddenMessages.size).toBe(
-      0
+      2
     )
   })
-  it("folds confirmed live tools and restores the same row when a result is enriched into an error", () => {
+  it("does not flash an issue when a result is enriched into an error", () => {
     const messages: Message[] = [
       call("old"),
       result("old"),
@@ -764,7 +912,9 @@ describe("Bot execution presentation", () => {
       "active"
     ])
     messages[4] = result("active", true, "late failure")
-    expect([...projectBotExecution(messages, true, new Set()).hiddenMessages]).toEqual(["old"])
+    expect([...projectBotExecution(messages, true).hiddenMessages]).toEqual(["old", "active"])
+    expect([...projectBotExecution(messages, false).hiddenMessages]).toEqual(["old", "active"])
+    expect(details(messages).hiddenMessages.size).toBe(0)
   })
   it("removes consecutive live execution shells without removing progress, cards or the growing reply", () => {
     const committed: Message[] = [
@@ -793,7 +943,7 @@ describe("Bot execution presentation", () => {
     expect(committed).toHaveLength(1)
     expect(live.at(-1)?.content).toBe("")
   })
-  it("folds routine records, preserving validated changes, errors, pending and Mod UI", () => {
+  it("folds routine lookups, preserving validated changes, unconfirmed writes and Mod UI", () => {
     const scheduleCall = (id: string, action: string): Message => ({
       ...call(id, "bot_schedule"),
       tool_calls: [
@@ -812,6 +962,8 @@ describe("Bot execution presentation", () => {
       result("invalid-list", false, '[{"error":"failed"}]'),
       scheduleCall("failed-routine", "list"),
       result("failed-routine", true, "[]"),
+      scheduleCall("failed-save", "save"),
+      result("failed-save", true, "conflict"),
       scheduleCall("saved", "save"),
       result(
         "saved",
@@ -836,9 +988,9 @@ describe("Bot execution presentation", () => {
     ]
     expect([
       ...projectBotExecution(messages, false, new Set(["call-mod-routine"])).hiddenMessages
-    ]).toEqual(["list", "invalid-list"])
+    ]).toEqual(["list", "invalid-list", "failed-routine"])
     expect([
       ...projectBotExecution(messages, true, new Set(["call-mod-routine"])).hiddenMessages
-    ]).toEqual(["list", "invalid-list"])
+    ]).toEqual(["list", "invalid-list", "failed-routine", "failed-save"])
   })
 })

@@ -24,12 +24,15 @@ const UNKNOWN = "发送确认未收到，原消息和附件已保留。请重试
 export async function assertCurrentBotUserQuote(
   draft: QueuedMessage,
   botId: string,
-  client: Partial<Pick<BotClient, "messageReply">>
+  client: Partial<Pick<BotClient, "messageReply">>,
+  projectMainThreadId?: string
 ): Promise<void> {
   const saved = draft.botReplyTo
   if (saved?.role !== "user") return
   try {
-    const current = await client.messageReply?.(botId, saved.id)
+    const current = projectMainThreadId
+      ? await client.messageReply?.(botId, saved.id, undefined, projectMainThreadId)
+      : await client.messageReply?.(botId, saved.id)
     if (current?.id === saved.id && current.ordinal === saved.ordinal &&
         current.role === saved.role && current.text === saved.text) return
   } catch {
@@ -123,7 +126,8 @@ export class BotDraftSender {
     private readonly now = Date.now,
     private readonly target?: { botId: string; workId: string },
     private readonly skillDraftSourceThreadId?: string,
-    private readonly sendMessage: BotClient["send"] = input => this.client.send(input)
+    private readonly sendMessage: BotClient["send"] = input => this.client.send(input),
+    private readonly projectMainThreadId?: string
   ) {}
 
   stopPreparing(): void {
@@ -173,7 +177,8 @@ export class BotDraftSender {
           return
         }
         if (state === "admitting" || (state === "queued" &&
-            !await this.client.cancelQueuedImageInput?.(this.botId, check, workId))) {
+            !await this.client.cancelQueuedImageInput?.(this.botId, check, workId,
+              ...(!workId && this.projectMainThreadId ? [this.projectMainThreadId] : [])))) {
           this.reportDraftError(current, "图片消息已离开队列。若已开始生成，可停止当前运行。")
           return
         } else if (state === "queued") {
@@ -257,7 +262,8 @@ export class BotDraftSender {
 
   private assertTarget(draft: QueuedMessage): void {
     const reference = draft.botWorkReference
-    if (reference && (this.target || reference.botId !== this.botId || reference.group || draft.botSkillTarget))
+    if (reference && (this.target || reference.botId !== this.botId || reference.group || draft.botSkillTarget ||
+        (this.projectMainThreadId && reference.parentThreadId !== this.projectMainThreadId)))
       throw new Error(handoffTargetError)
     if (draft.botHandoffTarget &&
         (draft.botHandoffTarget.botId !== this.target?.botId ||
@@ -281,7 +287,7 @@ export class BotDraftSender {
 
   private requestReceipts(checks: BotRequestCheck[], workId?: string) {
     return workId ? this.client.requestReceipts(this.botId, checks, workId)
-      : this.client.requestReceipts(this.botId, checks)
+      : this.client.requestReceipts(this.botId, checks, ...(this.projectMainThreadId ? [undefined, this.projectMainThreadId] as const : []))
   }
 
   private async readReceipt(check: BotRequestCheck, workId?: string): Promise<BotRequestReceipt> {
@@ -361,6 +367,7 @@ export class BotDraftSender {
         const outcome = await authorizeAttachmentDelivery(allowTextOnly => {
           if (!this.client.preflightAttachments) throw new Error("当前主机无法核对附件范围")
           return this.client.preflightAttachments({ botId: this.botId, workId: this.target?.workId,
+            ...(this.projectMainThreadId ? { projectMainThreadId: this.projectMainThreadId } : {}),
             inputIds, userText: previous.userText, allowTextOnly,
             ...(previous.excerpts ? { excerpts: previous.excerpts } : {}) })
         }, recipients => current() && (previous.allowTextOnly === true && recipients.every(item =>
@@ -397,7 +404,7 @@ export class BotDraftSender {
         const original = draft
         const isCurrent = () => epoch === this.dispatchEpoch && this.queue.getQueuedMessage(original.id) === original
         try {
-          await assertCurrentBotUserQuote(draft, this.botId, quoteClient)
+          await assertCurrentBotUserQuote(draft, this.botId, quoteClient, this.projectMainThreadId)
         } catch (cause) {
           if (isCurrent()) this.report(botErrorMessage(cause))
           return

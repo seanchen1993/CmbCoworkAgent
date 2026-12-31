@@ -41,8 +41,18 @@ function readCanvasManifest(root) {
     seen.add(relative.toLowerCase())
     entries.set(relative, { path: relative, size: entry.size, sha256: entry.sha256 })
   }
-  for (const page of ["index.html", "decoder.html", "compile-dom.html", "export-codegen.html"]) {
+  for (const page of ["index.html", "decoder.html", "compile-dom.html", "export-codegen.html", "interactive-preview.html"]) {
     if (!entries.has(page)) throw new Error(`Design-canvas manifest is missing ${page}`)
+  }
+  const quickJsWasm = manifest.required?.quickjsWasm
+  if (
+    typeof quickJsWasm !== "string" ||
+    quickJsWasm.startsWith("/") ||
+    quickJsWasm.includes("\\") ||
+    !quickJsWasm.endsWith(".wasm") ||
+    !entries.has(quickJsWasm)
+  ) {
+    throw new Error("Design-canvas manifest is missing a valid required.quickjsWasm entry")
   }
   for (const asset of ["canvaskit", "taffy", "harfbuzz"]) {
     const filename = new RegExp(`(?:^|/)${asset}(?:-[^/]+)?\\.wasm$`)

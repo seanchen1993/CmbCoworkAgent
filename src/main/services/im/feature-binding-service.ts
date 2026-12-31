@@ -168,11 +168,14 @@ export class ImFeatureBindingService {
   }
 
   async listRemoteFeatures(
-    projectId: string, options?: { requireProjectDirectory?: boolean }
+    projectId: string, options?: { requireProjectDirectory?: boolean; strict?: boolean }
   ): Promise<ImRemoteFeatureListItem[]> {
     const projects = await this.listRemoteProjects(undefined, { ids: [projectId] })
-    if (!projects.some((project) => project.id === projectId)) return []
-    return this.readRemoteFeatures(projectId, options?.requireProjectDirectory)
+    if (!projects.some((project) => project.id === projectId)) {
+      if (options?.strict) throw new Error("当前无法读取项目特性目录")
+      return []
+    }
+    return this.readRemoteFeatures(projectId, options?.requireProjectDirectory, options?.strict)
   }
 
   /** Current catalog, not persisted grant snapshots. Read each project only once. */
@@ -206,9 +209,10 @@ export class ImFeatureBindingService {
     )
   }
 
-  private async readRemoteFeatures(projectId: string, requireProjectDirectory = false): Promise<ImRemoteFeatureListItem[]> {
+  private async readRemoteFeatures(projectId: string, requireProjectDirectory = false, strict = false): Promise<ImRemoteFeatureListItem[]> {
     const detail = await this.dependencies.getProjectDetail(projectId)
     if (detail.error) {
+      if (strict) throw new Error("项目特性目录读取失败，无法核实运行状态")
       console.warn("[IM] Remote Feature catalog unavailable:", { projectId, reason: detail.error })
       return []
     }

@@ -57,8 +57,13 @@ state.mode=value=>{setMode(value);setShow(true)};
 if(!show)return <p>Inspecting execution</p>;
 if(mode==='inspect')return <BotDialog threadId='group-live' inspect/>;
 if(mode==='private'||mode==='work')return <BotDialog key={mode} threadId={mode+'-live'}/>;
+if(mode==='room-single'||mode==='room-independent'){
+ const threadId=mode==='room-single'?'group-room-member':'group-room-member-work-run';
+ const origin={kind:'group',groupId:'room',...(mode==='room-independent'?{collaborationExecution:{parentThreadId:'group-room-member'}}:{})};
+ return <BotGroupQuestionBody key={mode} task={{id:'run',botId:'member',threadId,origin}} request={state.states[threadId].pendingUserInput}/>
+}
 if(mode!=='group')return <UserInputRequestDialog key={mode} presentation={mode==='native'?'workbench':'bot'} request={{...current,questions:current.questions.map(q=>({...q,allowMultiple:false}))}} onSubmit={response=>state.submissions.push(response)}/>;
-return <Virtuoso ref={list} style={{height:300,width:640}} data={Array.from({length:80},(_,i)=>i)} computeItemKey={(_,i)=>i} itemContent={(_,i)=>i===0?<BotGroupQuestionBody task={{threadId:'group-live'}} request={current}/>:<div style={{height:100}}>history row {i}</div>}/>}
+return <Virtuoso ref={list} style={{height:300,width:640}} data={Array.from({length:80},(_,i)=>i)} computeItemKey={(_,i)=>i} itemContent={(_,i)=>i===0?<BotGroupQuestionBody task={{threadId:'group-live',origin:{kind:'group'}}} request={current}/>:<div style={{height:100}}>history row {i}</div>}/>}
 const root=createRoot(document.getElementById('root'));state.unmount=()=>root.unmount();root.render(<App/>);`
     },
     bundle: true,
@@ -225,6 +230,29 @@ const root=createRoot(document.getElementById('root'));state.unmount=()=>root.un
     await page.locator('[data-bot-dialog="private-live"]').waitFor()
     await page.getByRole("button", { name: /^Alpha/ }).click()
     assert.equal((await page.evaluate(() => (window as any).questionFixture.submissions)).length, 6)
+    // The same member can wait in two different inboxes. Only the ordinary room turn accepts composer input.
+    await page.evaluate(() => {
+      const f = Reflect.get(window, "questionFixture")
+      for (const threadId of ["group-room-member", "group-room-member-work-run"]) {
+        f.patch(threadId, { pendingUserInput: {
+          requestId: threadId + "-question", threadId, createdAt: new Date().toISOString(),
+          questions: [{ id: "goal", question: "确认目标", options: [{ label: "原目标", description: "" }] }]
+        } })
+      }
+      f.mode("room-single")
+    })
+    await page.getByRole("button", { name: /原目标/ }).first().waitFor()
+    assert.equal(await custom.count(), 0)
+    await page.evaluate(() => Reflect.get(window, "questionFixture").mode("room-independent"))
+    await custom.fill("只检查第一批")
+    await custom.press("Enter")
+    const response = await page.evaluate(() => {
+      const f = Reflect.get(window, "questionFixture")
+      return { last: f.submissions.at(-1), pending: f.states["group-room-member"].pendingUserInput.requestId }
+    })
+    assert.equal(response.last.requestId, "group-room-member-work-run-question")
+    assert.equal(response.last.answers.goal.text, "只检查第一批")
+    assert.equal(response.pending, "group-room-member-question")
     const late = await page.evaluate(() => {
       const f = (window as any).questionFixture,
         id = "private-live"
@@ -250,7 +278,7 @@ const root=createRoot(document.getElementById('root'));state.unmount=()=>root.un
         listeners: f.listeners.size
       }
     })
-    assert.deepEqual(late, { replacementPreserved: "replacement", submissions: 6, listeners: 0 })
+    assert.deepEqual(late, { replacementPreserved: "replacement", submissions: 7, listeners: 0 })
     assert.deepEqual(errors, [])
     console.log(
       "Question drafts retained across Virtuoso recycling and actual inspector dialog edits; cleared on submit/cancel/replacement; private/work navigation retains separate drafts; native explicit and Bot single-choice submission preserved."

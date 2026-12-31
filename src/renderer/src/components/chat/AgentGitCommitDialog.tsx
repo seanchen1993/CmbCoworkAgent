@@ -154,9 +154,14 @@ export interface AgentGitRepositoryOption {
   gitRoot: string
 }
 
-interface AgentGitCommitDialogProps {
+export interface AgentCommitOutcome {
+  success: boolean
+  commitMessage?: string
+  error?: string
+}
+
+type AgentGitCommitDialogProps = {
   open: boolean
-  requestId: string
   independentWork?: boolean
   threadId: string
   workspacePath?: string | null
@@ -174,8 +179,23 @@ interface AgentGitCommitDialogProps {
   suggestedGitRepositories?: AgentGitRepositoryOption[]
   /** Where suggestedFilePaths came from. */
   suggestedFileSelectionSource?: "pathspec" | "staged"
-  onDismiss: (emptySelectionError?: string) => void
-}
+} & (
+  | {
+      // The broker resolves ordinary task approvals when Git commits.
+      requestId: string
+      onDismiss: (emptySelectionError?: string) => void
+      designReviewId?: never
+      onNoEligibleFiles?: never
+      onCommitted?: never
+    }
+  | {
+      requestId?: never
+      designReviewId: string
+      onNoEligibleFiles?: (message: string) => void
+      onCommitted: (outcome: AgentCommitOutcome) => void
+      onCancel: () => void
+    }
+)
 
 /**
  * Task-card commit dialog shown when the agent runs `git commit`. Mirrors the Git Panel's
@@ -183,22 +203,26 @@ interface AgentGitCommitDialogProps {
  * `workspace:commitWorktree` IPC, then reports the outcome back so the agent's tool call
  * resolves. The CMB commit-message format is built here so it stays consistent everywhere.
  */
-export function AgentGitCommitDialog({
-  open,
-  requestId,
-  independentWork = false,
-  threadId,
-  workspacePath,
-  suggestedMessage,
-  suggestedFilePaths,
-  suggestedFileBasePath,
-  suggestedGitWorktreePath,
-  commitBindingVersion,
-  reviewReason,
-  suggestedGitRepositories = [],
-  suggestedFileSelectionSource,
-  onDismiss
-}: AgentGitCommitDialogProps): React.JSX.Element {
+export function AgentGitCommitDialog(props: AgentGitCommitDialogProps): React.JSX.Element {
+  const {
+    open,
+    requestId,
+    independentWork = false,
+    threadId,
+    workspacePath,
+    designReviewId,
+    onNoEligibleFiles,
+    suggestedMessage,
+    suggestedFilePaths,
+    suggestedFileBasePath,
+    suggestedGitWorktreePath,
+    commitBindingVersion,
+    reviewReason,
+    suggestedGitRepositories = [],
+    suggestedFileSelectionSource,
+    onCommitted
+  } = props
+  const onDismiss = "onDismiss" in props ? props.onDismiss : props.onCancel
   const activeThreadIdRef = useRef(threadId)
   const diffListRequestIdRef = useRef(0)
   const emptySelectionResolvedRef = useRef(false)
@@ -211,7 +235,7 @@ export function AgentGitCommitDialog({
     if (!commitBindingVersion) return
     let active = true
     void window.api.taskCommitBinding
-      .read(threadId)
+      .read(designReviewId ? { kind: "design", id: threadId } : threadId)
       .then((binding) => {
         if (!active) return
         if (binding?.version === commitBindingVersion) setBoundCard(binding.cardNumber)
@@ -223,7 +247,7 @@ export function AgentGitCommitDialog({
     return () => {
       active = false
     }
-  }, [commitBindingVersion, threadId])
+  }, [commitBindingVersion, designReviewId, threadId])
   const [selectedGitWorktreePath, setSelectedGitWorktreePath] = useState<string | undefined>(() => {
     if (suggestedGitWorktreePath) return suggestedGitWorktreePath
     return suggestedGitRepositories.length === 1 ? suggestedGitRepositories[0].path : undefined
@@ -304,6 +328,7 @@ export function AgentGitCommitDialog({
       // 仅拉取文件列表与统计，diff 正文等用户在右侧查看某文件时再按需加载，
       // 避免一次性为所有变更文件串行计算 diff 导致打开提交弹窗很慢。
       .getGitPanelDiffs(threadId, {
+        designReviewId,
         includeDiffs: false,
         includeChangedFiles: true,
         statusUntrackedMode: "normal",
@@ -354,6 +379,7 @@ export function AgentGitCommitDialog({
     open,
     threadId,
     previewAttempt,
+    designReviewId,
     visibleFileLimit,
     initialSuggestedFilePaths,
     initialSuggestedFileBasePath,
@@ -387,6 +413,7 @@ export function AgentGitCommitDialog({
 
       try {
         const res = await window.api.workspace.getGitPanelFileDiff(threadId, filePath, {
+          designReviewId,
           worktreePath: commitWorktreePath,
           commitBindingVersion,
           commitPreviewRevision: diff?.commitPreviewRevision
@@ -440,7 +467,7 @@ export function AgentGitCommitDialog({
         }
       }
     },
-    [threadId, diff?.files, diff?.commitPreviewRevision, fileDiffLoadingPaths, commitWorktreePath, commitBindingVersion]
+    [threadId, diff?.files, diff?.commitPreviewRevision, fileDiffLoadingPaths, commitWorktreePath, commitBindingVersion, designReviewId]
   )
 
   useEffect(() => {
@@ -510,7 +537,9 @@ export function AgentGitCommitDialog({
       return
     }
     emptySelectionResolvedRef.current = true
-    onDismiss(AGENT_COMMIT_NO_ELIGIBLE_FILES_MESSAGE)
+    if (onNoEligibleFiles) onNoEligibleFiles(AGENT_COMMIT_NO_ELIGIBLE_FILES_MESSAGE)
+    else if (onCommitted) onCommitted({ success: false, error: AGENT_COMMIT_NO_ELIGIBLE_FILES_MESSAGE })
+    else onDismiss(AGENT_COMMIT_NO_ELIGIBLE_FILES_MESSAGE)
   }, [
     diff,
     commitBindingVersion,
@@ -518,6 +547,8 @@ export function AgentGitCommitDialog({
     fileSelectionPending,
     initialFileSelectionSource,
     onDismiss,
+    onCommitted,
+    onNoEligibleFiles,
     repositoryMissing,
     repositorySelectionRequired,
     selectedCommitFilePaths.length,
@@ -542,6 +573,7 @@ export function AgentGitCommitDialog({
           worktreePath: commitWorktreePath,
           agentInitiated: true,
           approvalRequestId: requestId,
+          designReviewId,
           commitBindingVersion,
           commitPreviewRevision: diff?.commitPreviewRevision
         }
@@ -554,6 +586,10 @@ export function AgentGitCommitDialog({
       if (result.warning) toast.warning(result.warning)
       // Remember the card actually committed with for this workspace.
       if (!commitBindingVersion) workspaceCard.persistNow(cardValue)
+      if (onCommitted) {
+        setRunning(false)
+        onCommitted({ success: true, commitMessage: finalMessage })
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "提交失败")
       setRunning(false)

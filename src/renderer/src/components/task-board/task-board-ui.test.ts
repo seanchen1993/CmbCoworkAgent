@@ -10,7 +10,7 @@ import { TaskCard } from "./TaskCard"
 import { TaskCreateDialog } from "./TaskCreateDialog"
 import { ProjectBotBindingSection } from "./ProjectBotBindingSection"
 import { TaskDetailDrawer } from "./TaskDetailDrawer"
-import { answerBoardQuestion, boardCreationState, completeAgedBoardWorks, openBoardExecution, readBoardQuestion, sendBoardProgress, splitBoardColumn, taskDraftFields } from "./board-actions"
+import { readBoardWork, answerBoardQuestion, boardCreationState, completeAgedBoardWorks, openBoardExecution, readBoardQuestion, sendBoardProgress, splitBoardColumn, taskDraftFields } from "./board-actions"
 import { makeBoardQuery, nextBoardQuery } from "./use-task-board"
 
 vi.mock("@radix-ui/react-dialog", async importOriginal => ({
@@ -69,6 +69,16 @@ const multiQuestion: BotWorkQuestion = {
 }
 
 describe("任务看板交互", () => {
+  it("历史链接和缓存选中项必须匹配当前项目与负责 Bot", async () => {
+    const row = { id: "work", projectId: "A", botId: "owner" } as import("../../../../shared/bots/work").BotBoardWorkItem
+    const board = { get: async () => row }
+    await expect(readBoardWork(board, "work", "A", "owner")).resolves.toBe(row)
+    await expect(readBoardWork(board, "work")).resolves.toBe(row)
+    await expect(readBoardWork(board, "work", "B")).rejects.toThrow("当前项目")
+    await expect(readBoardWork(board, "work", "A", "other")).rejects.toThrow("当前项目")
+    await expect(readBoardWork(board, "other", "A", "owner")).rejects.toThrow("当前项目")
+  })
+
   it("T05 在抽屉定时与同步页签显示人类计划、Bot 预约和立即执行一次，并在详情顶部显示下次提醒时间", () => {
     const plan: BotSchedule = {
       id: "human-plan", botId: "bot-a", workId: "work-1", frequency: "weekdays", runAtTime: "09:00",
@@ -123,6 +133,8 @@ describe("任务看板交互", () => {
       }))
       expect(markup).toContain("要检查哪个分组？")
       expect(markup).toContain("全部分组")
+      expect(markup).not.toContain("需要你处理 · 待回答问题")
+      expect(markup).not.toContain("等待确认检查范围")
       expect(markup).toContain(`placeholder="${placeholder}"`)
     } finally {
       mocks.pendingQuestion = undefined
@@ -248,7 +260,7 @@ describe("任务看板交互", () => {
     const approval = boardWork({ id: "approval", updatedAt: 0, pendingApprovalRequestId: "approval-1" })
     const running = boardWork({ id: "running", updatedAt: 0, executionState: "running" })
     const idle = boardWork({ id: "idle", updatedAt: 0 })
-    expect(splitBoardColumn([approval, running, idle], false, now))
+    expect(splitBoardColumn([approval, running, idle], now))
       .toEqual({ visible: [approval, running], aged: [idle] })
   })
 
@@ -257,42 +269,50 @@ describe("任务看板交互", () => {
       client,
       scope: "project", projectId: "A", onRequestBindBot: vi.fn(), onOpenWorkThread: vi.fn()
     }))
-    expect(view).toContain("先选一个负责 Bot，即可创建项目任务")
-    expect(view).toContain("绑定负责 Bot")
+    expect(view).toMatch(/请先绑定<button[^>]*underline[^>]*>负责 Bot<\/button>，再创建项目任务/)
+    expect(view).not.toContain(">绑定负责 Bot<")
     expect(view).toMatch(/<button[^>]*disabled=""[^>]*>.*新建任务/)
     expect(boardCreationState("A", undefined)).toBe("loading")
     expect(boardCreationState(undefined, null)).toBe("ready")
   })
 
-  it("极简建卡表单按项目归属校验字段", () => {
-    expect(taskDraftFields(" ", "目标", "bot")).toEqual({ error: "请填写任务标题。" })
+  it("新建任务沿用 Bot 自动标题，保留完整要求与项目归属", () => {
+    expect(taskDraftFields(" ", "  ## 核对订单。附上明细\n按日期排序  ", "bot")).toEqual({
+      input: { title: "核对订单", goal: "## 核对订单。附上明细\n按日期排序", botId: "bot" }
+    })
+    expect(taskDraftFields("", "核对 https://example.test/report", "ignored", "A")).toEqual({
+      input: { title: "核对 网页", goal: "核对 https://example.test/report", projectId: "A" }
+    })
     expect(taskDraftFields("标题", " ", "bot")).toEqual({ error: "请填写任务要求。" })
     expect(taskDraftFields("标题", "目标", "")).toEqual({ error: "请选择负责 Bot。" })
     expect(taskDraftFields(" 标题 ", "目标 ", "", "A")).toEqual({ input: { title: "标题", goal: "目标", projectId: "A" } })
     expect(taskDraftFields("标题", "目标", "bot")).toEqual({ input: { title: "标题", goal: "目标", botId: "bot" } })
     for (const projectId of ["A", undefined]) {
       const markup = renderToStaticMarkup(createElement(TaskCreateDialog, {
-        projectId, bots: [], onClose: vi.fn(), onCreate: vi.fn()
+        client, projectId, bots: [], refreshBots: vi.fn(), onClose: vi.fn(), onCreate: vi.fn()
       }))
-      expect(markup).toContain("任务标题")
-      expect(markup).toContain("任务要求")
-      expect(markup.includes('>负责 Bot</label>')).toBe(!projectId)
+      expect(markup).toContain("自定义任务标题")
+      expect(markup).not.toContain("<input")
+      expect(markup).toContain('aria-label="任务要求"')
+      expect(markup.includes("新建 Bot")).toBe(!projectId)
       expect(markup).not.toMatch(/技能|截止时间|结单策略/)
     }
   })
 
-  it.each([["chat", "聊天交办"], ["manual", "手动创建"], ["feature", "特性卡"]] as const)("渲染 %s 卡片来源", (taskOriginKind, label) => {
-    expect(renderToStaticMarkup(createElement(TaskCard, { work: boardWork({ taskOriginKind }), onOpen: vi.fn() }))).toContain(label)
+  it.each([["chat", "Bot 创建"], ["manual", "手动创建"], ["feature", "特性卡"]] as const)("渲染 %s 卡片来源", (taskOriginKind, label) => {
+    const card = renderToStaticMarkup(createElement(TaskCard, { work: boardWork({ taskOriginKind }), onOpen: vi.fn() }))
+    expect(card).toContain(label)
+    // Static markup retains the original text even when the badge uppercases it on screen.
+    expect(card).not.toMatch(new RegExp(`\\buppercase\\b[^>]*>${label}<`))
   })
 
-  it("隐藏聊天交办使用后端查询筛选，分页沿用同一搜索和过滤条件", () => {
-    const visible = makeBoardQuery("project", "A", " 进度 ", false)
-    expect(visible).toEqual({ scope: "project", projectId: "A", search: "进度" })
-    const hidden = makeBoardQuery("project", "A", " 进度 ", true)
-    expect(hidden.hideChatOrigin).toBe(true)
-    expect(nextBoardQuery(hidden, "done", "next-done")).toEqual({ ...hidden, doneCursor: "next-done" })
-    expect(nextBoardQuery(hidden, "in_progress", "next-active")).toEqual({ ...hidden, activeCursor: { in_progress: "next-active" } })
-    expect(splitBoardColumn([boardWork()], true).visible).toEqual([])
+  it("看板分页沿用同一搜索条件，保留聊天交办", () => {
+    const query = makeBoardQuery("project", "A", " 进度 ")
+    expect(query).toEqual({ scope: "project", projectId: "A", search: "进度" })
+    expect(nextBoardQuery(query, "done", "next-done")).toEqual({ ...query, doneCursor: "next-done" })
+    expect(nextBoardQuery(query, "in_progress", "next-active")).toEqual({ ...query, activeCursor: { in_progress: "next-active" } })
+    const chat = boardWork({ taskOriginKind: "chat", updatedAt: Date.now() })
+    expect(splitBoardColumn([chat]).visible).toEqual([chat])
   })
 
   it("只收纳进行中的老化聊天卡，并按收纳集合请求批量完成", async () => {
@@ -301,7 +321,7 @@ describe("任务看板交互", () => {
     const fresh = boardWork({ id: "new", updatedAt: now })
     const notChat = boardWork({ id: "manual", taskOriginKind: "manual" })
     const blocked = boardWork({ id: "blocked", boardStatus: "blocked" })
-    const groups = splitBoardColumn([aged, fresh, notChat, blocked], false, now)
+    const groups = splitBoardColumn([aged, fresh, notChat, blocked], now)
     expect(groups).toEqual({ aged: [aged], visible: [fresh, notChat, blocked] })
     const batchComplete = vi.fn(async () => ({ completedIds: ["old"], skippedIds: [] }))
     expect(await completeAgedBoardWorks({ batchComplete }, groups.aged)).toEqual({ completed: 1, skipped: 0 })
@@ -310,7 +330,7 @@ describe("任务看板交互", () => {
 
   it("审批卡留在进行中并带批准角标", () => {
     const work = boardWork({ pendingApprovalRequestId: "approval", updatedAt: 100 })
-    const { visible } = splitBoardColumn([work], false, 100)
+    const { visible } = splitBoardColumn([work], 100)
     expect(visible[0].boardStatus).toBe("in_progress")
     const markup = renderToStaticMarkup(createElement(TaskCard, { work, onOpen: vi.fn() }))
     expect(markup).toContain("待你批准操作")
@@ -338,7 +358,7 @@ describe("任务看板交互", () => {
     expect(fromHarness).toHaveBeenCalledExactlyOnceWith(started)
   })
 
-  it("默认聚焦 4 个活跃列，通过视图设置打开显示已完成/已取消任务后展示已完成和已取消列", () => {
+  it("默认聚焦 4 个活跃列，支持隐藏视图设置入口", () => {
     const defaultMarkup = renderToStaticMarkup(createElement(ProjectTaskBoard, {
       client, scope: "all", onRequestBindBot: vi.fn(), onOpenWorkThread: vi.fn()
     }))
@@ -354,14 +374,6 @@ describe("任务看板交互", () => {
       client, scope: "all", hideViewSettings: true, onRequestBindBot: vi.fn(), onOpenWorkThread: vi.fn()
     }))
     expect(hiddenToolbarSettings).not.toContain('aria-label="视图设置"')
-
-    const expandedMarkup = renderToStaticMarkup(createElement(ProjectTaskBoard, {
-      client, scope: "all",
-      preferences: { search: "", hideChatOrigin: false, selectedWorkId: null, showClosedColumns: true },
-      onRequestBindBot: vi.fn(), onOpenWorkThread: vi.fn()
-    }))
-    expect(expandedMarkup).toContain('aria-label="已完成"')
-    expect(expandedMarkup).toContain('aria-label="已取消"')
   })
 
   it("待办卡片提供悬浮快捷开始按钮并带有状态语义左侧色条", () => {

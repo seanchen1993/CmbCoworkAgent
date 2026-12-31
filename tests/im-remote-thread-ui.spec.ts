@@ -87,6 +87,7 @@ function testRemoteThreadsHaveStableSourceAndModeLabels(): void {
     "src/renderer/src/components/chat/ThreadRemoteAccessSwitcher.tsx"
   )
   const remoteAccess = source("src/renderer/src/lib/builtin-robot-remote-access.ts")
+  const settings = source("src/renderer/src/components/chat/ConversationSettingsPopover.tsx")
   const harnessBoard = source("src/renderer/src/components/harness-board/HarnessBoardView.tsx")
   assert(chat.includes('remoteThreadInfo.kind === "inbox" ? "招乎默认聊天" : "远程会话"'))
   assert(!chat.includes("远程 Feature"))
@@ -138,18 +139,21 @@ function testRemoteThreadsHaveStableSourceAndModeLabels(): void {
   assert(chat.includes("ThreadRemoteAccessSwitcher"))
   const yoloBadge = chat.indexOf('aria-label="YOLO 模式已开启"')
   const accessBadge = chat.indexOf("<ThreadRemoteAccessBadge />")
-  const settingsButton = chat.indexOf('aria-label="更多会话设置"')
+  const settingsButton = chat.indexOf("<ConversationSettingsPopover")
   assert(yoloBadge >= 0 && yoloBadge < accessBadge && accessBadge < settingsButton)
+  assert(settings.includes('aria-label="更多会话设置"'))
   assert(chat.includes("<ThreadRemoteAccessBadge collapsed />"))
   assert(chat.includes('setShowCustomizeView(true, "robot")'))
-  const sessionSettingsIndex = chat.indexOf('id="composer-session-settings-title"')
+  const sessionSettingsIndex = chat.indexOf("sessionControls={", settingsButton)
   const remoteAccessSwitcherIndex = chat.indexOf("<ThreadRemoteAccessSwitcher")
-  const promptSettingsIndex = chat.indexOf("{showComposerPromptSection &&", sessionSettingsIndex)
+  const promptSettingsIndex = chat.indexOf("promptControls={", sessionSettingsIndex)
   assert(
-    sessionSettingsIndex < remoteAccessSwitcherIndex &&
+    sessionSettingsIndex > settingsButton &&
+      sessionSettingsIndex < remoteAccessSwitcherIndex &&
       remoteAccessSwitcherIndex < promptSettingsIndex,
     "the Zhaohu access entry must sit in the session settings menu"
   )
+  assert.match(settings, /会话行为[\s\S]*?\{sessionControls\}[\s\S]*?提示词与约束/u)
   assert.equal(
     chat.match(/<ThreadRemoteAccessSwitcher/gu)?.length,
     1,

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type RefObject } from "react"
+import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react"
 
 interface Position {
   group?: string
@@ -17,12 +17,20 @@ export function useSidebarPosition(
 ) {
   const [position, setPosition] = useState<Position>({})
   const offsets = useRef<{ selector: string; offset: number }[]>([])
+  const paused = useRef(false)
+  const recapture = useRef<() => void>(undefined)
+  const pauseCapture = useCallback((pause: boolean) => {
+    if (paused.current === pause) return
+    paused.current = pause
+    offsets.current = []
+    if (!pause) recapture.current?.()
+  }, [])
   useLayoutEffect(() => {
     const viewport = ref.current?.querySelector<HTMLElement>("[data-radix-scroll-area-viewport]")
     if (!enabled || !viewport) return
     let frame = 0
     function capture() {
-      if (!viewport) return
+      if (!viewport || paused.current) return
       const focus = document.activeElement?.closest<HTMLElement>("[data-sidebar-thread-id]")
       const next: Position = {}
       if (focus && viewport.contains(focus)) {
@@ -62,13 +70,16 @@ export function useSidebarPosition(
       )
     }
     const schedule = () => {
+      if (paused.current) return
       cancelAnimationFrame(frame)
       frame = requestAnimationFrame(capture)
     }
+    recapture.current = schedule
     viewport.addEventListener("scroll", schedule)
     viewport.addEventListener("focusin", schedule)
     viewport.addEventListener("focusout", schedule)
     return () => {
+      recapture.current = undefined
       cancelAnimationFrame(frame)
       viewport.removeEventListener("scroll", schedule)
       viewport.removeEventListener("focusin", schedule)
@@ -89,5 +100,5 @@ export function useSidebarPosition(
       break
     }
   }, [rows, pins, enabled, ref, explicit])
-  return position
+  return { position, pauseCapture }
 }

@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, Folder, FolderOpen, MessageCircle } from "lucide-react"
+import { ChevronDown, ChevronRight, Folder, FolderOpen, MessageCircle, Pin } from "lucide-react"
 import type { BotDefinition, BotProjectConversation } from "../../../../shared/bots/contracts"
 import { BotAvatar } from "./BotAvatar"
 import { SidebarTime } from "./BotImConversationRows"
@@ -22,9 +22,10 @@ function compactRows(rows: readonly ProjectRow[], selectedProjectId?: string) {
 }
 
 export function BotProjectConversationRows({
-  rows, selectedProjectId, searching, mode = "compact", onModeChange, onSelect
+  rows, pinnedIds = [], selectedProjectId, searching, mode = "compact", onModeChange, onSelect
 }: {
   rows: readonly ProjectRow[]
+  pinnedIds?: string[]
   selectedProjectId?: string
   searching: boolean
   mode?: ListMode
@@ -61,11 +62,12 @@ export function BotProjectConversationRows({
       )}
       {visible.map(({ project, bot }) => {
         const selected = selectedProjectId === project.projectId
-        const Icon = selected ? FolderOpen : Folder
+        const pinned = pinnedIds.includes(project.projectId)
+        const Icon = pinned ? Pin : selected ? FolderOpen : Folder
         const summary = project.activity?.preview
         const label = `${PROJECT_SECTION_LABEL}：${project.projectName}，负责 Bot：${bot.name}` +
           (project.groupLabel ? `，已绑定招乎群「${project.groupLabel}」` : "") +
-          (project.unread ? "，未读动态" : "")
+          (pinned ? "，已置顶" : "") + (project.unread ? "，未读动态" : "")
         return (
           <button key={project.projectId} type="button" className="bot-project-row"
             data-bot-row-key={`project:${project.projectId}`}

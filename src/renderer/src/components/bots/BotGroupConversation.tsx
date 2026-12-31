@@ -29,7 +29,8 @@ import { BotQuestionHistory } from "./BotQuestionHistory"
 import { BotGroupQuestionAnswer } from "./BotGroupQuestionAnswer"
 import { BotGroupSearch } from "./BotGroupSearch"
 import { botGroupQuestionHistory, botGroupQuestionReplies } from "@/lib/bot-question-history"
-import { botGroupActiveTasks } from "@/lib/bot-group-question"
+import { GroupComposerActions, type GroupExecution } from "./GroupComposerActions"
+import { botGroupActiveTasks, botGroupBackgroundMembers } from "@/lib/bot-group-question"
 import { useGroupQuestions, type BotGroupPendingQuestion } from "./use-group-questions"
 import { BotMentionLabel } from "./BotMentionLabel"
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react"
@@ -37,7 +38,6 @@ import { useBotMessageEntrances } from "@/lib/use-bot-message-entrances"
 import { BotMessageEntrance } from "./BotMessageEntrance"
 import {
   ArrowDown,
-  ArrowUp,
   ChevronRight,
   FolderOpen,
   Loader2,
@@ -45,7 +45,6 @@ import {
   Monitor,
   Plus,
   Settings2,
-  Square,
   X
 } from "lucide-react"
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso"
@@ -58,6 +57,7 @@ import {
   ChatFileWorkspaceContext,
   ChatPresentationContext
 } from "@/components/chat/chat-presentation-context"
+import { usesBotGroupMemberThread } from "../../../../shared/bots/contracts"
 import type {
   BotClient,
   BotAttachmentRecipient,
@@ -104,6 +104,7 @@ export function BotGroupConversation({
   userInitials,
   tasks,
   backgroundThreads = [],
+  collaborationThreads = [],
   revision,
   client,
   onEdit,
@@ -119,6 +120,7 @@ export function BotGroupConversation({
   userInitials: string
   tasks: BotTask[]
   backgroundThreads?: string[]
+  collaborationThreads?: string[]
   revision: number
   client: BotClient
   onEdit(): void
@@ -363,15 +365,27 @@ export function BotGroupConversation({
     }
   }
   const running = botGroupActiveTasks(group.id, tasks)
-  const backgroundMembers = group.memberIds.filter((id) =>
-    backgroundThreads.includes(`group-${group.id}-${id}`)
-  )
+  const [stopping, setStopping] = useState(false)
+  const backgroundMembers = botGroupBackgroundMembers(group, backgroundThreads, collaborationThreads)
+  const executing = running.length > 0 || backgroundMembers.length > 0
+  const stop = async () => {
+    if (stopping) return
+    setStopping(true)
+    try {
+      await client.stopGroup(group.id)
+    } catch (cause) {
+      if (mounted.current) setError(botErrorMessage(cause))
+    } finally {
+      if (mounted.current) setStopping(false)
+    }
+  }
   const activityTask =
     running.find((task) => task.state === "running") ??
     (backgroundMembers.length
       ? undefined
       : (running.find((task) => task.state === "waiting_user") ?? running[0]))
-  const activityBot = bots.find((bot) => bot.id === (activityTask?.botId ?? backgroundMembers[0]))
+  const activity = activityTask ?? backgroundMembers[0]
+  const activityBot = bots.find((bot) => bot.id === activity?.botId)
   useEffect(() => {
     let disposed = false,
       pending = false,
@@ -1010,11 +1024,11 @@ export function BotGroupConversation({
                 </button>
               )}
             </div>
-            {(running.length > 0 || backgroundMembers.length > 0) && (
+            {executing && (
               <div className="bot-group-progress">
                 {activityBot && (
                   <BotRuntimeAvatar
-                    threadId={activityTask?.threadId ?? `group-${group.id}-${activityBot.id}`}
+                    threadId={activity.threadId}
                     color={activityBot.color}
                     shape={activityBot.shape}
                     size={28}
@@ -1041,25 +1055,19 @@ export function BotGroupConversation({
                     </span>
                   ))}
                   {backgroundMembers
-                    .filter((id) => !running.some((task) => task.botId === id))
-                    .map((id) => (
-                      <span key={id}>
-                        {running.length > 0 && "；"}
-                        {bots.find((bot) => bot.id === id)?.name ?? "Bot"} 正在工作…
+                    .filter(({ botId }) => !running.some((task) => task.botId === botId))
+                    .map(({ botId, collaborating }, index) => (
+                      <span key={botId}>
+                        {(running.length > 0 || index > 0) && "；"}
+                        {bots.find((bot) => bot.id === botId)?.name ?? "Bot"}
+                        {collaborating ? " 正在协作…" : " 正在工作…"}
                       </span>
                     ))}
                 </div>
-                <button
-                  aria-label="停止群聊工作"
-                  onClick={() =>
-                    void client.stopGroup(group.id).catch((cause) => setError(botErrorMessage(cause)))
-                  }
-                >
-                  <Square size={13} />
-                </button>
               </div>
             )}
             <GroupComposer
+              execution={executing ? { label: "停止群聊工作", stopping, stop } : undefined}
               onDeliveryPresented={onDeliveryPresented}
               client={client}
               draftKey={draftKey}
@@ -1076,7 +1084,7 @@ export function BotGroupConversation({
               readAttachmentImages={readAttachmentImages}
               send={send}
               jumpToReply={jumpToReply}
-              hasQuestions={questions.length > 0}
+              hasQuestions={questions.some(({ task }) => usesBotGroupMemberThread(task))}
             />
           </BotMessageReactionsProvider>
         )}
@@ -1165,6 +1173,7 @@ function useGroupDeliveryCheck(client: BotClient, requestKey: string, recipientE
 }
 
 function GroupComposer({
+  execution,
   onDeliveryPresented,
   client,
   draftKey,
@@ -1187,6 +1196,7 @@ function GroupComposer({
   draftKey: string
   group: BotGroup
   members: BotDefinition[]
+  execution?: GroupExecution
   busy: boolean
   attaching: boolean
   jobs: ReturnType<typeof useComposerFileJobs>
@@ -1204,6 +1214,7 @@ function GroupComposer({
   const draft = useBotGroupDrafts((state) => state.drafts[draftKey] ?? EMPTY_GROUP_DRAFT)
   useDraftDocumentLifetime(draftKey, draft.attachments)
   const input = draft.text
+  const hasContent = !!input.trim() || draft.attachments.length > 0
   const [expandedInput, setExpandedInput] = useState(false)
   const mentioned = groupMessageRecipients(draft.mentions, group.memberIds, {
     targets: draft.targets,
@@ -1348,21 +1359,13 @@ function GroupComposer({
           onPasteFiles={(files) => void attach(files)}
           onPasteInputs={onPasteInputs}
         />
-        {(input.trim().length > 0 || draft.attachments.length > 0 || draft.sending) && (
-          <button
-            type="submit"
-            className="bot-group-send"
-            disabled={
-              draft.sending ||
-              attaching || jobs.blocked ||
-              (!input.trim() && !draft.attachments.length) ||
-              (!retrying && !targets.length)
-            }
-            aria-label="发送群聊消息"
-          >
-            {draft.sending ? <Loader2 size={18} className="animate-spin" /> : <ArrowUp size={20} />}
-          </button>
-        )}
+        <GroupComposerActions
+          label="发送群聊消息"
+          execution={execution}
+          sending={draft.sending}
+          hasContent={hasContent}
+          canSend={hasContent && !draft.sending && !attaching && !jobs.blocked && (retrying || targets.length > 0)}
+        />
       </div>
       {!retrying && mentioned.error && (
         <p role="alert" className="text-xs text-destructive">

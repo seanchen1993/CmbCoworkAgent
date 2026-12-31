@@ -37,17 +37,20 @@ try {
   await writeFile(
     configPath,
     `
-import config from "./electron.vite.config"
+import projectConfig from "./electron.vite.config"
 const out = ${JSON.stringify(out)}
-export default Object.fromEntries(["main","preload","renderer"].map((name) => [
-  name, {
-    ...config[name],
-    envDir: ${JSON.stringify(envDir)},
-    envPrefix: "BOT_TEST_BUILD_UNUSED_",
-    cacheDir: out + "/cache/" + name,
-    build: { ...config[name]?.build, outDir: out + "/" + name, emptyOutDir: true }
-  }
-]))
+export default async (env) => {
+  const config = await (typeof projectConfig === "function" ? projectConfig(env) : projectConfig)
+  return Object.fromEntries(["main","preload","renderer"].map((name) => [
+    name, {
+      ...config[name],
+      envDir: ${JSON.stringify(envDir)},
+      envPrefix: "BOT_TEST_BUILD_UNUSED_",
+      cacheDir: out + "/cache/" + name,
+      build: { ...config[name]?.build, outDir: out + "/" + name, emptyOutDir: true }
+    }
+  ]))
+}
 `
   )
   await run(

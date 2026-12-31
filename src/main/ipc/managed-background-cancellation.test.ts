@@ -126,6 +126,42 @@ function loadWorkerCancel(
   }
 }
 
+it("releases repetition reminder history only when the owning turn has ended", async () => {
+  const source = readFileSync(resolve("src/main/ipc/agent.ts"), "utf8")
+  const start = source.indexOf("async function settlePhysicalAgentRun(")
+  const code = ts.transpileModule(source.slice(start, source.indexOf("function getAllEnabledHooksForInterrupt", start)), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const state: { repetition?: object } = {}
+  const deps = {
+    turnStates: new Map([["thread", state]]), shouldDisposeTurnState: () => true,
+    physicalRunHasSuccessor: vi.fn(() => false), hasPendingApprovalForThread: vi.fn(() => false),
+    hasPendingUserInputForThread: vi.fn(() => false), userStoppedDesktopSignals: new WeakSet<AbortSignal>(),
+    runPostRunMaintenanceInBackground: vi.fn(),
+    runSettlementPhases: ({ phases }: Parameters<typeof runSettlementPhases>[0]) =>
+      runSettlementPhases({ phases: phases.filter(p => p.name === "dispose-turn-state"), resolveSettlement: vi.fn() })
+  }
+  const settle = new Function(...Object.keys(deps), `${code}\nreturn settlePhysicalAgentRun`)(...Object.values(deps))
+  const controller = new AbortController()
+  const receipts = { results: { clearHistory: vi.fn() } }
+  async function retained(terminalCode?: string) {
+    state.repetition = receipts
+    await settle({ threadId: "thread", controller, terminalCode, turnStateShouldDispose: true, disposeTurnState: vi.fn() })
+    return state.repetition
+  }
+  for (const code of ["normal", "hook_halt", "failure_fuse"]) expect(await retained(code)).toBeUndefined()
+  expect(receipts.results.clearHistory).toHaveBeenCalledTimes(3)
+  for (const code of [undefined, "unknown", "provider_error"]) expect(await retained(code)).toBe(receipts)
+  for (const guard of [deps.physicalRunHasSuccessor, deps.hasPendingApprovalForThread, deps.hasPendingUserInputForThread]) {
+    guard.mockReturnValueOnce(true)
+    expect(await retained("normal")).toBe(receipts)
+  }
+  expect(receipts.results.clearHistory).toHaveBeenCalledTimes(3)
+  deps.userStoppedDesktopSignals.add(controller.signal)
+  expect(await retained()).toBeUndefined()
+  expect(receipts.results.clearHistory).toHaveBeenCalledTimes(4)
+})
+
 describe("managed background cancellation IPC wiring", () => {
   it("forwards an actual worker cancellation and keeps cancelled notifications dismissed", async () => {
     const { execute, cancelWorkers, cancelManaged, dismissNotifications } = loadWorkerCancel()

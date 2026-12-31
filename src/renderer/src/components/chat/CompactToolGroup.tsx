@@ -47,6 +47,7 @@ import { compactEditOccurrences, compactSubmissionPreview, workflowDraftDiagnost
 import { countRequestedEditLines, type SavedEditReplacement } from "@/lib/diff-utils"
 import { CompactEditDetail, openCompactFileForTool, readCompactFileReview } from "./compact-edit-detail"
 import { CodeViewer } from "../tabs/CodeViewer"
+import { compactPhaseSummary, toolPhaseLabel } from "@/lib/live-tool-phases"
 import { CompactToolDetail } from "./compact-tool-detail"
 import { useThrottledStreamingText } from "./StreamingMarkdown"
 import { buildStreamingMarkdownRenderPlan } from "@/lib/streaming-markdown-schedule"
@@ -206,7 +207,10 @@ function activityOf(item: CompactItem, props: GroupProps, actualPath?: string) {
   const status = statusOf(item, props.group.running, props.toolStates, props.toolResults)
   const applied = item.category === "change" && status === "completed" &&
     hasCompactFileMutationReceipt(name, props.toolResults?.get(item.key)?.content)
-  const label = (status === "queued" && "等待执行") ||
+  const label = toolPhaseLabel(state) ||
+    (status === "awaiting_approval" && "等待确认") ||
+    (status === "returned" && "已返回，等待汇总") ||
+    (status === "queued" && "等待执行") ||
     ((issues[status] || status === "result_unloaded") && verbs[name]?.[1].replace(/^已/, "")) ||
     (name === "edit_file" && isInFlightEdit(status) && "正在编辑") ||
     verbs[name]?.[status === "running" || (item.category === "change" && !applied) ? 0 : 1] || name
@@ -1666,7 +1670,8 @@ function CompactToolGroupView(props: GroupProps) {
       return next
     })
   }, [isEditSourceCurrent])
-  const { issueCategories, pendingCategories, unverifiedChange, latestActive, editPaths, actualFileCount, possibleAliases } = useMemo(() => {
+  const { issueCategories, pendingCategories, unverifiedChange, latestActive, editPaths,
+    actualFileCount, possibleAliases, phaseSummary } = useMemo(() => {
     let issueCategories: Set<CompactItem["category"]> | undefined
     let pendingCategories: Set<CompactItem["category"]> | undefined
     let unverifiedChange = false
@@ -1707,7 +1712,8 @@ function CompactToolGroupView(props: GroupProps) {
     if (changeCount === 1 && !running && !unverifiedChange && !issueCategories?.has("change")) actualFileCount = 1
     return {
       issueCategories, pendingCategories, unverifiedChange, latestActive, editPaths: editPaths ?? noEditPaths,
-      actualFileCount, possibleAliases
+      actualFileCount, possibleAliases,
+      phaseSummary: compactPhaseSummary(items, toolStates, toolResults)
     }
   }, [items, running, toolStates, toolResults, reviewedPaths, writeTargets, group.workspacePath, group.windowsPaths])
   const files = useMemo(() => group.changeFiles && !possibleAliases
@@ -1729,7 +1735,8 @@ function CompactToolGroupView(props: GroupProps) {
       </div>
     )
   }
-  const runningPreview = current && {
+  const progress = !open && phaseSummary
+  const runningPreview = current && !progress && {
     ...activityOf(current, props),
     key: current.key,
     category: current.category,
@@ -1737,7 +1744,7 @@ function CompactToolGroupView(props: GroupProps) {
     reasoningTiming: current.reasoningTiming
   }
   const Icon = iconOf(group.representative, props.messages)
-  const showChanges = !runningPreview && !open && !checkingTargets && files.length > 0
+  const showChanges = !progress && !runningPreview && !open && !checkingTargets && files.length > 0
   const groupStatistics = actualFileCount
     ? group.statistics.replace(/(修改) \d+ 次/, `$1 ${actualFileCount} 文件`)
     : checkingTargets ? group.statistics.replace(/修改 \d+ 次/, "修改文件") : group.statistics
@@ -1747,8 +1754,9 @@ function CompactToolGroupView(props: GroupProps) {
           issueCategories?.has(summaryCategory[verb]) || (verb === "修改" && unverifiedChange)
             ? `尝试${verb} ` : completed) + (issueCategories ? "（含异常）" : "")
     : groupStatistics
+  const summary = progress ? statistics + " · " + progress : statistics
   const visibleStatistics = showChanges && files.length === 1 && statistics === "已修改 1 文件"
-    ? "已修改" : statistics
+    ? "已修改" : summary
   return (
     <div className="compact-tools" data-compact-group={group.key}>
       <div className="compact-line compact-summary">
@@ -1758,9 +1766,9 @@ function CompactToolGroupView(props: GroupProps) {
           className="compact-summary-toggle"
           aria-expanded={open}
           aria-controls={panelId}
-          aria-label={statistics}
+          aria-label={summary}
           data-summary-group-trigger
-          title={statistics}
+          title={summary}
           onClick={toggleOpen}
         >
           {runningPreview ? (

@@ -2,7 +2,7 @@ import { parse, parseFragment, type DefaultTreeAdapterTypes as Tree } from "pars
 import ts from "typescript"
 import { designAttr, designSourceNodes } from "../../../shared/design-node-ids"
 import { elements } from "../../../shared/design-tweaks"
-import { sourceHash } from "./document-index"
+import { sourceHash } from "./document-source"
 import type { DesignEditableNode } from "../../../shared/design-edit"
 import { applyHtmlSourceEdits } from "../../../shared/design-html-mutations"
 

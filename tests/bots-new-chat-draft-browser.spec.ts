@@ -12,6 +12,8 @@ async function main() {
       contents: `
 import React,{useState} from 'react';import {createRoot} from 'react-dom/client';
 import {BotsWorkspace} from './src/renderer/src/components/bots/BotsWorkspace';
+import {BotSurfaceSwitcher} from './src/renderer/src/components/task-board/BotSurfaceSwitcher';
+import {TaskBoardSidebar} from './src/renderer/src/components/task-board/TaskBoardSidebar';
 import {useBotViewStore} from './src/renderer/src/components/bots/view-store';
 import {useBotGroupDrafts,sendGroupDraft} from './src/renderer/src/lib/bot-group-drafts';
 import {BotDraftFileTransfer,pendingNewChatHandoff,newChatFileLabels,newChatFileText} from './src/renderer/src/lib/bot-new-chat-files';
@@ -177,7 +179,13 @@ f.nativeAbortProbe = async () => {
         delete api.file
       }
 };
-function Fixture(){const [view,setView]=useState('bots'),[host,setHost]=useState('synthetic');f.change=setView;f.host=setHost;return <div data-fixture-host={host}>{view==='bots'?<BotsWorkspace client={clients[host]}/>:<button onClick={()=>setView('bots')}>Return synthetic Bots</button>}</div>}
+function Fixture(){
+  const [view,setView]=useState('bots'),[host,setHost]=useState('synthetic'),[hub,setHub]=useState(null);
+  f.change=setView;f.host=setHost;f.hub=setHub;
+  const switcher=hub && <BotSurfaceSwitcher surface={hub} preference="remember" onSelectSurface={setHub} onChangePreference={()=>{}}/>;
+  if(hub==="board")return <div className="bots-workspace"><TaskBoardSidebar scope="all" expanded={[]} surfaceSwitcher={switcher}/></div>;
+  return <div data-fixture-host={host}>{view==='bots'?<BotsWorkspace client={clients[host]} surfaceSwitcher={switcher}/>:<button onClick={()=>setView('bots')}>Return synthetic Bots</button>}</div>
+}
 createRoot(document.getElementById('root')).render(<Fixture/>);
 `
     },
@@ -196,7 +204,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
           b.onResolve(
             {
               filter:
-                /(?:^@\/lib\/(?:store|thread-context)$|^\.\/use-bots$|^\.\/use-bot-read-state$|^\.\/use-bot-works$|^\.\/client$|^\.\/Bot[A-Z]|^@\/components\/chat\/CustomModelDialog$)/
+                /(?:^@\/lib\/(?:store|thread-context)$|^\.\/use-bots$|^\.\/use-bot-read-state$|^\.\/use-bot-works$|^\.\/client$|^\.\/BoardBotConversation$|^\.\/Bot[A-Z]|^@\/components\/chat\/CustomModelDialog$)/
             },
             (a) => {
               if (["./BotNewChat", "./BotChatRecipientPicker", "./BotEditor", "./BotSkillSelect", "./BotGroupMentionInput", "./BotMentionLabel"].includes(a.path))
@@ -223,7 +231,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
               contents =
                 "export const BotConversation=({onConfigureModel})=><button onClick={onConfigureModel}>Configure synthetic profile</button>;"
             else if (a.path === "./BotWorkPreview")
-              contents = 'export const BotWorkPreview=()=>null;export const isWorkDeletionPending=()=>false;export const BOT_WORK_DELETION_PENDING_MESSAGE="删除待完成";'
+              contents = 'export const BotWorkPreview=()=>null,isBotDetailsOverlay=()=>false;export const isWorkDeletionPending=()=>false;export const BOT_WORK_DELETION_PENDING_MESSAGE="删除待完成";'
             else if (a.path === "./BotWorkspaceMenu")
               contents =
                 "export const BotWorkspaceMenu=({onWorkbench})=><button onClick={onWorkbench}>Synthetic workbench menu</button>;"
@@ -245,10 +253,21 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
                 "BotNameInput",
                 "BotGroupMembers",
                 "BotGroupConversation",
+                "BotConversationHeader",
+                "BotConversationDetails",
+                "BoardBotConversation",
+                "BotProjectConversationRows",
+                "BotBrowserHelpCard",
+                "BotRecentActivity",
+                "BotShareWorkResult",
+                "BotTemplateLibrary",
                 "BotDetailsPane",
                 "BotDetailCard",
                 "BotDetailTabs",
                 "BotDetailRow",
+                "BotChannelEntry",
+                "BotMessageChannelsDialog",
+                "BotConnectorSelect",
                 "BotSectionEditor",
                 "BotRowMenu",
                 "BotConversationList",
@@ -353,6 +372,41 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await toolbarLayout(264, 86)
     await page.getByRole("button", { name: "返回工作台", exact: true }).click()
     await page.getByRole("button", { name: "Return synthetic Bots", exact: true }).click()
+    // Both hub surfaces reserve the same space, including during search and at reduced macOS zoom.
+    await page.evaluate(() => Reflect.get(window, "fixture").hub("bots"))
+    const guide = page.getByRole("dialog", { name: "了解 Bot 与项目" })
+    await guide.getByRole("button", { name: "我知道了" }).click()
+    await guide.waitFor({ state: "detached" })
+    assert.equal(await page.evaluate(() =>
+      JSON.parse(localStorage.getItem("cmb-bots-view-v1")!).state.projectGuideSeen
+    ), true)
+    const hubTop = (inset: number) =>
+      page.locator(".bot-hub-toolbar").evaluate((toolbar, top) => {
+        const sidebar = toolbar.closest<HTMLElement>(".bots-sidebar")!
+        sidebar.style.setProperty("--titlebar-inset-top", top + "px")
+        return toolbar.getBoundingClientRect().top - sidebar.getBoundingClientRect().top
+      }, inset)
+    assert.equal(await hubTop(0), 16)
+    await page.getByRole("button", { name: "搜索 Bot", exact: true }).click()
+    const hubSearch = page.getByRole("textbox", { name: "搜索 Bot" })
+    await hubSearch.waitFor()
+    assert.equal(await hubTop(0), 16)
+    await hubSearch.press("Escape")
+    await hubSearch.waitFor({ state: "detached" })
+    assert.equal(await hubTop(40), 40)
+    assert.equal(await hubTop(54), 54)
+    await page.getByRole("button", { name: "任务视图", exact: true }).click()
+    await page.getByLabel("任务看板导航").waitFor()
+    assert.equal(await guide.count(), 0)
+    await page.getByRole("button", { name: "设置", exact: true }).click()
+    await page.getByRole("button", { name: "了解 Bot 与项目" }).click()
+    await guide.waitFor()
+    await page.locator("[data-bot-settings]").waitFor({ state: "detached" })
+    await page.keyboard.press("Escape")
+    await guide.waitFor({ state: "detached" })
+    assert.equal(await hubTop(0), 16)
+    assert.equal(await hubTop(40), 40)
+    await page.evaluate(() => Reflect.get(window, "fixture").hub(null))
     await toolbarStyles.evaluate((node) => node.remove())
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
 
@@ -410,10 +464,8 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     assert.equal(await authoredDraft(), "Synthetic unsent draft retained during navigation")
     // New chat state does not write or serialize File references through view persistence.
     assert.deepEqual(
-      await page.evaluate(() =>
-        Object.keys(JSON.parse(localStorage.getItem("cmb-bots-view-v1") || "{}").state || {})
-      ),
-      []
+      await page.evaluate(() => JSON.parse(localStorage.getItem("cmb-bots-view-v1")!).state),
+      { hosts: {}, projectGuideSeen: true }
     )
     // Session-only edits also work while the existing preferences storage is unavailable.
     await page.evaluate(() => {
@@ -634,7 +686,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     const persisted = await page.evaluate(
       () => JSON.parse(localStorage.getItem("cmb-bots-view-v1") || "{}").state
     )
-    assert.deepEqual(Object.keys(persisted), ["hosts"])
+    assert.deepEqual(Object.keys(persisted).sort(), ["hosts", "projectGuideSeen"])
     // BotEditor client.create is a separate async entrance from the group prepare path above.
     const resetFixture = async () => {
       await page.goto("https://synthetic-fixture.invalid")
@@ -1291,7 +1343,15 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await draft.click()
     await draft.press("End")
     await draft.press("ArrowLeft")
-    await page.locator('input[type="file"]').setInputFiles(inside)
+    // Chromium can fire a synthetic file change before the editor sees selectionchange.
+    // Wait for the cursor between 左 and 右, then use the same picker as the user.
+    await page.waitForFunction(() => {
+      const editor = Reflect.get(document.activeElement!, "editor")
+      return editor?.state.selection.empty && editor.state.selection.from === 2
+    })
+    const addInside = page.waitForEvent("filechooser")
+    await page.getByRole("button", { name: "添加新聊天附件", exact: true }).click()
+    await (await addInside).setFiles(inside)
     await draft.press("End")
     await draft.press("!")
     assert.deepEqual(JSON.parse((await sourceStorage())[2]!).parts.map(
@@ -1323,14 +1383,14 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     const removeInside = page.getByLabel("移除附件 inside.txt", { exact: true })
     await removeInside.click()
     await removeInside.waitFor({ state: "detached" })
-    await draft.press("Control+z")
+    await draft.press("ControlOrMeta+z")
     await removeInside.waitFor()
     assert.deepEqual(JSON.parse((await sourceStorage())[2]!).parts.map(
       (part: { text?: string }) => part.text ?? "[file]"
     ), ["左", "[file]", "右!"])
-    await draft.press("Control+y")
+    await draft.press("ControlOrMeta+Shift+z")
     await removeInside.waitFor({ state: "detached" })
-    await draft.press("Control+z")
+    await draft.press("ControlOrMeta+z")
     await removeInside.waitFor()
     await recipients.fill("Local mentioned")
     await page.getByRole("option", { name: "Local mentioned", exact: true }).click()

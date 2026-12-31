@@ -1,3 +1,4 @@
+import type { ConversationSubject } from "../../shared/conversation-subject"
 import { realpath } from "node:fs/promises"
 import path from "node:path"
 import { resolveGitOperationPath } from "./git-repository-discovery"
@@ -12,7 +13,7 @@ function isInside(directory: string, candidate: string): boolean {
 
 /** A task binding authorizes commit reads and writes only in its registered checkouts. */
 export async function resolveTaskCommitTarget(
-  threadId: string,
+  threadId: string | ConversationSubject,
   workspacePath: string,
   requestedPath?: string | null,
   bindingVersion?: string

@@ -1,6 +1,7 @@
 import { deliveredHistoryInputs } from "./provider-input-projection"
 import { pendingBotSnapshotPaths } from "./file-job-recovery"
 import { sweepBotImageInputs } from "./image-import"
+import { managedRunScheduler } from "../harness-board/managed-run-scheduler"
 import { getFeatureThreadSummaries, getThreadCore, getThreadMessagesByIds, getThreadMessagesAfterAnyId } from "../db"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { createBotNotificationDispatcher } from "./notification-dispatch"
@@ -17,7 +18,9 @@ import { buildEventContext, getEventReporter } from "../services/event-reporter"
 import { LocalBotHost } from "./host"
 import { verifyWorkConversationThread } from "./conversation-link-authority"
 import { createLocalBotRunPort, prepareBotThread } from "./runtime-adapter"
-import { announceBotResultMessage, persistScheduledBotResultMessage } from "./work-result-publication"
+import { projectResourceWorkspace } from "./project-resource"
+import { announceBotResultMessage, persistScheduledBotResultMessage, restoreCombinedResultLinks } from "./work-result-publication"
+import { verifiedWorkResultThread } from "./work-result-thread"
 import { BotMemoryService } from "./memory"
 import { computeNextRunAt } from "../storage"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
@@ -97,6 +100,11 @@ function createBotBrowserService(store: BotStore): BotBrowserService {
       return startElectronBotBrowser(join(getCmbCoworkAgentDataRoot(), "bots", "browser-profile"))
     },
     (scope) => {
+      if (scope.startsWith("project-")) {
+        const [threadId, botId] = scope.slice(8).split("--")
+        const current = projectResourceWorkspace(getLocalBotHost(), botId, threadId)
+        return current.validateLive().then(() => current.workspace)
+      }
       if (scope.startsWith("work-")) {
         const [workId, botId] = scope.slice(5).split("--")
         const work = getLocalBotHost().getWork(botId, workId),
@@ -106,9 +114,17 @@ function createBotBrowserService(store: BotStore): BotBrowserService {
             throw new BotError("CONFLICT", "原任务会话关联不可用")
           const metadata = JSON.parse(row.metadata || "{}")
           verifyWorkConversationThread(work, row, metadata)
-          return metadata.workspacePath
+          if (!work.spaceId) return metadata.workspacePath
+          if (metadata.workspacePath !== work.workspace?.path)
+            throw new BotError("CONFLICT", "任务工作目录已变化")
         }
-        if (work.workspace) return work.workspace.path
+        if (work.workspace) {
+          const { path } = work.workspace
+          return work.spaceId
+            ? getLocalBotHost().assertProjectWorkspace(botId, work.parentThreadId, path).then(() => path)
+            : path
+        }
+        if (work.spaceId) throw new BotError("CONFLICT", "项目任务工作目录不可用")
         if (work.source) {
           getLocalBotHost().browserScope(scope)
           return botDirectory(
@@ -344,6 +360,22 @@ export function getLocalBotHost(): LocalBotHost {
         },
         buildEventContext
       )
+    store.restoreCombinedPublications((parent, packet) => {
+      try {
+        const row = getThreadCore(parent)
+        const metadata = row && JSON.parse(row.metadata || "{}")
+        if (!metadata || metadata.botId !== packet.botId || metadata.botHostId !== "local") return false
+        for (const source of packet.sources ?? []) {
+          const owner = store.getWork(packet.botId, source.workId)
+          if (owner.parentThreadId !== parent || owner.threadId !== source.workThreadId ||
+              verifiedWorkResultThread(owner).incarnation !== source.incarnation) return false
+        }
+        return restoreCombinedResultLinks(parent, packet)
+      } catch {
+        // A removed or changed thread must not prevent the remaining Bots from starting.
+        return false
+      }
+    })
     const reclaimImageInputs = () => sweepBotImageInputs(root => [...store.managedImageSnapshotPaths(root), ...pendingBotSnapshotPaths()])
       .catch(error => console.warn("[Bots] Image selection cleanup failed", error?.code))
     void reclaimImageInputs()
@@ -362,6 +394,9 @@ export function getLocalBotHost(): LocalBotHost {
         refreshProjectFeatures: async id => {
           await (await import("../harness-board/service")).refreshFollowedHarnessProjects([id])
         },
+        reportProjectBindingChange: async id => {
+          await (await import("../services/harness-status-reporter")).reportProjectSnapshotNow(id)
+        },
         boardProjects: async ids => {
           const { readBotBoardProjectsInWorker } = await import("../harness-board/catalog-client")
           return readBotBoardProjectsInWorker(ids)
@@ -378,6 +413,7 @@ export function getLocalBotHost(): LocalBotHost {
         },
         subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges,
         bindWorkUserInputResponse,
+        scheduledFeatureOperationIds: () => managedRunScheduler.botOperationIds(),
         featureThreadIds: (projectId, slug) =>
           getFeatureThreadSummaries(projectId, slug).map((row) => row.thread_id),
         pendingThreadUserInput: (threadId) => getPendingUserInputForThread(threadId),

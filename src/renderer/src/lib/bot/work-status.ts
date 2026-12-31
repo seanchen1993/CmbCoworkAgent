@@ -15,6 +15,21 @@ export function getConversationTaskLifecycleAction(
   return work.state === "completed" || work.dispatchStopped ? "continue" : "complete"
 }
 
+export function isWorkLifecycleBusy(work: BotWorkSummary): boolean {
+  return ["running", "queued", "waiting_user"].includes(work.executionState ?? "") ||
+    ["checking", "executing", "waiting"].includes(work.resultReviewState ?? "") ||
+    Boolean(work.pendingApprovalRequestId || work.backgroundBusy || work.execution?.runActive) ||
+    work.pendingPeers > 0 || Boolean(work.execution && Object.values(work.execution.background).some(Boolean))
+}
+
+export function canCompleteFromPreview(work: BotWorkSummary): boolean {
+  return work.taskOriginKind === "chat" && !work.featureSlug && !work.dispatchStopped &&
+    work.state === "active" && (work.boardStatus === "in_review" || work.boardStatus === "in_progress") &&
+    !work.deletionPending && !work.deletionCommitted && !work.resultNeedsUser && !work.userControl &&
+    (!work.conversation || work.conversation.state === "bound") &&
+    !work.execution?.waitingFor.length && !isWorkLifecycleBusy(work)
+}
+
 export const BOARD_LABELS: Record<BotWorkBoardStatus, string> = {
   todo: "待办",
   in_progress: "进行中",
@@ -49,9 +64,11 @@ export function boardRuntimeLabel(work: BotWorkSummary) {
       work.resultNeedsUser || work.featureSnapshot?.attentions.length) return "待你处理"
   const serviceOnly = work.readyServiceState === "result_ready" ||
     (work.resultConclusion?.kind === "ready" && work.resultConclusion.backgroundServicesOnly)
-  if (running || work.resultReviewState === "checking") return "正在执行"
+  if (work.resultReviewState === "checking") return work.combiningResults ? "正在汇总" : "核查中"
+  if (running) return "正在执行"
+  if (work.resultReviewState === "waiting") return work.combiningResults ? "等待汇总" : "等待核查"
   if (work.executionState === "queued" || work.execution?.phase === "queued" ||
-      work.resultReviewState === "waiting" || work.userControl?.heldInputs) return "排队中"
+      work.userControl?.heldInputs) return "排队中"
   if (work.pendingPeers > 0 || (!serviceOnly && (work.backgroundBusy || work.execution?.phase === "background")))
     return "正在执行"
   return undefined
@@ -80,8 +97,8 @@ export function resolveBotWorkStatus(work: BotWorkSummary): BotWorkStatusPresent
   const base = { label, ...(summary !== undefined ? { summary } : {}) }
   if (status === "cancelled") return { ...base, tone: "idle", icon: "stopped" }
   if (status === "done") return { ...base, tone: "complete", icon: "complete" }
-  if (runtime === "正在执行") return { ...base, tone: "active", icon: "running" }
-  if (runtime === "排队中") return { ...base, tone: "idle", icon: "queued" }
+  if (runtime === "正在执行" || runtime === "正在汇总" || runtime === "核查中") return { ...base, tone: "active", icon: "running" }
+  if (runtime === "排队中" || runtime === "等待汇总" || runtime === "等待核查") return { ...base, tone: "idle", icon: "queued" }
   if (runtime === "待你处理") return { ...base, tone: "attention", icon: "waiting" }
   if (work.deletionPending || work.resultReviewState === "interrupted" ||
       work.resultConclusion?.unavailableDependency || work.executionState === "failed" ||

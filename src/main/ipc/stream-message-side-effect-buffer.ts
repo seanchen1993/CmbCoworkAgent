@@ -10,6 +10,7 @@ import {
   type StreamMessageWireMode
 } from "../../shared/stream-message-wire-mode"
 import { readStreamTranscriptReasoning } from "./stream-transcript-flush"
+import type { Draft } from "../agent/model-repetition-stream"
 
 interface PlainRecord {
   [key: string]: unknown
@@ -47,10 +48,10 @@ interface BufferedPayload {
   payload: unknown
 }
 
-type BufferedEntry = BufferedAggregate | BufferedPayload
+type BufferedEntry = (BufferedAggregate | BufferedPayload) & { draft?: Draft }
 
 export interface StreamMessageSideEffectBuffer {
-  push: (payload: unknown) => void
+  push: (payload: unknown, draft?: Draft) => void
   drain: () => unknown[]
   clear: () => void
   readonly pendingItemCount: number
@@ -304,8 +305,10 @@ export function createStreamMessageSideEffectBuffer(
   }
 
   return {
-    push(payload) {
+    push(payload, draft) {
       const observation = analyzeAiReasoningObservation(payload, reasoningLimit)
+      // Siblings and replacement attempts can reuse the provider's message id.
+      if (observation && draft?.child) observation.id = draft.child.row
       const observedReasoning = observation ? observeReasoning(observation) : undefined
       const candidate = analyzeMergeableAiChunk(payload)
       if (!candidate) {
@@ -314,11 +317,11 @@ export function createStreamMessageSideEffectBuffer(
         if (observedReasoning !== undefined && payload && typeof payload === "object") {
           premergedReasoningByPayload.set(payload, observedReasoning)
         }
-        entries.push({ kind: "payload", payload })
+        entries.push({ kind: "payload", payload, draft })
         return
       }
 
-      const finalReasoning = predictedReasoningById.get(candidate.id)
+      const finalReasoning = predictedReasoningById.get(draft?.child?.row ?? candidate.id)
       const previous = entries.at(-1)
       if (previous?.kind === "aggregate" && previous.key === candidate.key) {
         previous.latestPayload = candidate.payload
@@ -327,8 +330,9 @@ export function createStreamMessageSideEffectBuffer(
         return
       }
 
-      const entry: BufferedAggregate = {
+      const entry: BufferedEntry = {
         kind: "aggregate",
+        draft,
         key: candidate.key,
         id: candidate.id,
         latestPayload: candidate.payload,
@@ -343,11 +347,19 @@ export function createStreamMessageSideEffectBuffer(
       entries.push(entry)
     },
     drain() {
-      const payloads = entries.map((entry) =>
-        entry.kind === "aggregate" ? materializeAggregate(entry) : entry.payload
-      )
-      entries.length = 0
-      predictedReasoningById.clear()
+      const payloads: unknown[] = []
+      let pending = 0
+      for (const entry of entries) {
+        // A sibling's custom event may flush while this model is still generating.
+        if (entry.draft?.discarded) continue
+        if (entry.draft?.child && !entry.draft.child.accepted) {
+          entries[pending++] = entry
+          continue
+        }
+        payloads.push(entry.kind === "aggregate" ? materializeAggregate(entry) : entry.payload)
+      }
+      entries.length = pending
+      if (!pending) predictedReasoningById.clear()
       return payloads
     },
     clear() {

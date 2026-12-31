@@ -1,9 +1,10 @@
-import { memo, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import { ChevronDown, ChevronRight, Eye, Wrench } from "lucide-react"
 import { getToolLabel } from "@/lib/tool-labels"
 import { ModelRetryProgress } from "@/components/chat/ModelRetryProgress"
 import type { DesignExecutionEvent, Message } from "./types"
 import { DesignReasoning } from "./DesignReasoning"
+import { QuestionRoundSummary } from "./QuestionRoundSummary"
 
 const MAX_VISIBLE_TOOL_CALLS = 60
 const MAX_VISIBLE_ASSISTANT_TEXT_EVENTS = 80
@@ -482,11 +483,34 @@ function DesignExecutionPanel({
 
 export const MessageBubble = memo(function MessageBubble({
   message,
-  hasLiveOutput = false
-}: { message: Message; hasLiveOutput?: boolean }) {
+  hasLiveOutput = false,
+  sessionId
+}: { message: Message; hasLiveOutput?: boolean; sessionId?: string }) {
   const isUser = message.role === "user"
   const isQPrompt = message.role === "questions-prompt"
   const hasAssistantExecutionEvents = !isUser && Boolean(message.executionEvents?.length)
+  const [authorizedImageUrls, setAuthorizedImageUrls] = useState<string[]>([])
+  const imageIds = message.imageAttachmentIds ?? []
+  useEffect(() => {
+    let cancelled = false
+    if (!sessionId || !imageIds.length || !window.api.design.readAttachmentImage) {
+      void Promise.resolve().then(() => {
+        if (!cancelled) setAuthorizedImageUrls([])
+      })
+      return () => { cancelled = true }
+    }
+    void Promise.all(imageIds.map(async id => {
+      try {
+        const image = await window.api.design.readAttachmentImage(sessionId, id)
+        return `data:${image.mimeType};base64,${image.base64}`
+      } catch {
+        return null
+      }
+    })).then(urls => {
+      if (!cancelled) setAuthorizedImageUrls(urls.filter((url): url is string => Boolean(url)))
+    })
+    return () => { cancelled = true }
+  }, [sessionId, imageIds.join("|")])
   const fallbackContent = message.isStreaming && !hasLiveOutput
     ? <span style={{ opacity: 0.4 }}>{message.isIteration ? "正在更新设计..." : "正在生成..."}</span>
     : ""
@@ -500,10 +524,14 @@ export const MessageBubble = memo(function MessageBubble({
     return (
       <div style={{ margin: "6px 0 10px" }}>
         <DesignReasoning id={`design-message:${message.id}`} reasoning={message.reasoning} />
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "8px 14px", background: "color-mix(in srgb, var(--primary) 8%, transparent)", border: "1px solid color-mix(in srgb, var(--primary) 25%, transparent)", borderRadius: 20, fontSize: 13, color: "var(--primary)", fontWeight: 500 }}>
-          <span style={{ width: 7, height: 7, borderRadius: "50%", background: "var(--primary)", flexShrink: 0 }} />
-          {message.content}
-        </div>
+        {message.questionRound ? (
+          <QuestionRoundSummary round={message.questionRound} />
+        ) : (
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "8px 14px", background: "color-mix(in srgb, var(--primary) 8%, transparent)", border: "1px solid color-mix(in srgb, var(--primary) 25%, transparent)", borderRadius: 20, fontSize: 13, color: "var(--primary)", fontWeight: 500 }}>
+            <span style={{ width: 7, height: 7, borderRadius: "50%", background: "var(--primary)", flexShrink: 0 }} />
+            {message.content}
+          </div>
+        )}
       </div>
     )
   }
@@ -514,13 +542,16 @@ export const MessageBubble = memo(function MessageBubble({
         id={`design-message:${message.id}`} reasoning={message.reasoning}
         isStreaming={message.isStreaming} hasAnswer={Boolean(message.content || message.executionEvents?.length)}
       />}
-      {isUser && message.imageUrl && (
-        <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 4 }}>
-          <img
-            src={message.imageUrl}
-            style={{ maxHeight: 120, maxWidth: "70%", borderRadius: 10, objectFit: "cover", border: "1px solid var(--border)" }}
-            alt="截图参考"
-          />
+      {isUser && (authorizedImageUrls.length || message.imageUrls?.length || message.imageUrl) && (
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, flexWrap: "wrap", marginBottom: 4 }}>
+          {(authorizedImageUrls.length ? authorizedImageUrls : message.imageUrls?.length ? message.imageUrls : [message.imageUrl!]).map((url, index) => (
+            <img
+              key={`${url.slice(0, 32)}:${index}`}
+              src={url}
+              style={{ maxHeight: 120, maxWidth: "32%", borderRadius: 10, objectFit: "cover", border: "1px solid var(--border)" }}
+              alt={`附件图片 ${index + 1}`}
+            />
+          ))}
         </div>
       )}
       {!isUser && <DesignExecutionPanel events={message.executionEvents} isStreaming={message.isStreaming && !hasLiveOutput} />}
@@ -537,7 +568,7 @@ export const MessageBubble = memo(function MessageBubble({
                   fontSize: 11, color: "var(--foreground)", fontWeight: 500,
                   maxWidth: 220, overflow: "hidden",
                 }}>
-                  <span style={{ flexShrink: 0 }}>{att.kind === "code" ? "🗂️" : att.kind === "link" ? "🌐" : "📎"}</span>
+                  <span style={{ flexShrink: 0 }}>{att.kind === "code" ? "🗂️" : att.kind === "link" ? "🌐" : att.kind === "image" ? "🖼️" : "📎"}</span>
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     {att.filename.length > 28 ? att.filename.slice(0, 25) + "..." + att.filename.slice(att.filename.lastIndexOf(".")) : att.filename}
                   </span>
@@ -568,7 +599,8 @@ export const MessageBubble = memo(function MessageBubble({
           </span>
         </div>
       )}
-      {isUser && message.tags && message.tags.length > 0 && (
+      {message.questionRound && <QuestionRoundSummary round={message.questionRound} />}
+      {isUser && !message.questionRound && message.tags && message.tags.length > 0 && (
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 4, flexWrap: "wrap", marginTop: 6 }}>
           {message.tags.map((tag, i) => (
             <span key={i} style={{ padding: "2px 10px", background: "color-mix(in srgb, var(--primary) 10%, transparent)", color: "var(--primary)", borderRadius: 999, fontSize: 11, fontWeight: 500, border: "1px solid color-mix(in srgb, var(--primary) 20%, transparent)" }}>

@@ -49,6 +49,26 @@ function fixture() {
 }
 
 describe("sidebar loading", () => {
+  it("shares the cold lookup with pins, keeps five recent rows through sort, and bounds page work", async () => {
+    const { dir, api } = fixture()
+    const prefs = await api.sidebarPreferences()
+    const recent = Array.from({ length: 25 }, (_, i) => sidebarIdentity(row(i + 1)))
+    api.sidebarPreferences.mockResolvedValue({ ...prefs, recent })
+    await dir.refresh()
+    expect(api.sidebarPage).toHaveBeenCalledTimes(2)
+    expect(api.sidebarPage.mock.calls[1][0].ids).toEqual(["1", "2", "3", "4", "5", "6"])
+    expect(dir.snapshot().rows).toHaveLength(134)
+    await dir.loadMore()
+    expect(api.sidebarPage).toHaveBeenCalledTimes(3)
+    expect(dir.snapshot().rows).toHaveLength(262)
+    api.sidebarChange.mockResolvedValue({ ...prefs, revision: 1, sort: "updated" })
+    await dir.change({ action: "sort", sort: "updated" }, dir.snapshot().preferences!, null)
+    expect(dir.snapshot().rows).toHaveLength(134)
+    expect(dir.snapshot().recent).toEqual(recent)
+    dir.reset()
+    expect(dir.snapshot().recent).toEqual([])
+  })
+
   it("does not republish a stable snapshot on repeated head reads", async () => {
     const { dir, api } = fixture()
     await dir.refresh()

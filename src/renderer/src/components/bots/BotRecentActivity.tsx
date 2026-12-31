@@ -4,17 +4,18 @@ import type { BotClient, BotTask } from "../../../../shared/bots/contracts"
 import type { BotWorkSummary } from "../../../../shared/bots/work"
 import { ACTIVITY_STEP, ACTIVITY_VISIBLE, botRecentActivity, recentConversationTurns } from "@/lib/bot/recent-activity"
 import { botSidebarTime } from "@/lib/bot-sidebar-view"
-import { BotWorkStatusIcon } from "./BotWorkPanel"
+import { BotWorkStatusIcon } from "./BotWorkStatus"
 import { ReferenceWorkButton, type ReferenceWork } from "./BotWorkReference"
 import { useBotWorks } from "./use-bot-works"
 
-export function BotRecentActivity({ client, botId, threadId, audience, groupId, tasks, directory, revision, onReference, onOpen }: {
+export function BotRecentActivity({ client, botId, threadId, audience, groupId, projectMainThreadId, tasks, directory, revision, onReference, onOpen }: {
   client: BotClient
   botId: string
   threadId: string
   audience: string
   tasks: readonly BotTask[]
   groupId?: string
+  projectMainThreadId?: string
   directory: ReturnType<typeof useBotWorks>
   revision: number
   onReference?: ReferenceWork
@@ -43,7 +44,7 @@ export function BotRecentActivity({ client, botId, threadId, audience, groupId, 
   // directories need their own cursor so paging never changes the Tasks card.
   const separate = !!directory.query || !!directory.cursor
   const history = useBotWorks(client, open && separate ? botId : undefined, null, revision,
-    groupId ?? "desktop", undefined, audience, client.works?.activityPage ? "activity" : "directory")
+    groupId ?? "desktop", undefined, audience, client.works?.activityPage ? "activity" : "directory", projectMainThreadId)
   const works = useMemo(() => [
     ...directory.priority, ...history.priority, ...history.items, ...directory.items
   ], [directory.priority, directory.items, history.priority, history.items])
@@ -61,12 +62,12 @@ export function BotRecentActivity({ client, botId, threadId, audience, groupId, 
     const load = async () => {
       const rows: BotWorkSummary[] = []
       for (let i = 0; current && i < ids.length; i += 40)
-        rows.push(...await client.works!.summaries(botId, ids.slice(i, i + 40), true))
+        rows.push(...await client.works!.summaries(botId, ids.slice(i, i + 40), true, ...(projectMainThreadId ? [projectMainThreadId] : [])))
       if (current) setExtra({ key: missing, rows })
     }
     void load().catch(error => console.warn("[Bots] Recent work summaries unavailable", error))
     return () => { current = false }
-  }, [client, botId, open, missing])
+  }, [client, botId, open, missing, projectMainThreadId])
   const entries = useMemo(() => open ? botRecentActivity(turns,
     extra?.key === missing ? [...works, ...extra.rows] : works,
     botId, threadId, audience, limit + 1) : [], [open, turns, works, extra, missing, botId, threadId, audience, limit])
@@ -103,12 +104,12 @@ export function BotRecentActivity({ client, botId, threadId, audience, groupId, 
               aria-description={detail === status.label ? detail : status.label + " · " + detail}
               aria-label={`查看任务：${title}`} onClick={event => onOpen(work, event.currentTarget)}>
               {tone === "idle" && work.resultConclusion?.kind === "reported" && !work.dispatchStopped
-                ? <CircleCheck size={15} aria-hidden="true" /> : <BotWorkStatusIcon work={work} status={status} />}
+                ? <CircleCheck size={15} aria-hidden="true" /> : <BotWorkStatusIcon status={status} />}
               <span className="bot-recent-detail">{detail}</span>
               <span className="bot-recent-title">{title}</span>
               <time dateTime={new Date(time).toISOString()}>{botSidebarTime(time)}</time>
             </button>
-            <ReferenceWorkButton work={work} onReference={onReference} />
+            <ReferenceWorkButton work={work} onReference={onReference} projectMainThreadId={projectMainThreadId} />
           </div>
         ))}
       </div>}

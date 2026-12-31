@@ -10,6 +10,79 @@ import { parseBuiltinBrowserEditDraft } from "../../renderer/src/features/builti
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../shared/user-input-transport"
 import { buildMessageSameRoleDuplicateId } from "../../shared/message-role-collision"
 
+describe("项目主会话引用", () => {
+  it.each(["user", "assistant"] as const)("按原主线程读取和验证 %s 消息，与同一 Bot 的其它对话隔离", role => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    const id = "same-id"
+    const store = new BotStore(db, Date.now, undefined, (thread, key) =>
+      key === id ? { id, ordinal: 2, role, text: "来自 " + thread } : null)
+    try {
+      const bot = store.create({ name: "A", instructions: "", color: "#123456", modelRef: null })
+      const [alpha, beta] = ["alpha", "beta"].map(projectId => {
+        store.setProjectConfig(projectId, bot.id)
+        return store.ensureProjectMainThread(projectId, () => {}).mainThreadId!
+      })
+      const quote = store.messageReply(bot.id, id, undefined, false, alpha)
+      expect(quote.text).toBe("来自 " + alpha)
+      expect(store.messageReply(bot.id, id).text).toBe("来自 " + bot.threadId)
+      const message = formatBotMessageReply("补充说明", quote)
+      const input = { botId: bot.id, requestId: "reply", replyToId: id, message }
+      for (const other of [beta, undefined]) {
+        expect(() => store.enqueue(input, { kind: "user" }, undefined, other)).toThrow("引用与原消息不一致")
+      }
+      const task = store.enqueue(input, { kind: "user" }, undefined, alpha)
+      expect(task.threadId).toBe(alpha)
+      const origins = (thread?: string) => thread ? store.projectMessageOrigins(bot.id, [input.requestId], thread)
+        : store.messageOrigins(bot.id, [input.requestId])
+      expect(origins(alpha)).toMatchObject([{ origin: { replyTo: { id, ordinal: 2, role } } }])
+      expect(origins(beta)).toEqual([])
+      expect(origins()).toEqual([])
+      expect(() => origins(bot.threadId)).toThrow("归属")
+      expect(() => store.messageReply(bot.id, id, "another-work", false, alpha)).toThrow("范围冲突")
+      store.setProjectConfig("beta", null)
+      expect(() => store.messageReply(bot.id, id, undefined, false, beta)).toThrow("归属")
+    } finally { db.close() }
+  })
+
+  it("引用同项目任务并按项目主线程核验技能草稿的原消息", () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    const store = new BotStore(db, Date.now, undefined, (thread, id) =>
+      ({ id, ordinal: 1, role: "assistant", text: "来自 " + thread }))
+    try {
+      const { id: botId } = store.create({ name: "A", instructions: "", color: "#123456", modelRef: null })
+      const [alpha, beta] = ["alpha", "beta"].map(projectId => {
+        store.setProjectConfig(projectId, botId)
+        return store.ensureProjectMainThread(projectId, () => {}).mainThreadId!
+      })
+      const quote = store.messageReply(botId, "original", undefined, false, alpha)
+      const goal = formatBotMessageReply("核对文档", quote)
+      const explicitSkill = { name: "Review", path: "/skills/review/SKILL.md" }
+      const workspace = { kind: "project" as const, projectId: "alpha", path: "/workspace", projectName: "A" }
+      const { work, task } = store.createWork({ botId, operationId: "create", title: "检查", goal, explicitSkill,
+        workspace, projectMainThreadId: alpha }, undefined, workspace)
+      expect(task.origin).toMatchObject({ replyTo: { id: quote.id, sourceThreadId: alpha } })
+      const handoff = { botId, workId: work.id, requestId: "follow", message: goal,
+        explicitSkill, skillDraftFromMain: true as const, skillDraftSourceThreadId: alpha }
+      expect(store.enqueue(handoff).origin).toMatchObject({ replyTo: { id: quote.id, sourceThreadId: alpha } })
+      const wrongQuote = store.messageReply(botId, "original", undefined, false, beta)
+      expect(() => store.enqueue({ ...handoff, requestId: "bad", message: formatBotMessageReply("更新", wrongQuote) }))
+        .toThrow("引用与原消息不一致")
+      const workReference = { botId, workId: work.id, title: "旧标题", threadId: work.threadId, parentThreadId: alpha }
+      const input = { botId, requestId: "ref", message: goal, replyToId: quote.id, workReference }
+      for (const other of [beta, undefined]) {
+        expect(() => store.enqueue(input, { kind: "user" }, undefined, other)).toThrow("项目主对话")
+      }
+      expect(() => store.enqueue({ ...input, workReference: { ...workReference, parentThreadId: beta } },
+        { kind: "user" }, undefined, beta)).toThrow("任务所属对话")
+      const posted = store.enqueue(input, { kind: "user" }, undefined, alpha)
+      expect(posted.workId).toBeFalsy()
+      expect(posted.origin).toMatchObject({ workReference: { ...workReference, title: work.title }, replyTo: { id: quote.id } })
+      expect(store.assertWorkAudience(posted, work.id).id).toBe(work.id)
+      expect(() => store.assertWorkAudience(posted, "wrong")).toThrow("引用不一致")
+    } finally { db.close() }
+  })
+})
+
 describe("招乎输入框的原消息引用", () => {
   function fixture() {
     const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))

@@ -197,3 +197,189 @@ export const pixsoFixture = [
     fills: [{ type: "SOLID", color: { r: 0, g: 0, b: 0 } }]
   }
 ]
+
+const ink = [{ type: "SOLID", color: { r: 0, g: 0, b: 0 } }]
+const white = [{ type: "SOLID", color: { r: 1, g: 1, b: 1 } }]
+
+function fixtureNetwork(points: number[][], closed: boolean) {
+  const count = closed ? points.length : points.length - 1
+  const segments = Array.from({ length: count }, (_, start) => ({
+    start,
+    end: (start + 1) % points.length
+  }))
+  return {
+    vertices: points.map(([x, y]) => ({ x, y })),
+    segments,
+    regions: closed ? [{ windingRule: "NONZERO", loops: [segments.map(({ start }) => start)] }] : []
+  }
+}
+
+const sortTriangle = {
+  type: "VECTOR",
+  width: 5.74,
+  height: 4.1,
+  absoluteBoundingBox: { width: 5.744140625, height: 4.101806640625 },
+  fills: ink,
+  vectorNetwork: fixtureNetwork(
+    [
+      [0, 6.15],
+      [4.245, 0],
+      [8.49, 6.15]
+    ],
+    true
+  ),
+  vectorPaths: [{ data: "M 0 4.1018 L 2.872 0 L 5.7441 4.1018 Z" }]
+}
+
+const chevronNetwork = fixtureNetwork(
+  [
+    [0, 0],
+    [8, 8],
+    [16, 0]
+  ],
+  false
+)
+export const pixsoSortAndChevron = [
+  {
+    id: "sort-instance",
+    type: "INSTANCE",
+    width: 16,
+    height: 16,
+    children: [
+      { ...sortTriangle, id: "sort-top", x: 5, y: 2 },
+      {
+        ...sortTriangle,
+        id: "sort-bottom",
+        x: 5,
+        y: 9.23,
+        relativeTransform: [
+          [1, 0, 5],
+          [0, -1, 13.333333969116211]
+        ]
+      }
+    ]
+  },
+  {
+    id: "chevron-instance",
+    type: "INSTANCE",
+    width: 16,
+    height: 16,
+    children: [
+      {
+        id: "I14:1389;2:64655",
+        type: "VECTOR",
+        width: 5.33,
+        height: 10.67,
+        rotation: -90,
+        relativeTransform: [
+          [0, -1, 10.666666],
+          [1, 0, 2.6666665]
+        ],
+        fills: [],
+        strokes: ink,
+        strokeWeight: 1.5,
+        vectorNetwork: {
+          ...chevronNetwork,
+          vertices: chevronNetwork.vertices.map((vertex, index) =>
+            index === 1 ? vertex : { ...vertex, strokeCap: "ROUND" }
+          )
+        },
+        vectorPaths: [{ data: "M 0 0 L 5.3333 5.3333 L 10.6667 0", windingRule: "EVENODD" }]
+      }
+    ]
+  }
+]
+
+function calendarRect(id: string, w: number, h: number, x = 0, y = 0) {
+  const width = (w * 2) / 3
+  const height = (h * 2) / 3
+  return {
+    id,
+    type: "VECTOR",
+    x,
+    y,
+    width,
+    height,
+    fills: ink,
+    vectorNetwork: fixtureNetwork(
+      [
+        [0, 0],
+        [w, 0],
+        [w, h],
+        [0, h]
+      ],
+      true
+    ),
+    vectorPaths: [{ data: `M 0 0 H ${width} V ${height} H 0 Z` }]
+  }
+}
+
+export const pixsoCalendar = {
+  id: "calendar-instance",
+  type: "INSTANCE",
+  width: 16,
+  height: 16,
+  children: [
+    {
+      id: "calendar-union",
+      type: "BOOLEAN_OPERATION",
+      x: 1,
+      y: 1,
+      width: 13.33,
+      height: 13.33,
+      fills: ink,
+      children: [
+        {
+          id: "2:112144",
+          type: "BOOLEAN_OPERATION",
+          width: 13.33,
+          height: 5.33,
+          fills: ink,
+          children: [
+            calendarRect("calendar-outer", 20, 8),
+            calendarRect("calendar-hole", 16, 4, 4 / 3, 4 / 3)
+          ]
+        },
+        calendarRect("calendar-base", 20, 11, 0, 6),
+        calendarRect("calendar-stem", 2, 6, 6, 4)
+      ]
+    }
+  ]
+}
+
+export function pixsoColumnTable(gap = 0) {
+  const column = (id: string, x: number, width: number) => ({
+    id,
+    type: "INSTANCE",
+    name: "表格列数",
+    layoutMode: "VERTICAL",
+    x,
+    y: 0,
+    width,
+    height: 116,
+    fills: [{ ...white[0], visible: false }],
+    children: [0, 48].map((y, index) => ({
+      id: `I${id};row-${index}`,
+      type: "FRAME",
+      name: "表列-单元格",
+      x: 0,
+      y,
+      width,
+      height: index === 0 ? 48 : 68,
+      fills: white
+    }))
+  })
+  return {
+    id: "table",
+    type: "FRAME",
+    x: -2576,
+    y: 0,
+    width: 680,
+    height: 120,
+    fills: ink,
+    children: [
+      column("2:111828", 418.4285888671875, 108),
+      column("next-column", 526.4285888671875 + gap, 118)
+    ]
+  }
+}

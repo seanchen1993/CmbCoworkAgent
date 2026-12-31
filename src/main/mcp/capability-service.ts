@@ -15,6 +15,7 @@ import { DeferredPlaywrightClient } from "./deferred-playwright-client"
 import type {
   McpCapabilityAliasMaps,
   McpFallbackPolicy,
+  McpInvocationOptions,
   McpCapabilityService,
   McpCapabilityTool,
   McpInvocationResult
@@ -264,7 +265,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     idOrAlias: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
-    options?: { sessionId?: string }
+    options?: McpInvocationOptions
   ): Promise<McpInvocationResult> {
     signal?.throwIfAborted()
     await waitForAbort(this.ensureInitialized(), signal)
@@ -278,8 +279,8 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
 
     const rootBrowser = cache.browserClients.get(tool.providerKey)
     const browser = rootBrowser && options?.sessionId ? rootBrowser.forSession(options.sessionId) : rootBrowser
-    if (browser) return browser.use(() => this.dispatch(cache, tool, args, signal, browser))
-    return this.dispatch(cache, tool, args, signal)
+    const dispatch = () => this.dispatch(cache, tool, args, signal, options, browser)
+    return browser ? browser.use(dispatch) : dispatch()
   }
 
   private async dispatch(
@@ -287,6 +288,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     tool: McpCapabilityTool,
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    options?: McpInvocationOptions,
     browserClient?: DeferredPlaywrightClient
   ): Promise<McpInvocationResult> {
     const client = browserClient ?? cache.browserClients.get(tool.providerKey) ?? cache.client
@@ -301,6 +303,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     const raw = await invokeToolWithRetry(
       async (request) => {
         if (this.cache !== cache) throw new Error("MCP configuration changed before invocation")
+        options?.beforeCall?.(tool)
         if (!signal) return serverClient.callTool(request)
         // The SDK retains its abort listener after a request settles. Give
         // each attempt its own signal and disconnect it from the side at settlement.

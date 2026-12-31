@@ -1,4 +1,13 @@
 import { useSidebarPosition } from "./use-sidebar-position"
+import { useThreadRowActions } from "./use-thread-row-actions"
+import { ModeSelect } from "./ModeSelect"
+import { collapseSection, useCollapsedSections } from "./sidebar-sections"
+import { SectionHeading, WorkspaceRunningIndicator } from "./SectionHeading"
+import { useWorkspacePins } from "./use-workspace-pins"
+import { useWorkspaceOrder, useWorkspaceSort } from "./use-workspace-order"
+import { saveWorkspaceSort, sortWorkspaceGroups, workspaceSortLabels, type WorkspaceSort } from "./workspace-sort"
+import { useWorkspaceMoves, type WorkspaceControls } from "./use-workspace-moves"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "@/components/ui/dialog"
 import { ArrowUp, ArrowDown, Ellipsis, ArrowDownWideNarrow } from "lucide-react"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { useChatSidebar } from "@/lib/use-chat-sidebar"
@@ -25,6 +34,7 @@ import {
   ChevronDown,
   ChevronRight,
   FolderOpen,
+  GripVertical,
   Tag,
   Maximize2,
   Minimize2,
@@ -35,7 +45,6 @@ import {
   HeartPulse,
   Clock,
   ShoppingBag,
-  Layers,
   Settings,
   Bot as BotIcon
 } from "lucide-react"
@@ -57,9 +66,9 @@ import {
   useThreadContext,
   type ThreadStateSummary
 } from "@/lib/thread-context"
+import { formatCompactTime } from "@/lib/format-compact-time"
 import { cn } from "@/lib/utils"
 import { getDisplayThreadTitle } from "../../../../shared/thread-search-scope"
-import { isBtwThreadId } from "../../../../shared/btw-chat"
 import {
   cleanupDeletedThreadIfResident,
   deleteThreadGroupSequentially,
@@ -73,7 +82,6 @@ import {
 } from "@/lib/thread-group-selection"
 import {
   isHarnessFeatureThread,
-  isHarnessProjectModeThread,
   isLocalWorkConversation
 } from "@/lib/thread-classification"
 import { isRemoteInboxThread, REMOTE_INBOX_WORKSPACE_NAME } from "@/lib/remote-thread-display"
@@ -91,17 +99,16 @@ import { useThreadBotOwners } from "../bots/use-thread-bot-owners"
 import { useLocalBotsUnread } from "../bots/use-bots"
 import { enterBotsHubPatch, useBotViewStore } from "../bots/view-store"
 import { useBoardAttention } from "../task-board/use-task-board"
-import { pinnedWorkspaceLabel, selectBoundedSidebarWindow } from "./thread-sidebar-window"
+import { contiguousCount, pinnedWorkspaceLabel, selectBoundedSidebarWindow } from "./thread-sidebar-window"
 import { revealSidebarThread } from "./sidebar-thread-anchor"
 import { useThreadSearch } from "../../lib/thread-search-navigation"
-import { readStoredStringSet, sortPinnedFirst, toggleStoredStringSet } from "@/lib/sidebar-pinning"
+import { readStoredStringSet, sortPinnedFirst } from "@/lib/sidebar-pinning"
 import { botDefaultWorkspaceOwner, botWorkspaceDisplay, botWorkOwnerLabel } from "@/lib/bot-workspace-display"
 import { useBotWorkspaceProfiles } from "../bots/use-bot-workspace-profiles"
 
 const EMPTY_SIDEBAR: Thread[] = []
 const NO_WORKSPACE_PROJECT_KEY = "__no_workspace__"
 const COLLAPSED_PROJECTS_STORAGE_KEY = "threads:collapsedProjects"
-const PINNED_PROJECTS_STORAGE_KEY = "threads:pinnedProjects"
 const PROJECT_NAME_OVERRIDES_STORAGE_KEY = "threads:projectNameOverrides"
 /** 工作区展开时默认可见的 thread 条数;点"展开显示"每次追加的条数。 */
 const DEFAULT_VISIBLE_THREADS = 5
@@ -173,7 +180,6 @@ interface ThreadProject {
   botWorkspace?: ReturnType<typeof botWorkspaceDisplay>
   isPinned: boolean
   hasCustomName: boolean
-  sortIndex: number
 }
 
 interface ThreadProjectDeleteTarget {
@@ -209,26 +215,6 @@ function readStoredStringRecord(key: string): Record<string, string> {
   } catch {
     return {}
   }
-}
-
-function formatCompactTime(date: Date | string): string {
-  const d = typeof date === "string" ? new Date(date) : date
-  const now = new Date()
-  const diff = now.getTime() - d.getTime()
-
-  const minutes = Math.floor(diff / 60000)
-  const hours = Math.floor(minutes / 60)
-  const days = Math.floor(hours / 24)
-
-  if (minutes < 1) return "刚刚"
-  if (minutes < 60) return `${minutes}分钟`
-  if (hours < 24) return `${hours}小时`
-  if (days < 7) return `${days}天`
-
-  const month = d.getMonth() + 1
-  const day = d.getDate()
-  if (d.getFullYear() === now.getFullYear()) return `${month}/${day}`
-  return `${String(d.getFullYear()).slice(2)}/${month}/${day}`
 }
 
 function getRemoteThreadKind(thread: Thread): "inbox" | "feature" | null {
@@ -287,6 +273,7 @@ function ThreadStatusIcon({
 }
 
 interface RowControls {
+  locateWorkspace?: () => void
   preferences: SidebarPreferences
   disabled: boolean
   index: number
@@ -296,6 +283,7 @@ interface RowControls {
 
 function ThreadListItemImpl({
   controls,
+  compactActions = false,
   thread,
   isLoading,
   hasPendingApproval,
@@ -326,6 +314,7 @@ function ThreadListItemImpl({
   botOwner
 }: {
   controls?: RowControls
+  compactActions?: boolean
   thread: Thread
   isLoading: boolean
   hasPendingApproval: boolean
@@ -356,7 +345,20 @@ function ThreadListItemImpl({
   botOwner?: BotThreadOwner
 }): React.JSX.Element {
   const isRunning = isLoading || scheduledTaskLoading
+  const dropdownActions = Boolean(controls || (compactActions && !readOnly))
+  // Radix moves focus into a portal. Keep its trigger measurable after the row loses hover.
+  const [moreOpen, setMoreOpen] = useState(false)
   const pinned = controls && controls.index >= 0
+  const shortcut = controls?.locateWorkspace
+  const locating = useRef(false)
+  // The portalled menu restores its trigger on close. Wait for that boundary
+  // before revealing the canonical row so it owns both focus and scroll.
+  const afterShortcutMenu = (event: Event) => {
+    if (!locating.current) return
+    locating.current = false
+    event.preventDefault()
+    shortcut?.()
+  }
   const pinLabel = pinned ? "取消置顶会话" : "置顶会话"
   const changePin = (action: "pin" | "unpin" | "up" | "down") =>
     controls?.change({ action, target: sidebarIdentity(thread) })
@@ -412,6 +414,16 @@ function ThreadListItemImpl({
   function actions(dropdown: boolean) {
     const Item = dropdown ? DropdownMenuItem : ContextMenuItem
     const Separator = dropdown ? DropdownMenuSeparator : ContextMenuSeparator
+    if (shortcut) return (
+      <>
+        <Item onSelect={() => { locating.current = true }}>
+          <FolderOpen className="mr-2 size-4" />定位到工作区
+        </Item>
+        <Item disabled={controls.disabled} onSelect={togglePin}>
+          <Pin className="mr-2 size-4" />{pinLabel}
+        </Item>
+      </>
+    )
     return (
       <>
         {controls && <>
@@ -477,12 +489,13 @@ function ThreadListItemImpl({
   const trigger = (
       <ContextMenuTrigger asChild>
         <div
-          data-sidebar-thread-id={thread.thread_id}
-          tabIndex={controls ? 0 : undefined}
+          data-sidebar-thread-id={shortcut ? undefined : thread.thread_id}
+          data-sidebar-recent-id={shortcut ? thread.thread_id : undefined}
+          tabIndex={dropdownActions ? 0 : undefined}
           title={controls ? undefined : detail}
           aria-label={detail}
           onKeyDown={event => {
-            if (controls && event.target === event.currentTarget && !isEditing &&
+            if (dropdownActions && event.target === event.currentTarget && !isEditing &&
                 (event.key === "Enter" || event.key === " ")) {
               event.preventDefault()
               onSelect()
@@ -490,7 +503,8 @@ function ThreadListItemImpl({
           }}
           aria-current={isSelected ? "true" : undefined}
           className={cn(
-            "group relative flex cursor-pointer items-center gap-2 overflow-hidden rounded-md px-3 py-2 transition-colors",
+            "group relative flex cursor-pointer items-center gap-2 overflow-hidden rounded-md px-3 transition-colors",
+            controls ? "py-1.5" : "py-2",
             isSelected
               ? "bg-sidebar-accent text-sidebar-accent-foreground"
               : "hover:bg-sidebar-hover"
@@ -617,24 +631,37 @@ function ThreadListItemImpl({
             isUnread &&
             !isRunning && <span className="size-2 rounded-full bg-status-info shrink-0" />
           )}
-          <span className="relative ml-auto flex h-6 shrink-0 items-center justify-end overflow-hidden">
-            <span className={cn("text-[10px] text-muted-foreground",
+          <span className={cn("relative ml-auto flex h-6 shrink-0 items-center justify-end overflow-hidden",
+            shortcut && "max-w-[40%]")}>
+            <span className={cn("truncate text-[11px] text-muted-foreground", moreOpen && "hidden",
               (controls || !readOnly) && "group-hover:hidden",
               (controls || !readOnly) && (managedWork ? "group-has-[:focus-visible]:hidden" : "group-focus-within:hidden"))}>
-              {formatCompactTime(displayTime)}
+              {shortcut ? controls.origin : formatCompactTime(displayTime)}
             </span>
-            {controls ? (
-              <span className="hidden items-center group-hover:flex group-focus-within:flex" onClick={e => e.stopPropagation()}>
-                <IconPopoverButton icon={pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+            {dropdownActions ? (
+              <span
+                className={cn(
+                  "flex items-center",
+                  !moreOpen && [
+                    // Remain focusable so Radix can restore focus on Escape after the portal closes.
+                    "pointer-events-none absolute right-0 opacity-0",
+                    "group-hover:pointer-events-auto group-hover:static group-hover:opacity-100",
+                    "group-focus-within:pointer-events-auto group-focus-within:static group-focus-within:opacity-100"
+                  ]
+                )}
+                onClick={e => e.stopPropagation()}
+              >
+                {controls && <IconPopoverButton icon={pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
                   className="size-6 p-0" aria-label={pinLabel} popoverContent={pinLabel}
-                  disabled={controls.disabled || isEditing} onClick={togglePin} />
-                <DropdownMenu>
+                  disabled={controls.disabled || isEditing} onClick={togglePin} />}
+                <DropdownMenu open={moreOpen} onOpenChange={setMoreOpen}>
                   <DropdownMenuTrigger asChild>
                     <Button variant="ghost" className="size-6 p-0" aria-label="更多会话操作">
                       <Ellipsis className="size-4" />
                     </Button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" onClick={e => e.stopPropagation()}>
+                  <DropdownMenuContent align="end" onClick={e => e.stopPropagation()}
+                    onCloseAutoFocus={shortcut ? afterShortcutMenu : undefined}>
                     {actions(true)}
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -682,13 +709,17 @@ function ThreadListItemImpl({
       {controls && !isEditing ? (
         <Tooltip>
           <TooltipTrigger asChild>{trigger}</TooltipTrigger>
-          <TooltipContent side="right" data-sidebar-detail
-            className="pointer-events-none max-w-80 whitespace-pre-line break-all">
-            {detail}
-          </TooltipContent>
+          {!moreOpen && (
+            <TooltipContent side="right" data-sidebar-detail
+              className="pointer-events-none max-w-80 whitespace-pre-line break-all [body:has(>[data-workspace-preview])_&]:hidden">
+              {detail}
+            </TooltipContent>
+          )}
         </Tooltip>
       ) : trigger}
-      <ContextMenuContent>{actions(false)}</ContextMenuContent>
+      <ContextMenuContent onCloseAutoFocus={shortcut ? afterShortcutMenu : undefined}>
+        {actions(false)}
+      </ContextMenuContent>
     </ContextMenu>
   )
 }
@@ -706,6 +737,7 @@ function areThreadListItemPropsEqual(
 ): boolean {
   if (
     prev.thread !== next.thread ||
+    prev.compactActions !== next.compactActions ||
     Boolean(prev.onProjectEdit) !== Boolean(next.onProjectEdit) ||
     prev.isLoading !== next.isLoading ||
     prev.hasPendingApproval !== next.hasPendingApproval ||
@@ -721,6 +753,7 @@ function areThreadListItemPropsEqual(
     prev.controls?.index !== next.controls?.index ||
     prev.controls?.disabled !== next.controls?.disabled ||
     prev.controls?.origin !== next.controls?.origin ||
+    Boolean(prev.controls?.locateWorkspace) !== Boolean(next.controls?.locateWorkspace) ||
     prev.readOnly !== next.readOnly ||
     prev.isManagedRunning !== next.isManagedRunning ||
     Boolean(prev.onForkFromCheckpoint) !== Boolean(next.onForkFromCheckpoint) ||
@@ -764,9 +797,12 @@ function SidebarSettingsButton(): React.JSX.Element {
 }
 
 interface ThreadProjectHeaderProps extends WorkspaceRenameTarget {
+  controls?: WorkspaceControls
+  source?: Thread
+  session?: string
   workspaceProject: ChatProject | null
   guideEligible: boolean
-  onProjectEdit: (target: ChatProjectTarget) => void
+  onProjectEdit: (target: ChatProjectTarget & { guard?: SidebarGuard }) => void
   projectKey: string
   threadCount: number
   isManagedInbox: boolean
@@ -783,7 +819,8 @@ interface ThreadProjectHeaderProps extends WorkspaceRenameTarget {
   toggleProjectPin: (key: string) => void
   renameProject: (project: WorkspaceRenameTarget) => void
   createProjectThread: (
-    project: Pick<ThreadProject, "key" | "path" | "isManagedInbox">
+    project: Pick<ThreadProject, "key" | "path" | "isManagedInbox">,
+    guard?: SidebarGuard
   ) => Promise<void>
   openProjectDeleteDialog: (project: Pick<ThreadProject, "key" | "name" | "path">) => Promise<void>
 }
@@ -832,7 +869,10 @@ function useSidebarThreadSummaries(): SidebarThreadSummaries {
 
 // The directory and activity stores update independently. Keep the menu and tooltip
 // trees for unaffected workspaces out of those renders.
-const ThreadProjectHeader = memo(function ThreadProjectHeader({
+export const ThreadProjectHeader = memo(function ThreadProjectHeader({
+  controls,
+  source,
+  session,
   workspaceProject,
   guideEligible,
   onProjectEdit,
@@ -862,21 +902,43 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
   const canManageProject = Boolean(path)
   const canRenameProject = canManageProject && !isManagedInbox
   const canCreateProjectThread = !isManagedInbox
+  const showRunning = isCollapsed && hasRunningThread
+  const compact = session !== undefined
+  const [actions, setActions] = useState<ReturnType<WorkspaceControls["actions"]>>()
+  const dragClass = controls && [
+    "select-none [[data-workspace-sortable=true]_&]:touch-none",
+    "[[data-workspace-sortable=true]_&]:cursor-grab!",
+    "[[data-workspace-sortable=true]_&]:active:cursor-grabbing!"
+  ]
+  const guard = source && session !== undefined ? sidebarGuard(source, session) : undefined
+  const icon = isPinned ? (
+    <Pin className="size-4 shrink-0 text-primary" aria-hidden="true" />
+  ) : botWorkspaceName !== undefined ? (
+    <BotIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+  ) : (
+    <FolderOpen className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+  )
   const editDefault =
     path && !isManagedInbox && !botWorkspaceName
-      ? () => onProjectEdit({ kind: "workspace", id: path, name, project: workspaceProject })
+      ? () => onProjectEdit({ kind: "workspace", id: path, name, project: workspaceProject, guard })
       : undefined
   const openRenameDialog = (): void => {
     if (canRenameProject) renameProject({ path, name, defaultName, hasCustomName })
   }
 
   return (
-    <ContextMenu>
+    <ContextMenu onOpenChange={open => setActions(open ? controls?.actions(projectKey) : undefined)}>
       <Popover open={isHovered}>
         <PopoverTrigger asChild>
           <ContextMenuTrigger asChild>
             <div
               data-group-heading={projectKey}
+              data-workspace-header
+              onContextMenuCapture={controls ? event => {
+                // Radix returns focus to the element active when the menu opened.
+                event.currentTarget.querySelector<HTMLButtonElement>("[data-workspace-handle]")
+                  ?.focus({ preventScroll: true })
+              } : undefined}
               className={cn(
                 "group flex w-full items-center gap-1.5 rounded-sm px-2 py-1.5 text-left transition-colors",
                 hasSelectedThread
@@ -884,9 +946,48 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
                   : "hover:bg-sidebar-hover"
               )}
             >
+              {compact && !controls && (
+                <span className="grid size-5 shrink-0 place-items-center">{icon}</span>
+              )}
+              {controls && (
+                <button
+                  type="button"
+                  data-workspace-handle
+                  data-workspace-label={name}
+                  aria-label={`调整工作区 ${name} 的顺序`}
+                  aria-haspopup="menu"
+                  className={cn(
+                    "relative grid size-5 shrink-0 place-items-center rounded-sm hover:bg-background-interactive focus-visible:ring-2 focus-visible:ring-ring",
+                    dragClass
+                  )}
+                  onPointerDown={controls.onPointerDown}
+                  onClickCapture={controls.onClickCapture}
+                  onClick={event => {
+                    // Use the same Radix menu for click, keyboard activation and right click.
+                    const button = event.currentTarget
+                    const rect = button.getBoundingClientRect()
+                    button.focus({ preventScroll: true })
+                    button.dispatchEvent(new MouseEvent("contextmenu", {
+                      bubbles: true, cancelable: true, clientX: rect.left, clientY: rect.bottom
+                    }))
+                  }}
+                >
+                  <span className="group-hover:hidden group-focus-within:hidden">{icon}</span>
+                  <GripVertical aria-hidden="true" className={cn(
+                    "hidden size-4 group-hover:block group-focus-within:block",
+                    isPinned ? "text-primary" : "text-muted-foreground"
+                  )} />
+                  {isPinned && <Pin className="absolute -right-1 -top-1 hidden size-2.5 fill-primary text-primary group-hover:block group-focus-within:block" />}
+                </button>
+              )}
               <button
                 type="button"
-                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                className={cn("flex min-w-0 flex-1 items-center gap-1.5 text-left", dragClass)}
+                aria-expanded={!isCollapsed}
+                aria-description={showRunning ? "有会话正在运行" : undefined}
+                data-workspace-label={controls && name}
+                onPointerDown={controls?.onPointerDown}
+                onClickCapture={controls?.onClickCapture}
                 onClick={() => toggleProject(projectKey)}
                 onMouseEnter={() => setHoveredProjectKey(projectKey)}
                 onMouseLeave={() => setHoveredProjectKey(null)}
@@ -898,22 +999,11 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
                 ) : (
                   <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
                 )}
-                {isPinned ? (
-                  <Pin
-                    className="size-4 shrink-0 text-primary"
-                    aria-hidden="true"
-                  />
-                ) : botWorkspaceName !== undefined ? (
-                  <BotIcon
-                    className="size-4 shrink-0 text-muted-foreground"
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <FolderOpen className="size-4 shrink-0 text-muted-foreground" />
-                )}
+                {!compact && icon}
                 <span className="min-w-0 flex-1 truncate text-xs font-medium duration-150">
                   {name}
                 </span>
+                {showRunning && <WorkspaceRunningIndicator />}
               </button>
               {hasContextReminderThread ? (
                 <span className="size-2 rounded-full bg-status-warning-foreground shrink-0" />
@@ -922,11 +1012,20 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
                   <span className="size-2 rounded-full bg-status-info shrink-0" />
                 )
               )}
-              <span className="relative flex h-6 w-4 shrink-0 items-center justify-end overflow-hidden transition-[width] duration-150 group-hover:w-28 group-focus-within:w-28">
-                <span className="absolute right-1 text-[10px] tabular-nums text-muted-foreground transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
+              <span data-workspace-ignore-drop className={cn(
+                "relative flex h-6 shrink-0 items-center justify-end overflow-hidden transition-[width] duration-150",
+                compact ? "w-0" : "w-4",
+                compact
+                  ? "group-hover:w-6 group-focus-within:w-6 @min-[300px]:group-hover:w-28 @min-[300px]:group-focus-within:w-28"
+                  : "group-hover:w-28 group-focus-within:w-28"
+              )}>
+                {!compact && <span className="absolute right-1 text-[10px] tabular-nums text-muted-foreground transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
                   {threadCount}
-                </span>
-                <span className="pointer-events-none absolute right-0 flex items-center justify-end gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+                </span>}
+                <span className={cn(
+                  "pointer-events-none absolute right-0 flex items-center justify-end gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100",
+                  compact && "@max-[300px]:[&>button:not([data-workspace-create])]:hidden"
+                )}>
                   <IconPopoverButton
                     icon={
                       isPinned ? (
@@ -965,6 +1064,7 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
                     onClick={() => openRenameDialog()}
                   />
                   <IconPopoverButton
+                    data-workspace-create
                     icon={<Plus className="size-3" />}
                     popoverContent={
                       canCreateProjectThread
@@ -977,7 +1077,7 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
                       "size-6 shrink-0 rounded-sm p-0 opacity-70 hover:bg-accent/20",
                       !canCreateProjectThread && "cursor-not-allowed !opacity-30"
                     )}
-                    onClick={() => void createProjectThread(project)}
+                    onClick={() => void createProjectThread(project, guard)}
                   />
                   <IconPopoverButton
                     icon={<Trash2 className="size-3" />}
@@ -993,11 +1093,18 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
                 </span>
               </span>
               {editDefault && (
-                <WorkspaceProjectButton
-                  project={workspaceProject}
-                  guideEligible={guideEligible}
-                  onEdit={editDefault}
-                />
+                <span
+                  data-workspace-ignore-drop
+                  className={compact
+                    ? "flex max-w-20 @max-[260px]:max-w-9 [&>button]:min-w-0 [&>button]:max-w-full"
+                    : "contents"}
+                >
+                  <WorkspaceProjectButton
+                    project={workspaceProject}
+                    guideEligible={guideEligible}
+                    onEdit={editDefault}
+                  />
+                </span>
               )}
             </div>
           </ContextMenuTrigger>
@@ -1005,7 +1112,7 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
         <PopoverContent
           side="right"
           align="start"
-          className="w-72 p-2 text-xs"
+          className="w-72 p-2 text-xs [body:has(>[data-workspace-preview])_&]:hidden"
           onOpenAutoFocus={(e) => e.preventDefault()}
           onMouseEnter={() => setHoveredProjectKey(projectKey)}
           onMouseLeave={() => setHoveredProjectKey(null)}
@@ -1020,6 +1127,11 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
               ? "应用托管目录，路径已隐藏"
               : path || "未关联工作区"}
           </div>
+          {compact && (
+            <p className="mt-2 text-muted-foreground">
+              {controls ? "拖动名称调整顺序，置顶和普通工作区分别排序" : "切换到手动拖拽后可调整工作区顺序"}
+            </p>
+          )}
           {botWorkspaceName !== undefined && (
             <p className="mt-2 text-muted-foreground">
               Bot 自动管理的默认目录，用于保存任务文件。
@@ -1028,6 +1140,23 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
         </PopoverContent>
       </Popover>
       <ContextMenuContent>
+        {controls && actions && (
+          <>
+            {actions.outside ? (
+              <ContextMenuItem disabled>请先展开更多工作区再排序</ContextMenuItem>
+            ) : (
+              <>
+                <ContextMenuItem disabled={!actions.up} onSelect={actions.up}>
+                  <ArrowUp className="size-4 mr-2" />上移工作区
+                </ContextMenuItem>
+                <ContextMenuItem disabled={!actions.down} onSelect={actions.down}>
+                  <ArrowDown className="size-4 mr-2" />下移工作区
+                </ContextMenuItem>
+              </>
+            )}
+            <ContextMenuSeparator />
+          </>
+        )}
         {editDefault && <ContextMenuItem onClick={editDefault}>设置工作区默认项目</ContextMenuItem>}
         <ContextMenuItem
           disabled={!canManageProject}
@@ -1049,7 +1178,7 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
         </ContextMenuItem>
         <ContextMenuItem
           disabled={!canCreateProjectThread}
-          onClick={() => void createProjectThread(project)}
+          onClick={() => void createProjectThread(project, guard)}
         >
           <Plus className="size-4 mr-2" />
           新增任务
@@ -1077,14 +1206,14 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     threads: publicThreads,
     currentThreadId,
     createThread,
-    forkThread,
     selectThread,
     deleteThread,
     finalizeThreadDeletions,
-    updateThread,
     threadDirectoryHasMore: publicMore,
     threadDirectoryLoadingMore: publicLoading,
     loadMoreThreads: loadPublic,
+    showCustomizeView,
+    accountRevision,
     mainView,
     setMainView,
     showKanbanView,
@@ -1098,15 +1227,14 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       threads: state.threads,
       currentThreadId: state.currentThreadId,
       createThread: state.createThread,
-      forkThread: state.forkThread,
-      listForkableCheckpoints: state.listForkableCheckpoints,
       selectThread: state.selectThread,
       deleteThread: state.deleteThread,
       finalizeThreadDeletions: state.finalizeThreadDeletions,
-      updateThread: state.updateThread,
       threadDirectoryHasMore: state.threadDirectoryHasMore,
       threadDirectoryLoadingMore: state.threadDirectoryLoadingMore,
       loadMoreThreads: state.loadMoreThreads,
+      showCustomizeView: state.showCustomizeView,
+      accountRevision: state.accountRevision,
       mainView: state.mainView,
       setMainView: state.setMainView,
       showKanbanView: state.showKanbanView,
@@ -1122,22 +1250,27 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     sidebarMode ?? (showHarnessBoardView || mainView === "harness" ? "project" : "chat")
   const sidebarModeEnabled = Boolean(window.api.threads.sidebarEnabled)
   const enabled = sidebarModeEnabled && activeSidebarTab === "chat" && !hidden
-  const { directory, view } = useChatSidebar(enabled, currentThreadId)
+  const { directory, view, recent } = useChatSidebar(enabled, currentThreadId)
   const prefs = enabled && view.ready ? view.preferences : undefined
   const threads = sidebarModeEnabled ? (prefs ? view.rows : EMPTY_SIDEBAR) : publicThreads
   const threadDirectoryHasMore = sidebarModeEnabled ? Boolean(prefs && view.hasMore) : publicMore
   const threadDirectoryLoadingMore = sidebarModeEnabled ? view.loading : publicLoading
   const loadMoreThreads = sidebarModeEnabled ? directory.loadMore : loadPublic
-  const [pinsCollapsed, setPinsCollapsed] = useState(false)
+  const sections = useCollapsedSections()
+  const pinsCollapsed = sections.has("pins")
+  const workspacesCollapsed = Boolean(prefs && sections.has("workspaces"))
+  const recentCollapsed = sections.has("recent")
+  const openedShortcut = useRef<string | null>(null)
   const [pinLimit, setPinLimit] = useState(5)
   const [locate, setLocate] = useState<string | null>(null)
   const [revealed, setRevealed] = useState<string | null>(null)
   const revealId = locate ?? revealed
   const threadScrollAreaRef = useRef<HTMLDivElement>(null)
   const searchAnchor = useThreadSearch((state) => state.ordinarySidebarAnchor)
-  const position = useSidebarPosition(threadScrollAreaRef, Boolean(prefs), threads, prefs?.pins, Boolean(locate || searchAnchor))
+  const { position, pauseCapture } = useSidebarPosition(
+    threadScrollAreaRef, Boolean(prefs), threads, prefs?.pins, Boolean(locate || searchAnchor)
+  )
   const focusAfterMove = useRef<string | null>(null)
-  const editingGuard = useRef<SidebarGuard | undefined>(undefined)
   const pinnedRows = useMemo(() => {
     if (!prefs?.pins.length) return []
     const byId = new Map(threads.map(row => [row.thread_id, row]))
@@ -1157,18 +1290,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   const allStreamLoadingStates = getAllStreamLoadingStates()
 
   const sidebarReady = Boolean(prefs)
-  const [editingThreadId, setEditingThreadId] = useState<string | null>(null)
-  useLayoutEffect(() => {
-    if (!editingThreadId || !sidebarModeEnabled) return
-    if (!enabled || !sidebarReady) {
-      setEditingThreadId(null)
-      return
-    }
-    directory.pauseEditing(true)
-    return () => directory.pauseEditing(false)
-  }, [directory, enabled, editingThreadId, sidebarModeEnabled, sidebarReady])
-
-  const [editingTitle, setEditingTitle] = useState("")
   const [unreadIds, setUnreadIds] = useState<Set<string>>(() =>
     readStoredStringSet("threads:unreadIds")
   )
@@ -1179,18 +1300,16 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   // 折叠工作区时清除,重新展开回到默认 5 条;不落盘。
   const [visibleThreadCounts, setVisibleThreadCounts] = useState<Record<string, number>>({})
   const [visibleProjectCount, setVisibleProjectCount] = useState(DEFAULT_VISIBLE_PROJECTS)
-  const [pinnedProjectKeys, setPinnedProjectKeys] = useState<Set<string>>(() =>
-    readStoredStringSet(PINNED_PROJECTS_STORAGE_KEY)
-  )
+  const workspacePins = useWorkspacePins()
+  const storedWorkspaceSort = useWorkspaceSort()
+  const workspaceSort = storedWorkspaceSort ?? "manual"
+  const manualOrder = workspaceSort === "manual"
+  const { keys: pinnedProjectKeys, toggle: toggleProjectPin } = workspacePins
   const [projectNameOverrides, setProjectNameOverrides] = useState<Record<string, string>>(() =>
     readStoredStringRecord(PROJECT_NAME_OVERRIDES_STORAGE_KEY)
   )
   const [hoveredProjectKey, setHoveredProjectKey] = useState<string | null>(null)
   const [selectingProjectFolder, setSelectingProjectFolder] = useState(false)
-  const [threadToDelete, setThreadToDelete] = useState<(Thread & { guard?: SidebarGuard }) | null>(null)
-  const [exportingThreadId, setExportingThreadId] = useState<string | null>(null)
-  const [forkingThreadId, setForkingThreadId] = useState<string | null>(null)
-  const [forkDialogThread, setForkDialogThread] = useState<(Thread & { guard?: SidebarGuard }) | null>(null)
   const [projectToDelete, setProjectToDelete] = useState<ThreadProjectDeleteTarget | null>(null)
   const [confirmingProjectDeletion, setConfirmingProjectDeletion] = useState(false)
   const [deletionProgress, setDeletionProgress] = useState<ThreadGroupDeletionProgress | null>(null)
@@ -1238,8 +1357,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       unsubscribe()
     }
   }, [])
-  const exportingThreadIdRef = useRef<string | null>(null)
-  const forkingThreadIdRef = useRef<string | null>(null)
   const projectDeletionInFlightRef = useRef(false)
   const projectDeletionSelectionInFlightRef = useRef(false)
   const threadStateSummariesRef = useRef(threadStateSummaries)
@@ -1310,6 +1427,19 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     [persistUnread]
   )
 
+  const { editingGuard, editingThreadId, setEditingThreadId, editingTitle, setEditingTitle, startEditing, saveTitle, cancelEditing,
+    threadToDelete, setThreadToDelete, confirmDeleteThread, confirmingDelete, exportingThreadId, handleExportThread,
+    forkingThreadId, handleForkThread, forkDialogThread, setForkDialogThread, openForkCheckpointDialog, handleForkCheckpointBusyChange } = useThreadRowActions({ threads, threadStateSummaries, cleanupThread, markRead })
+  useLayoutEffect(() => {
+    if (!editingThreadId || !sidebarModeEnabled) return
+    if (!enabled || !sidebarReady) {
+      setEditingThreadId(null)
+      return
+    }
+    directory.pauseEditing(true)
+    return () => directory.pauseEditing(false)
+  }, [directory, enabled, editingThreadId, sidebarModeEnabled, sidebarReady])
+
   const needsBotProfiles = useMemo(
     () =>
       threads.some(
@@ -1324,20 +1454,16 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     () => new Map(botProfiles.map((bot) => [bot.id, bot])),
     [botProfiles]
   )
+  // Live state paths only drive the legacy grouping. Stream ticks do not change directory paths.
+  const legacySummaries = prefs ? undefined : threadStateSummaries
   const threadProjects = useMemo<ThreadProject[]>(() => {
     const projectMap = new Map<string, ThreadProject>()
-    let sortIndex = 0
 
     for (const thread of threads) {
-      if (
-        isBtwThreadId(thread.thread_id) || isHarnessProjectModeThread(thread) ||
-        typeof thread.metadata?.requirementId === "string" ||
-        (thread.metadata?.botId && !isLocalWorkConversation(thread))
-      )
-        continue
+      if (!isSidebarChat(thread.thread_id, thread.metadata ?? {})) continue
       const path = getThreadWorkspacePath(
         thread,
-        prefs ? undefined : threadStateSummaries[thread.thread_id]?.workspacePath
+        legacySummaries?.[thread.thread_id]?.workspacePath
       )
       const key = path || NO_WORKSPACE_PROJECT_KEY
       const existing = projectMap.get(key)
@@ -1375,8 +1501,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           isManagedInbox,
           botWorkspace,
           isPinned: pinnedProjectKeys.has(key),
-          hasCustomName,
-          sortIndex: sortIndex++
+          hasCustomName
         })
       }
     }
@@ -1385,12 +1510,9 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     for (const project of projects) {
       project.ordinary = project.threads.filter(row => !pinnedIds.has(row.thread_id))
     }
-    if (prefs) projects.sort((a, b) => {
-      if (!a.path || !b.path) return Number(!a.path) - Number(!b.path)
-      return a.key < b.key ? -1 : a.key > b.key ? 1 : 0
-    })
+    if (prefs) sortWorkspaceGroups(projects, workspaceSort)
     return sortPinnedFirst(projects, project => project.isPinned)
-  }, [prefs, pinnedIds, pinnedProjectKeys, projectNameOverrides, threadStateSummaries, threads, botProfilesById, botProfiles])
+  }, [prefs, workspaceSort, pinnedIds, pinnedProjectKeys, projectNameOverrides, legacySummaries, threads, botProfilesById, botProfiles])
 
   const currentThread = useMemo(() => {
     if (!currentThreadId) return null
@@ -1413,21 +1535,66 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   const currentProjectKey = currentThread
     ? currentThreadWorkspacePath || NO_WORKSPACE_PROJECT_KEY
     : null
+  const workspaceKeys = useMemo(() => threadProjects.map(group => group.key), [threadProjects])
+  const blocked = Boolean(
+    showCustomizeView || editingThreadId || projectTarget || projectToDelete || threadToDelete ||
+    forkDialogThread || projectToRename || selectingProjectFolder || locate || searchAnchor ||
+    view.saving || view.preferenceError
+  )
+  const order = useWorkspaceOrder({
+    keys: workspaceKeys,
+    enabled: Boolean(prefs && manualOrder && storedWorkspaceSort && !workspacePins.error),
+    pinned: pinnedProjectKeys,
+    pinsRaw: workspacePins.raw,
+    context: JSON.stringify([
+      mainView, activeChatSidebar, showKanbanView, showDashboardView, accountRevision,
+      prefs?.session, currentThreadId, blocked
+    ])
+  })
+  // The full list remains authoritative for pinned chats, badges, creation and location.
+  const orderedProjects = useMemo(() => {
+    if (workspaceKeys === order.keys) return threadProjects
+    const byKey = new Map(threadProjects.map(project => [project.key, project]))
+    return order.keys.map(key => byKey.get(key)!)
+  }, [order.keys, threadProjects, workspaceKeys])
   const selectedProjectIndex = useMemo(
     () =>
       currentProjectKey
-        ? threadProjects.findIndex((project) => project.key === currentProjectKey)
+        ? orderedProjects.findIndex((project) => project.key === currentProjectKey)
         : -1,
-    [currentProjectKey, threadProjects]
+    [currentProjectKey, orderedProjects]
   )
   const locatedGroup = useMemo(() => revealId ? threadProjects.find(group =>
     group.ordinary.some(row => row.thread_id === revealId))?.key : undefined, [revealId, threadProjects])
   const visibleProjectWindow = useMemo(() =>
-    selectBoundedSidebarWindow(threadProjects, visibleProjectCount, selectedProjectIndex,
+    selectBoundedSidebarWindow(orderedProjects, visibleProjectCount, selectedProjectIndex,
       [position.group, position.focusGroup, locatedGroup].map(key =>
-        key ? threadProjects.findIndex(group => group.key === key) : -1)),
-    [selectedProjectIndex, threadProjects, visibleProjectCount, position, locatedGroup]
+        key ? orderedProjects.findIndex(group => group.key === key) : -1)),
+    [selectedProjectIndex, orderedProjects, visibleProjectCount, position, locatedGroup]
   )
+  const prefix = contiguousCount(orderedProjects, visibleProjectWindow.items)
+  // A focused chat can be the only reason the last contiguous group is mounted.
+  // Keep that prefix as focus leaves the chat for a header or its portalled menu.
+  const keepHeaderPrefix = prefs && prefix > visibleProjectCount
+    ? (event: React.SyntheticEvent) => {
+        if (event.target instanceof Element && event.target.closest("[data-workspace-header]")) {
+          setVisibleProjectCount(count => Math.max(count, prefix))
+        }
+      }
+    : undefined
+  const [resetRequest, setResetRequest] = useState<symbol>()
+  const moves = useWorkspaceMoves({
+    scrollRef: threadScrollAreaRef,
+    order,
+    groups: orderedProjects,
+    prefix,
+    enabled: Boolean(prefs && manualOrder && !blocked && !workspacesCollapsed),
+    pauseCapture,
+    extend: setVisibleProjectCount
+  })
+  const toolbarSnapshot = useRef<symbol | undefined>(undefined)
+  const workspaceError = workspacePins.error ||
+    (storedWorkspaceSort === undefined ? "无法读取工作区排序方式，请重试" : order.error)
   const extraIndices = useCallback((group: ThreadProject) =>
     [position.id, position.focusId, revealId, editingThreadId].map(id =>
       id ? group.ordinary.findIndex(row => row.thread_id === id) : -1),
@@ -1441,26 +1608,45 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   const [entryGuideKey, setEntryGuideKey] = useState<string | null | undefined>(undefined)
   useEffect(() => {
     if (!chatGuideActive) setEntryGuideKey(undefined)
-    else if (workspaceProjectsReady && (!sidebarModeEnabled || prefs)) {
+    else if (workspaceProjectsReady && (!sidebarModeEnabled || prefs) && !order.pending) {
       setEntryGuideKey((key) => key === undefined ? firstConfigurableKey ?? null : key)
     }
-  }, [chatGuideActive, workspaceProjectsReady, firstConfigurableKey, sidebarModeEnabled, prefs])
-  const visibleRows = useMemo(() => [
-    ...pinnedRows,
-    ...visibleProjectWindow.items.flatMap(project => {
+  }, [chatGuideActive, workspaceProjectsReady, firstConfigurableKey, sidebarModeEnabled, prefs, order.pending])
+  const recentRows = useMemo(() => {
+    if (recentCollapsed || !recent.length || !prefs) return []
+    const wanted = new Map(recent.map(item => [item.id, item]))
+    const found = new Map<string, { thread: Thread; project: ThreadProject; origin: string }>()
+    for (const project of threadProjects) {
+      for (const thread of project.ordinary) {
+        const identity = wanted.get(thread.thread_id)
+        if (identity && matchesPin(thread, identity)) {
+          found.set(identity.id, { thread, project, origin: pinnedWorkspaceLabel(project, threadProjects) })
+        }
+      }
+      if (found.size === wanted.size) break
+    }
+    return recent.flatMap(({ id }) => found.get(id) ?? [])
+  }, [recentCollapsed, recent, prefs, threadProjects])
+  const visibleRows = useMemo(() => {
+    const ordinary = workspacesCollapsed ? [] : visibleProjectWindow.items.flatMap(project => {
       if (collapsedProjectKeys.has(project.key)) return []
       const selected = project.ordinary.findIndex(row => row.thread_id === currentThreadId)
       return selectBoundedSidebarWindow(project.ordinary,
         visibleThreadCounts[project.key] ?? DEFAULT_VISIBLE_THREADS, selected, extraIndices(project)).items
     })
-  ], [visibleProjectWindow, collapsedProjectKeys, currentThreadId, visibleThreadCounts, pinnedRows, extraIndices])
+    const rows = [...pinnedRows, ...ordinary]
+    for (const { thread } of recentRows) if (!rows.includes(thread)) rows.push(thread)
+    return rows
+  }, [visibleProjectWindow, collapsedProjectKeys, currentThreadId, visibleThreadCounts, pinnedRows,
+    extraIndices, workspacesCollapsed, recentRows])
   const visibleBotThreadIds = useMemo(() => visibleRows.filter(isLocalWorkConversation)
     .map(row => row.thread_id), [visibleRows])
   useEffect(() => {
     if (enabled) directory.setVisible([
-      ...visibleRows.map(row => row.thread_id), ...(currentThreadId ? [currentThreadId] : [])
+      ...visibleRows.map(row => row.thread_id), ...(currentThreadId ? [currentThreadId] : []),
+      ...recent.map(row => row.id)
     ])
-  }, [directory, enabled, visibleRows, currentThreadId])
+  }, [directory, enabled, visibleRows, currentThreadId, recent])
   const botThreadOwners = useThreadBotOwners(visibleBotThreadIds)
 
   // Track running rows above the two sections so a move cannot drop a completion.
@@ -1483,7 +1669,8 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     }
   }, [prefs, visibleRows, threads, threadStateSummaries, allStreamLoadingStates, handleRunFinished])
 
-  const projectStatusByKey = useMemo(() => {
+  const { projectStatusByKey, hasRunningWorkspace } = useMemo(() => {
+    let hasRunningWorkspace = false
     const status = new Map<
       string,
       { unreadCount: number; hasContextReminderThread: boolean; hasRunningThread: boolean }
@@ -1503,6 +1690,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           summary?.workflowRunning
         ) {
           hasRunningThread = true
+          hasRunningWorkspace = true
         }
       }
       status.set(project.key, {
@@ -1511,7 +1699,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         hasRunningThread
       })
     }
-    return status
+    return { projectStatusByKey: status, hasRunningWorkspace }
   }, [allStreamLoadingStates, threadProjects, threadStateSummaries, unreadIds])
 
   const toggleProject = useCallback(
@@ -1562,7 +1750,11 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       return undefined
     }
     if (pinnedIds.has(searchAnchor.threadId) && pinsCollapsed) {
-      setPinsCollapsed(false)
+      collapseSection("pins", false)
+      return undefined
+    }
+    if (!pinnedIds.has(searchAnchor.threadId) && workspacesCollapsed && currentThread) {
+      collapseSection("workspaces", false)
       return undefined
     }
     if (!pinnedIds.has(searchAnchor.threadId) && currentProjectKey && collapsedProjectKeys.has(currentProjectKey)) {
@@ -1581,7 +1773,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     return undefined
   }, [
     activeSidebarTab, activeChatSidebar, collapsedProjectKeys, currentProjectKey, currentThreadId,
-    expandProject, searchAnchor, visibleProjectWindow, pinnedIds, pinsCollapsed
+    expandProject, searchAnchor, visibleProjectWindow, pinnedIds, pinsCollapsed, workspacesCollapsed, currentThread
   ])
 
   const allProjectsCollapsed = useMemo(
@@ -1611,17 +1803,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     })
   }, [allProjectsCollapsed, persistCollapsedProjects, threadProjects])
 
-  const startEditing = (threadId: string, currentTitle: string): void => {
-    setEditingThreadId(threadId)
-    setEditingTitle(currentTitle || "")
-  }
-
-  const toggleProjectPin = useCallback((projectKey: string) => {
-    setPinnedProjectKeys((prev) =>
-      toggleStoredStringSet(prev, projectKey, PINNED_PROJECTS_STORAGE_KEY)
-    )
-  }, [])
-
   const closeProjectRenameDialog = useCallback(() => {
     setProjectToRename(null)
   }, [])
@@ -1641,24 +1822,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     },
     [persistProjectNameOverrides]
   )
-
-  const saveTitle = async (): Promise<void> => {
-    if (editingThreadId && editingTitle.trim() &&
-        editingTitle.trim() !== (threads.find(thread => thread.thread_id === editingThreadId)?.title || "")) {
-      try {
-        await updateThread(editingThreadId, { title: editingTitle.trim() }, editingGuard.current)
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "重命名失败")
-      }
-    }
-    setEditingThreadId(null)
-    setEditingTitle("")
-  }
-
-  const cancelEditing = (): void => {
-    setEditingThreadId(null)
-    setEditingTitle("")
-  }
 
   const handleNewThread = async (): Promise<void> => {
     if (needsCurrentThread) {
@@ -1710,7 +1873,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   )
 
   const createProjectThreadWithToast = useCallback(
-    async (project: ThreadProject, guard?: SidebarGuard): Promise<void> => {
+    async (project: Pick<ThreadProject, "key" | "path" | "isManagedInbox">, guard?: SidebarGuard): Promise<void> => {
       try {
         await handleNewProjectThread(project, undefined, guard)
       } catch (error) {
@@ -1743,80 +1906,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       setSelectingProjectFolder(false)
     }
   }
-
-  const confirmDeleteThread = useCallback(async () => {
-    if (!threadToDelete) return
-
-    try {
-      const result = await deleteThreadGroupSequentially([threadToDelete.thread_id], {
-        deleteThread: id => deleteThread(id, { sidebarGuard: threadToDelete.guard }),
-        cleanupThread: (threadId) =>
-          cleanupDeletedThreadIfResident(threadId, threadStateSummariesRef.current, cleanupThread),
-        markRead
-      })
-      if (result.remainingIds.length > 0) throw result.error ?? new Error("删除会话失败")
-      setThreadToDelete(null)
-    } catch (error) {
-      console.error("[ThreadSidebar] Failed to delete thread:", error)
-      toast.error(
-        error instanceof Error
-          ? error.message.replace(/^Error invoking remote method '[^']+': Error:\s*/u, "")
-          : "删除会话失败"
-      )
-    }
-  }, [cleanupThread, deleteThread, markRead, threadToDelete])
-
-  const handleExportThread = useCallback(async (thread: Thread, guard?: SidebarGuard): Promise<void> => {
-    if (exportingThreadIdRef.current) return
-    exportingThreadIdRef.current = thread.thread_id
-    setExportingThreadId(thread.thread_id)
-    try {
-      const result = await window.api.threads.exportSession(thread.thread_id, guard)
-      if (result.canceled) return
-      if (result.success) {
-        toast.success("会话已导出")
-        return
-      }
-      toast.error(result.error || "导出会话失败")
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "导出会话失败")
-    } finally {
-      if (exportingThreadIdRef.current === thread.thread_id) {
-        exportingThreadIdRef.current = null
-        setExportingThreadId(null)
-      }
-    }
-  }, [])
-
-  const handleForkThread = useCallback(
-    async (thread: Thread, guard?: SidebarGuard): Promise<void> => {
-      if (forkingThreadIdRef.current) return
-      forkingThreadIdRef.current = thread.thread_id
-      setForkingThreadId(thread.thread_id)
-      try {
-        const forked = await forkThread({ sourceThreadId: thread.thread_id, sidebarGuard: guard })
-        markRead(forked.thread_id)
-        toast.success("已从当前 checkpoint 创建新会话")
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Fork 会话失败")
-      } finally {
-        if (forkingThreadIdRef.current === thread.thread_id) {
-          forkingThreadIdRef.current = null
-          setForkingThreadId(null)
-        }
-      }
-    },
-    [forkThread, markRead]
-  )
-
-  const openForkCheckpointDialog = useCallback((thread: Thread, guard?: SidebarGuard): void => {
-    setForkDialogThread({ ...thread, guard })
-  }, [])
-
-  const handleForkCheckpointBusyChange = useCallback((threadId: string | null): void => {
-    forkingThreadIdRef.current = threadId
-    setForkingThreadId(threadId)
-  }, [])
 
   const openProjectDeleteDialog = useCallback(async (
     project: Pick<ThreadProject, "key" | "name" | "path">
@@ -1967,7 +2056,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         setEditingThreadId(null)
         setLocate(null)
         setRevealed(null)
-        setPinsCollapsed(false)
+        openedShortcut.current = null
         setPinLimit(5)
       }
     })
@@ -1977,7 +2066,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     }
   }, [enabled])
 
-  async function openRow(row: Thread) {
+  async function openRow(row: Thread, shortcut: boolean) {
     const id = row.thread_id
     const request = ++selectRequest.current
     try {
@@ -1991,6 +2080,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           throw new Error("会话已变化，请刷新后重试")
         }
       }
+      openedShortcut.current = shortcut && currentThreadIdRef.current !== id ? id : null
       await selectThread(id)
       markRead(id)
     } catch (error) {
@@ -2009,7 +2099,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       } else {
         const id = change.target.id
         if (change.action !== "unpin") {
-          setPinsCollapsed(false)
+          collapseSection("pins", false)
           const index = next.pins.findIndex(item => item.id === id)
           setPinLimit(limit => Math.max(limit, index + 1))
         }
@@ -2031,13 +2121,17 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   useLayoutEffect(() => {
     if (!prefs || !currentThread || lastSelected.current === currentThreadId || !activeChatSidebar) return
     lastSelected.current = currentThreadId
+    const shortcut = openedShortcut.current === currentThreadId
+    openedShortcut.current = null
+    // A passive restore or shortcut must respect the user's section choices.
+    if (shortcut || (pinnedIds.has(currentThread.thread_id) ? pinsCollapsed : workspacesCollapsed)) return
     setLocate(currentThreadId)
-  }, [activeChatSidebar, currentThreadId, currentThread, prefs])
+  }, [activeChatSidebar, currentThreadId, currentThread, prefs, pinnedIds, pinsCollapsed, workspacesCollapsed])
 
   useLayoutEffect(() => {
     if (!locate || !prefs) return
     if (pinnedIds.has(locate)) {
-      setPinsCollapsed(false)
+      collapseSection("pins", false)
       setPinLimit(limit => Math.max(limit, pinnedRows.findIndex(row => row.thread_id === locate) + 1))
     } else {
       const index = threadProjects.findIndex(group => group.ordinary.some(row => row.thread_id === locate))
@@ -2046,6 +2140,8 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         return
       }
       const group = threadProjects[index]
+      if (order.pending && !orderedProjects.includes(group)) return
+      collapseSection("workspaces", false)
       expandProject(group.key)
     }
     const frame = requestAnimationFrame(() => {
@@ -2061,21 +2157,26 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       setLocate(null)
     })
     return () => cancelAnimationFrame(frame)
-  }, [locate, prefs, pinnedIds, pinnedRows, threadProjects, expandProject, currentThreadId])
+  }, [locate, prefs, pinnedIds, pinnedRows, threadProjects, expandProject, currentThreadId, orderedProjects, order.pending])
 
   const pinnedInSelection = projectToDelete?.selection.filter(entry =>
     prefs?.pins.some(pin => pin.id === entry.threadId &&
       pin.incarnation.token === entry.incarnation.token &&
       pin.incarnation.legacyCreatedAt === entry.incarnation.legacyCreatedAt)).length ?? 0
 
-  function renderRow(thread: Thread, project: ThreadProject) {
+  function renderRow(thread: Thread, project: ThreadProject, recentOrigin?: string) {
+    const shortcut = recentOrigin !== undefined
     const guard = prefs ? sidebarGuard(thread, prefs.session) : undefined
     const controls = prefs ? {
       preferences: prefs,
       disabled: view.saving || view.preferenceError || Boolean(editingThreadId),
       index: prefs.pins.findIndex(pin => matchesPin(thread, pin)),
-      origin: pinnedIds.has(thread.thread_id) && thread.metadata?.targetKind !== "inbox"
-        ? pinnedWorkspaceLabel(project, threadProjects) : project.name,
+      locateWorkspace: shortcut ? () => {
+        focusAfterMove.current = thread.thread_id
+        setLocate(thread.thread_id)
+      } : undefined,
+      origin: recentOrigin ?? (pinnedIds.has(thread.thread_id) && thread.metadata?.targetKind !== "inbox"
+        ? pinnedWorkspaceLabel(project, threadProjects) : project.name),
       change: changeSidebar
     } : undefined
 
@@ -2096,7 +2197,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       <ThreadListItem
         controls={controls}
         readOnly={guard?.readOnly}
-        onProjectEdit={target => setProjectTarget({ ...target, guard })}
+        onProjectEdit={shortcut ? undefined : target => setProjectTarget({ ...target, guard })}
         botOwner={botThreadOwners.get(thread.thread_id)?.threadCreatedAt === new Date(thread.created_at).getTime()
           ? botThreadOwners.get(thread.thread_id) : undefined}
         key={guard ? JSON.stringify(guard) : thread.thread_id}
@@ -2112,11 +2213,12 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         scheduledTaskLoading={scheduledTaskLoading}
         isExporting={exportingThreadId === thread.thread_id}
         isForking={forkingThreadId === thread.thread_id}
-        isSelected={currentThreadId === thread.thread_id}
-        isEditing={editingThreadId === thread.thread_id}
+        isSelected={currentThreadId === thread.thread_id && (!shortcut || workspacesCollapsed ||
+          collapsedProjectKeys.has(project.key) || !visibleProjectWindow.items.includes(project))}
+        isEditing={!shortcut && editingThreadId === thread.thread_id}
         isUnread={unreadIds.has(thread.thread_id)}
         editingTitle={editingTitle}
-        onSelect={() => void openRow(thread)}
+        onSelect={() => void openRow(thread, shortcut)}
         onRunFinished={() => { if (!prefs) handleRunFinished(thread.thread_id) }}
         onDelete={() => setThreadToDelete({ ...thread, guard })}
         onExport={() => handleExportThread(thread, guard)}
@@ -2135,6 +2237,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
 
   return (
     <aside className="flex h-full w-full flex-col border-r border-border bg-sidebar overflow-hidden">
+      <ModeSelect />
       {/* New Thread Button - with dynamic safe area padding when zoomed out */}
       <div
         className="p-1 pb-0.5 space-y-1.5"
@@ -2206,23 +2309,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
               size="sm"
               className={cn(
                 "w-full justify-start gap-2 text-sm font-semibold",
-                mainView === "design-market" && "bg-muted"
-              )}
-              aria-current={mainView === "design-market" ? "page" : undefined}
-              onClick={() => setMainView("design-market")}
-            >
-              <div className="flex size-5 items-center justify-center rounded-full bg-muted-foreground/15">
-                <Layers className="size-3" />
-              </div>
-              <span className={mainView === "design-market" ? "text-foreground" : "text-muted-foreground"}>
-                设计市场
-              </span>
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              className={cn(
-                "w-full justify-start gap-2 text-sm font-semibold",
                 showKanbanView && "bg-muted"
               )}
               onClick={() => {
@@ -2258,20 +2344,16 @@ export const ThreadSidebar = memo(function ThreadSidebar({
             <button className="mx-3 py-2 text-xs text-destructive" title={view.error}
               onClick={directory.reload}>会话列表更新失败，点击重试</button>
           )}
-          {prefs && prefs.pins.length > 0 && (
-            <section className="px-2 pb-2" aria-label="已置顶">
-              <Button variant="ghost" aria-expanded={!pinsCollapsed}
-                className="h-8 w-full justify-start px-2 text-xs text-muted-foreground"
-                onClick={() => setPinsCollapsed(value => !value)}>
-                {pinsCollapsed ? <ChevronRight className="size-3" /> : <ChevronDown className="size-3" />}
-                <Pin className="size-3" />已置顶 {prefs.pins.length}
-                {pinsCollapsed && pinnedRows.some(row => unreadIds.has(row.thread_id) ||
+          {prefs && (
+            <section aria-label="已置顶">
+              <SectionHeading section="pins"
+                pending={pinnedRows.some(row => unreadIds.has(row.thread_id) ||
                   threadStateSummaries[row.thread_id]?.hasPendingApproval ||
-                  threadStateSummaries[row.thread_id]?.hasPendingUserInput) &&
-                  <span className="size-2 rounded-full bg-status-info" aria-label="有待处理的会话" />}
-                {pinsCollapsed && pinnedIds.has(currentThreadId ?? "") && <span>当前会话</span>}
-              </Button>
-              {!pinsCollapsed && <>
+                  threadStateSummaries[row.thread_id]?.hasPendingUserInput)} />
+              {!pinsCollapsed && <div className="px-2">
+                {!prefs.pins.length && !view.preferenceError && (
+                  <p className="px-2 pb-1 text-xs text-muted-foreground">暂无置顶会话</p>
+                )}
                 {pinWindow.items.map(row => {
                   const project = threadProjects.find(group => group.threads.includes(row))
                   return project && renderRow(row, project)
@@ -2284,27 +2366,71 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                 {pinWindow.hiddenCount > 0 &&
                   <Button variant="ghost" className="h-7 w-full text-xs"
                     onClick={() => setPinLimit(limit => limit + 5)}>还有 {pinWindow.hiddenCount} 条</Button>}
-              </>}
+              </div>}
             </section>
           )}
-          <div className="flex items-center gap-2 px-4 py-1.5 text-xs font-medium text-muted-foreground">
-            <span className="min-w-0 flex-1 truncate" title="已加载的工作区，会话数含置顶">工作区 {threadProjects.length}</span>
+          <SectionHeading section="workspaces" legacyCount={!prefs ? threadProjects.length : undefined}
+            running={hasRunningWorkspace}
+            pending={workspacesCollapsed && threadProjects.some(group => group.ordinary.some(row =>
+              unreadIds.has(row.thread_id) || threadStateSummaries[row.thread_id]?.hasPendingApproval ||
+              threadStateSummaries[row.thread_id]?.hasPendingUserInput))}>
             {prefs && (
-              <DropdownMenu>
+              <DropdownMenu onOpenChange={open => {
+                if (open) toolbarSnapshot.current = moves.snapshot
+              }}>
                 <DropdownMenuTrigger asChild>
-                  <Button variant="ghost" className="h-6 gap-1 px-1 text-xs" aria-label="会话排序"
+                  <Button variant="ghost" className="h-6 gap-1 px-1 text-xs" aria-label="工作区与会话排序"
+                    title={`工作区：${workspaceSortLabels[workspaceSort]}，会话：${prefs.sort === "created" ? "创建时间" : "最近更新"}`}
                     disabled={view.saving || view.preferenceError || Boolean(editingThreadId)}>
                     <ArrowDownWideNarrow className="size-3.5" />
-                    {prefs.sort === "created" ? "创建时间" : "最近更新"}
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem onClick={() => void changeSidebar({ action: "sort", sort: "created" })}>
-                    创建时间 · 新建在前{prefs.sort === "created" ? " ✓" : ""}
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => void changeSidebar({ action: "sort", sort: "updated" })}>
-                    最近更新 · 含改名和状态变动{prefs.sort === "updated" ? " ✓" : ""}
-                  </DropdownMenuItem>
+                  <div role="group" aria-label="工作区排序">
+                    <div className="px-2 py-1 text-xs text-muted-foreground">工作区排序</div>
+                    {(Object.keys(workspaceSortLabels) as WorkspaceSort[]).map(mode => (
+                      <DropdownMenuItem
+                        key={mode}
+                        role="menuitemradio"
+                        aria-checked={workspaceSort === mode}
+                        disabled={blocked || order.saving || Boolean(workspacePins.error)}
+                        onSelect={() => {
+                          if (mode !== workspaceSort && !saveWorkspaceSort(mode)) {
+                            toast.error("工作区排序方式保存失败，请检查本地存储权限和空间")
+                          }
+                        }}
+                      >
+                        {workspaceSortLabels[mode]}
+                        {workspaceSort === mode && <span aria-hidden className="ml-auto">✓</span>}
+                      </DropdownMenuItem>
+                    ))}
+                    {threadDirectoryHasMore && (
+                      <p className="px-2 py-1 text-xs text-muted-foreground">时间排序依据已加载的会话</p>
+                    )}
+                  </div>
+                  {manualOrder && <DropdownMenuItem
+                    disabled={!order.canReset || blocked}
+                    onSelect={() => {
+                      if (toolbarSnapshot.current === moves.snapshot) setResetRequest(moves.snapshot)
+                      else toast.error("工作区已变化，请重新打开菜单")
+                    }}
+                  >
+                    恢复默认工作区排序
+                  </DropdownMenuItem>}
+                  <DropdownMenuSeparator />
+                  <div role="group" aria-label="工作区内会话排序">
+                    <div className="px-2 py-1 text-xs text-muted-foreground">工作区内会话排序</div>
+                    <DropdownMenuItem role="menuitemradio" aria-checked={prefs.sort === "created"}
+                      onSelect={() => void changeSidebar({ action: "sort", sort: "created" })}>
+                      创建时间 · 新建在前
+                      {prefs.sort === "created" && <span aria-hidden className="ml-auto">✓</span>}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem role="menuitemradio" aria-checked={prefs.sort === "updated"}
+                      onSelect={() => void changeSidebar({ action: "sort", sort: "updated" })}>
+                      最近更新 · 含改名和状态变动
+                      {prefs.sort === "updated" && <span aria-hidden className="ml-auto">✓</span>}
+                    </DropdownMenuItem>
+                  </div>
                 </DropdownMenuContent>
               </DropdownMenu>
             )}
@@ -2336,15 +2462,29 @@ export const ThreadSidebar = memo(function ThreadSidebar({
               className="size-6 shrink-0 rounded-sm p-0"
               onClick={handleAddProject}
             />
-          </div>
-
-          {prefs?.temporary && <p className="px-4 pb-1 text-[11px] text-muted-foreground">
-            当前未识别账号，置顶和排序仅在本窗口生效
-          </p>}
+          </SectionHeading>
+          {prefs && workspaceError && (
+            <p role="alert" className="px-4 pb-1 text-xs text-destructive">
+              {workspaceError}
+              <button className="ml-1 underline" onClick={workspacePins.error ? workspacePins.retry : order.retry}>
+                重试
+              </button>
+            </p>
+          )}
+          <span role="status" className="sr-only" ref={moves.liveRegion} />
+          {(order.pending || order.saving) && (
+            <p className="px-4 text-xs text-muted-foreground">
+              {order.saving ? "正在保存工作区顺序…" : "正在恢复工作区顺序…"}
+            </p>
+          )}
           {enabled && view.filling && <p className="px-4 text-xs text-muted-foreground">正在补齐会话…</p>}
           {/* Thread List */}
-          <div className="min-w-0">
-            <div className="px-2 pb-2 space-y-1 overflow-hidden">
+          {!workspacesCollapsed && <div className="min-w-0">
+            <div
+              className="@container px-2 space-y-1 overflow-hidden"
+              onPointerDownCapture={keepHeaderPrefix}
+              onFocusCapture={keepHeaderPrefix}
+            >
               {visibleProjectWindow.items.map((project, projectIndex) => {
                 const isCollapsed = collapsedProjectKeys.has(project.key)
                 const hasSelectedThread = project.key === currentProjectKey && !pinnedIds.has(currentThreadId ?? "")
@@ -2360,22 +2500,32 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                   hasSelectedThread ? selectedThreadIndex : -1, extraIndices(project)
                 )
                 const source = project.threads.find(row => !row.metadata?.remoteReadOnly) ?? project.threads[0]
-                const groupGuard = prefs && source ? sidebarGuard(source, prefs.session) : undefined
                 const projectStatus = projectStatusByKey.get(project.key)
                 const unreadCount = projectStatus?.unreadCount ?? 0
                 const hasContextReminderThread = projectStatus?.hasContextReminderThread ?? false
                 const hasRunningThread = projectStatus?.hasRunningThread ?? false
 
                 return (
-                  <div key={project.key} data-sidebar-group={project.key} className="space-y-1">
-                    {prefs && projectIndex === visibleProjectCount &&
-                      threadProjects[projectIndex] !== project && (
-                      <div className="px-3 text-xs text-muted-foreground">··· 窗口外工作区 ···</div>
+                  <div
+                    key={project.key}
+                    data-sidebar-group={project.key}
+                    data-workspace-group={prefs ? project.key : undefined}
+                    data-workspace-partition={project.isPinned ? "pinned" : "regular"}
+                    data-workspace-sortable={prefs && moves.sortable(projectIndex)}
+                    className="space-y-1"
+                  >
+                    {prefs && projectIndex === prefix && (
+                      <div data-workspace-ignore-drop className="px-3 text-xs text-muted-foreground">
+                        ··· 窗口外工作区 ···
+                      </div>
                     )}
                     <ThreadProjectHeader
+                      controls={prefs && manualOrder && storedWorkspaceSort ? moves.controls : undefined}
+                      source={source}
+                      session={prefs?.session}
                       workspaceProject={project.path ? workspaceProjects[normalizeWorkspacePathKey(project.path)] ?? null : null}
                       guideEligible={chatGuideActive && project.key === entryGuideKey && !projectTarget && !selectingProjectFolder}
-                      onProjectEdit={target => setProjectTarget({ ...target, guard: groupGuard })}
+                      onProjectEdit={setProjectTarget}
                       projectKey={project.key}
                       name={project.name}
                       defaultName={project.defaultName}
@@ -2395,27 +2545,28 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                       toggleProject={toggleProject}
                       toggleProjectPin={toggleProjectPin}
                       renameProject={setProjectToRename}
-                      createProjectThread={() => createProjectThreadWithToast(project, groupGuard)}
+                      createProjectThread={createProjectThreadWithToast}
                       openProjectDeleteDialog={openProjectDeleteDialog}
                     />
 
                     {!isCollapsed && (
-                      <div className="ml-4 space-y-1 border-l border-border/70 pl-2">
+                      <div className="ml-4 border-l border-border/70 pl-2">
                         {!project.ordinary.length && (
-                          <button type="button" className="px-2 py-1 text-xs text-muted-foreground"
+                          <button data-workspace-ignore-drop type="button" className="px-2 py-1 text-xs text-muted-foreground"
                             onClick={() => setLocate(project.threads[0].thread_id)}>已加载的会话均已置顶 ↗</button>
                         )}
                         {visibleThreads.items.map((thread, index) => (
                           <Fragment key={thread.thread_id}>
                             {prefs && index === requestedVisibleThreads &&
                               project.ordinary[index] !== thread && (
-                              <div className="px-3 text-xs text-muted-foreground">··· 窗口外会话 ···</div>
+                              <div data-workspace-ignore-drop className="px-3 text-xs text-muted-foreground">··· 窗口外会话 ···</div>
                             )}
                             {renderRow(thread, project)}
                           </Fragment>
                         ))}
                         {visibleThreads.hiddenCount > 0 && (
                           <button
+                            data-workspace-ignore-drop
                             type="button"
                             className="flex w-full items-center gap-1.5 rounded-sm px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-sidebar-hover hover:text-foreground"
                             onClick={() =>
@@ -2480,7 +2631,24 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                 <div className="px-3 py-8 text-center text-sm text-muted-foreground">暂无任务</div>
               )}
             </div>
-          </div>
+          </div>}
+          {prefs && (
+            <section aria-label="最近访问" data-workspace-ignore-drop>
+              <SectionHeading section="recent" />
+              {!recentCollapsed && <div className="px-2 pb-2">
+                {recentRows.map(({ thread, project, origin }) => renderRow(thread, project, origin))}
+                {!recentRows.length && (
+                  <p className="px-2 text-xs text-muted-foreground">
+                    {view.error || view.warning ? "最近访问暂不可用" : "暂无最近访问的会话"}
+                  </p>
+                )}
+              </div>}
+            </section>
+          )}
+          {prefs?.temporary && <p className="px-4 py-1 text-[11px] text-muted-foreground">
+            未识别账号，置顶会话、会话排序和最近访问仅在本窗口生效。
+            {!workspaceError && "工作区顺序保存在本机。"}
+          </p>}
         </ScrollArea>
         </TooltipProvider>
       ) : (
@@ -2508,6 +2676,23 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         </div>
         <SidebarSettingsButton />
       </div>
+      <Dialog open={resetRequest === moves.snapshot} onOpenChange={open => {
+        if (!open) setResetRequest(undefined)
+      }}>
+        <DialogContent className="max-w-sm">
+          <DialogTitle>恢复默认工作区排序？</DialogTitle>
+          <DialogDescription>
+            将清除本机置顶和普通工作区的自定义顺序，恢复按路径排序。保留工作区置顶、名称、折叠状态和会话设置。
+          </DialogDescription>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setResetRequest(undefined)}>取消</Button>
+            <Button onClick={() => {
+              if (resetRequest === moves.snapshot && order.reset()) toast.success("已恢复默认工作区排序")
+              setResetRequest(undefined)
+            }}>恢复默认排序</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {forkDialogThread ? (
         <ThreadForkCheckpointDialog
           key={forkDialogThread.thread_id}
@@ -2524,6 +2709,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         title="确认删除会话"
         description={`确定要删除「${threadToDelete ? getDisplayThreadTitle(threadToDelete) : ""}」吗？删除后不可恢复。`}
         onCancel={() => setThreadToDelete(null)}
+        confirming={confirmingDelete}
         onConfirm={confirmDeleteThread}
       />
       <ThreadGroupDeleteDialog

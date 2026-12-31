@@ -1,3 +1,4 @@
+import { buildDesignPreload, designElectronEnv } from "./support/design-electron"
 import sharp from "sharp"
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
@@ -6,11 +7,13 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { build } from "esbuild"
+import { createDesignVectorPreviewEsbuildPlugin } from "../scripts/design-vector-preview-runtime-plugin"
 import { _electron, type ConsoleMessage, type ElectronApplication, type Page } from "playwright"
 import {
   CANVAS_API,
   DESIGN_CANVAS_CHANNELS,
   DESIGN_CANVAS_PROTOCOL,
+  type CanvasAttachment,
   type CanvasAvailabilityStatus,
   type CanvasBatchRequest,
   type CanvasBatchResult,
@@ -34,10 +37,11 @@ type ThemePresentation = {
   dock: string
   ink: string
 }
-type CanvasSample = "left" | "right" | "ruler"
+type CanvasSample = "left" | "right" | "ruler" | "center"
 
 declare global {
   var canvasFixture: {
+    groupId: string
     host: DesignCanvasEditorHost
     window: BrowserWindow
     controller: DesignCanvasController
@@ -84,7 +88,7 @@ try {
       body { margin: 0; font: 14px sans-serif; }
       .workspace { display: grid; height: 100vh; grid-template-columns: 320px minmax(0, 1fr); }
       .sidebar { padding: 8px; }
-      .canvas-pane { display: flex; min-width: 0; min-height: 0; }
+      .canvas-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
       @media (max-width: 720px) {
         .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: 56px minmax(0, 1fr); }
       }
@@ -97,11 +101,13 @@ try {
     bundle: true, platform: "browser", jsx: "automatic", outfile: overlayBundle,
     alias: { "@": resolve("src/renderer/src") },
     define: { "process.env.NODE_ENV": '"test"' },
+    plugins: [createDesignVectorPreviewEsbuildPlugin()],
     stdin: { resolveDir: process.cwd(), loader: "tsx", contents: `
       import { useState } from "react"
       import { createRoot } from "react-dom/client"
       import { ModelSelector } from "./src/renderer/src/components/design/DesignControls"
       import { CustomModelDialog } from "./src/renderer/src/components/chat/CustomModelDialog"
+      import { DesignDraftPreservedBanner, DesignWorkspaceLayout } from "./src/renderer/src/components/design/DesignWorkspaceLayout"
       import { DesignCanvasHost } from "./src/renderer/src/components/design/DesignCanvasHost"
       import { CANVAS_API } from "./src/shared/design-canvas"
       const invoke = window.canvasFixtureInvoke
@@ -148,6 +154,7 @@ try {
         { id: "builtin:alternate", name: "备用模型", model: "alternate", available: true }
       ]
       function Fixture() {
+        const [chat, setChat] = useState(false)
         const [dialog, setDialog] = useState(false)
         const [model, setModel] = useState("builtin:test")
         return <div className="workspace">
@@ -156,7 +163,12 @@ try {
               selectedId={model} onChange={setModel} onAdd={() => setDialog(true)} onEdit={() => setDialog(true)} />
           </div>
           <div className="canvas-pane">
-            <DesignCanvasHost active sessionId={new URL(location.href).searchParams.get("session")} revision={0} />
+            <header><button aria-expanded={chat} onClick={() => setChat(!chat)}>AI 对话</button></header>
+            <DesignDraftPreservedBanner onReturn={() => root.unmount()} />
+            <DesignWorkspaceLayout showPreview canvasMode canvasOnly={!chat}>
+              <textarea aria-label="对话输入" />
+              <DesignCanvasHost active sessionId={new URL(location.href).searchParams.get("session")} revision={0} />
+            </DesignWorkspaceLayout>
           </div>
           <CustomModelDialog open={dialog} onOpenChange={setDialog} showRoutingTier={false} />
         </div>
@@ -174,7 +186,7 @@ try {
     });
   }`
   await writeFile(preload, testBridge)
-  await writeFile(productionPreload, (await readFile(join(out, "preload/index.js"), "utf8")) + "\n" + testBridge)
+  await buildDesignPreload(productionPreload, testBridge)
   await build({
     platform: "node",
     target: "node22",
@@ -202,17 +214,24 @@ try {
         const store = new DesignSessionStore(new NativeSqliteAdapter(new DatabaseSync(${JSON.stringify(join(directory, "canvas.sqlite"))})));
         const manager = new DesignRunManager(store, { execute: async () => {}, abort: () => {}, finalize: (x) => x, publish: () => {} });
         const documents = new CanvasDocumentService(store, manager);
+        const groupId = (store.listGroups()[0] ?? manager.createGroup({ title: "导入工作台" })).id;
         const host = new DesignCanvasEditorHost({
           resourcesDir: ${JSON.stringify(out)}, preloadPath: ${JSON.stringify(join(out, "preload/design-canvas.js"))}
         });
         const window = new BrowserWindow({ width:1100,height:730,show:false,webPreferences:{
           sandbox:true,preload:${JSON.stringify(productionPreload)} } });
         dialog.showOpenDialog = async () => ({ canceled:false,filePaths:[${JSON.stringify(input)}] });
-        const controller = registerDesignCanvasHandlers({ documents, host,
+        const controller = registerDesignCanvasHandlers({
+          withGroupCreation: async (id, work) => {
+            if (id != null && !store.getGroup(id)) throw new Error("分组不存在");
+            return work();
+          },
+          readSessionGroup: id => manager.get(id).meta.groupId ?? null,
+          documents, host,
           decoderOptions: { resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))} },
           workspace: () => ${JSON.stringify(workspace)},
           canOpen: (sender) => sender === window.webContents.id || sender === globalThis.canvasFixture.overlaySenderId });
-        globalThis.canvasFixture = { window, host, controller, readFigPaints: async (bytes) => {
+        globalThis.canvasFixture = { groupId, window, host, controller, readFigPaints: async (bytes) => {
           const decoded = await decodeFigInView(Buffer.from(bytes), new AbortController().signal, {
             resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))}
           });
@@ -228,8 +247,7 @@ try {
     }
   })
   async function boot(): Promise<void> {
-    const env = { ...process.env }
-    delete env.ELECTRON_RUN_AS_NODE
+    const env = designElectronEnv()
     const noSandbox = env.CMB_DESIGN_CANVAS_TEST_NO_SANDBOX === "1"
     app = await _electron.launch({
       executablePath: require("electron") as string,
@@ -263,8 +281,242 @@ try {
   }
   const bounds = { x: 0, y: 0, width: 1000, height: 640 }
   const themeFor = (id: string): CanvasThemeSnapshot => createCanvasThemeSnapshot(getThemeDefinition(id))
+  async function verifySidebars(): Promise<void> {
+    type SidebarLayout = {
+      layers: boolean
+      properties: boolean
+      width: number
+      height: number
+      bufferMatches: boolean
+      sameCanvas: boolean
+      dockCentered: boolean
+      panelsBelow: boolean
+      panelWidths: number[]
+      controlsAtEdges: boolean
+      zoom: string
+    }
+    const { id: sessionId } = await invoke<{ id: string }>(CANVAS_API.create, {
+      workspacePath: workspace, requestId: "sidebar-fixture"
+    })
+    const attach = async (): Promise<CanvasAttachment> => {
+      const result = await invoke<CanvasAvailabilityStatus>(CANVAS_API.attach, {
+        sessionId, bounds, viewportSeq: 0, theme: themeFor("codex-light")
+      })
+      assert.equal(result.status, "ready", JSON.stringify(result))
+      return { sessionId, attachmentId: result.attachmentId }
+    }
+    let lease = await attach()
+    let viewportSeq = 0
+    const setWidth = async (width: number): Promise<void> => {
+      assert.deepEqual(await invoke(CANVAS_API.setViewport, {
+        ...lease, bounds: { ...bounds, width }, viewportSeq: ++viewportSeq, visible: true
+      }), { applied: true })
+    }
+    const evaluateEditor = <T,>(script: string): Promise<T> => app!.evaluate((_electron, code) =>
+      globalThis.canvasFixture.host.webContents!.executeJavaScript(code), script)
+    const toggle = (side: "layers" | "properties"): string =>
+      `document.querySelector('[aria-controls="canvas-${side}-panel"]')`
+    const click = (side: "layers" | "properties"): Promise<void> => evaluateEditor(`${toggle(side)}.click()`)
+    async function waitFor<T>(read: () => Promise<T>, check: (value: T) => boolean, description: string): Promise<T> {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const value = await read()
+        if (check(value)) return value
+        if (attempt === 99) assert.fail(`${description}: ${JSON.stringify(value)}`)
+        await new Promise((done) => setTimeout(done, 30))
+      }
+      throw new Error(description)
+    }
+    const readLayout = (): Promise<SidebarLayout> => evaluateEditor<SidebarLayout>(`(() => {
+      const stage = document.querySelector(".editor-stage").getBoundingClientRect();
+      const dock = document.querySelector(".canvas-tool-dock").getBoundingClientRect();
+      const canvas = document.querySelector(".design-canvas");
+      const toolbar = document.querySelector(".editor-toolbar").getBoundingClientRect();
+      const left = ${toggle("layers")}.getBoundingClientRect();
+      const right = ${toggle("properties")}.getBoundingClientRect();
+      const panels = [document.querySelector("#canvas-layers-panel"), document.querySelector("#canvas-properties-panel")];
+      return {
+        layers: panels[0].hidden,
+        properties: panels[1].hidden,
+        width: stage.width,
+        height: stage.height,
+        bufferMatches: canvas.width === Math.round(stage.width * devicePixelRatio) &&
+          canvas.height === Math.round(stage.height * devicePixelRatio),
+        sameCanvas: canvas === window.sidebarTestCanvas,
+        dockCentered: Math.abs(stage.left + stage.width / 2 - dock.left - dock.width / 2) <= 1 &&
+          stage.bottom - dock.bottom >= 8,
+        panelsBelow: panels.filter(panel => !panel.hidden).every(panel => panel.getBoundingClientRect().top >= stage.bottom),
+        panelWidths: panels.map(panel => panel.getBoundingClientRect().width),
+        controlsAtEdges: Math.abs(left.left - toolbar.left - 6) <= 1 &&
+          Math.abs(toolbar.right - right.right - 6) <= 1 && left.top === right.top,
+        zoom: document.querySelector('[title="适应画布"]').textContent
+      };
+    })()`)
+    const expectLayout = async (layers: boolean, properties: boolean, width: number): Promise<SidebarLayout> => {
+      const layout = await waitFor(readLayout, (value) =>
+        value.layers === layers && value.properties === properties && value.width === width && value.bufferMatches,
+      `Expected layout ${layers}/${properties} at ${width}px`)
+      assert.equal(layout.dockCentered, true)
+      assert.equal(layout.controlsAtEdges, true)
+      return layout
+    }
+    const checkToggleTheme = async (theme: CanvasThemeSnapshot): Promise<void> => {
+      const properties = canvasThemeProperties(theme)
+      const rgb = (hex: string): string => "rgb(" + [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ") + ")"
+      const expected = (["--design-ui-elevated", "--design-ui-text", "--design-ui-border"] as const)
+        .map((key) => rgb(properties[key]))
+      const read = (): Promise<string[][]> => evaluateEditor<string[][]>(`Array.from(document.querySelectorAll(".editor-sidebar-toggle"), button => {
+        const style = getComputedStyle(button);
+        return [style.backgroundColor, style.color, style.borderTopColor];
+      })`)
+      await waitFor(read, (colors) => JSON.stringify(colors) === JSON.stringify([expected, expected]),
+        `Expected ${theme.colorScheme} canvas toggle colors`)
+    }
+    const pressKey = async (side: "layers" | "properties", keyCode: "Return" | "Space"): Promise<void> => {
+      await waitFor(
+        () => evaluateEditor<boolean>(`document.hasFocus() && document.activeElement === ${toggle(side)}`),
+        Boolean,
+        `Expected keyboard focus on the ${side} toggle before ${keyCode}`
+      )
+      await app!.evaluate(async (_electron, keyCode) => {
+        const contents = globalThis.canvasFixture.host.webContents!
+        const character = keyCode === "Return" ? "\r" : " "
+        await contents.sendInputEvent({ type: "keyDown", keyCode })
+        await contents.sendInputEvent({ type: "char", keyCode: character })
+        await contents.sendInputEvent({ type: "keyUp", keyCode })
+      }, keyCode)
+    }
+
+    try {
+      await setWidth(bounds.width)
+      await evaluateEditor('window.sidebarTestCanvas = document.querySelector(".design-canvas"); true')
+      const initial = await expectLayout(false, false, 580)
+      await checkToggleTheme(themeFor("codex-light"))
+      for (const [side, layers, properties, width] of [
+        ["layers", true, false, 780], ["properties", true, true, 1000],
+        ["layers", false, true, 800], ["properties", false, false, 580]
+      ] as const) {
+        await click(side)
+        const layout = await expectLayout(layers, properties, width)
+        assert.equal(layout.sameCanvas, true)
+        assert.equal(layout.zoom, initial.zoom)
+      }
+      assert.equal((await state()).revision, 0)
+      const dark = themeFor("codex-dark")
+      assert.deepEqual(await invoke(CANVAS_API.setTheme, { ...lease, sequence: 1, theme: dark }), { applied: true })
+      await checkToggleTheme(dark)
+
+      await setWidth(320)
+      const compact = await expectLayout(false, false, 320)
+      assert.equal(compact.panelsBelow, true)
+      assert.deepEqual(compact.panelWidths, [160, 160])
+      await click("layers")
+      assert.deepEqual((await expectLayout(true, false, 320)).panelWidths, [0, 320])
+      await evaluateEditor(`for (let i = 0; i < 10; i++) ${toggle("layers")}.click(); ${toggle("properties")}.click()`)
+      const compactClosed = await expectLayout(true, true, 320)
+      assert.equal(compactClosed.sameCanvas, true)
+      assert.ok(compactClosed.height > compact.height)
+      assert.equal((await state()).revision, 0)
+
+      await setWidth(bounds.width)
+      await click("layers")
+      await click("properties")
+      await expectLayout(false, false, 580)
+      const { pageId } = await state()
+      const batch: CanvasBatchRequest = {
+        protocol: DESIGN_CANVAS_PROTOCOL, commandId: "sidebar-layers", baseRevision: 0,
+        operations: [
+          ...Array.from({ length: 22 }, (_, i) => ({
+            type: "create_shape" as const, shape: "RECTANGLE" as const, parentId: pageId,
+            properties: { name: `图层 ${i}`, x: i * 12 }
+          })),
+          { type: "create_frame", parentId: pageId, binding: "frame", properties: { name: "测试画板" } },
+          { type: "create_shape", shape: "RECTANGLE", parentId: "$frame", properties: { name: "测试子图层" } }
+        ]
+      }
+      const result = await app!.evaluate((_electron, [request, changes]) => {
+        const { controller, window } = globalThis.canvasFixture
+        return controller.applyBatch(window, request, changes)
+      }, [lease, batch] as const)
+      assert.equal(result.status, "committed")
+      const populated = await waitForRevision(1)
+      const selected = populated.nodes.find((node) => node.name === "测试子图层")
+      assert.ok(selected)
+      await evaluateEditor('document.querySelector(".layer-caret").click()')
+      await click("layers")
+      await click("properties")
+      await expectLayout(true, true, 1000)
+      await app!.evaluate((_electron, [pageId, layerId]) => globalThis.canvasFixture.host.command({
+        type: "set_target", pageId, selectedNodeIds: [layerId]
+      }), [pageId, selected.id])
+      await click("properties")
+      await click("layers")
+      await expectLayout(false, false, 580)
+      const selection = await evaluateEditor(`(() => {
+        const panel = document.querySelector("#canvas-layers-panel");
+        const selected = panel.querySelector('.layer-name[aria-pressed="true"]');
+        return {
+          id: selected.dataset.layerId,
+          inView: panel.scrollTop > 0 && selected.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom + 1,
+          properties: document.querySelector("#canvas-properties-panel h2").textContent
+        };
+      })()`)
+      assert.deepEqual(selection, { id: selected.id, inView: true, properties: "测试子图层" })
+      assert.equal((await state()).revision, 1)
+
+      await app!.evaluate(() => {
+        const { window } = globalThis.canvasFixture
+        window.show()
+        window.focus()
+      })
+      await waitFor(() => app!.evaluate(() => globalThis.canvasFixture.window.isFocused()), Boolean,
+        "Expected keyboard focus on the canvas test window")
+      await app!.evaluate(() => globalThis.canvasFixture.host.webContents!.focus())
+      await waitFor(() => evaluateEditor<boolean>("document.hasFocus()"), Boolean,
+        "Expected keyboard focus inside the canvas editor")
+
+      await evaluateEditor(`
+        document.querySelector('.layer-name[aria-pressed="true"]').dispatchEvent(new MouseEvent("dblclick"))
+      `)
+      await waitFor(
+        () => evaluateEditor<boolean>('document.activeElement?.matches(".layer-rename") === true'),
+        Boolean,
+        "Expected focus on the layer rename input"
+      )
+      assert.equal(await evaluateEditor(`(() => {
+        const input = document.querySelector(".layer-rename");
+        if (!input || document.activeElement !== input) return false;
+        input.value = "完成重命名";
+        ${toggle("layers")}.click();
+        return document.activeElement === ${toggle("layers")};
+      })()`), true, "Expected the layers toggle to take focus from the rename input")
+      assert.equal((await waitForRevision(2)).nodes.find((node) => node.id === selected.id)?.name, "完成重命名")
+      await expectLayout(true, false, 780)
+
+      await pressKey("layers", "Return")
+      await expectLayout(false, false, 580)
+      await evaluateEditor(`${toggle("properties")}.focus()`)
+      await pressKey("properties", "Space")
+      await expectLayout(false, true, 800)
+      await invoke(CANVAS_API.detach, lease)
+      lease = await attach()
+      await setWidth(bounds.width)
+      assert.equal((await expectLayout(false, true, 800)).sameCanvas, false)
+      assert.equal((await state()).revision, 2)
+
+      await click("properties")
+      await expectLayout(false, false, 580)
+    } finally {
+      await invoke(CANVAS_API.detach, lease)
+      await app!.evaluate(() => globalThis.canvasFixture.window.hide())
+    }
+    console.log("Canvas sidebar keyboard, theme, renderer resizing and reattachment passed")
+  }
   const marker = "离线设计验证"
   await boot()
+  await verifySidebars()
+  // On macOS capturePage can wait indefinitely for a frame after the parent was hidden.
+  if (process.platform === "darwin")
+    await app!.evaluate(() => globalThis.canvasFixture.window.showInactive())
   const created = await invoke<{ id: string }>(CANVAS_API.create, {
     workspacePath: workspace,
     requestId: "fixture"
@@ -331,6 +583,10 @@ try {
       const rect = await child.executeJavaScript(`(() => {
         const canvas = document.querySelector(".design-canvas").getBoundingClientRect();
         const sample = ${JSON.stringify(sample)};
+        if (sample === "center") {
+          const dock = document.querySelector(".canvas-tool-dock").getBoundingClientRect();
+          return { x: Math.floor(canvas.left + canvas.width / 2), y: Math.floor((canvas.top + dock.top) / 2), width: 1, height: 1 };
+        }
         const x = sample === "ruler" ? canvas.left + 6
           : sample === "left" ? canvas.left + 80 : canvas.right - 24;
         const y = sample === "ruler" ? canvas.top + 6 : canvas.bottom - 24;
@@ -546,15 +802,18 @@ try {
     { requestId: "fig-staging", workspacePath: workspace }
   )
   assert.ok(staged.pages.length)
-  const imported = await invoke<{ id: string; meta: { canvas: { source: string } } }>(
+  const groupId = await app!.evaluate(() => globalThis.canvasFixture.groupId)
+  const imported = await invoke<{ id: string; meta: { title: string; groupId: string; canvas: { source: string } } }>(
     CANVAS_API.commitImport,
     {
       jobId: staged.jobId,
       commandId: "import",
+      groupId,
       title: "完整 Figma 稿"
     }
   )
   assert.equal(imported.meta.canvas.source, "fig")
+  assert.equal(imported.meta.groupId, groupId)
   assert.equal(imported.meta.title, "完整 Figma 稿")
   assert.deepEqual(
     await app!.evaluate(() => globalThis.canvasFixture.host.attemptedExternalUrls),
@@ -565,6 +824,8 @@ try {
   await app!.close()
   app = undefined
   await boot()
+  if (process.platform === "darwin")
+    await app!.evaluate(() => globalThis.canvasFixture.window.showInactive())
   const restored = await invoke<{ status: string }>(CANVAS_API.attach, attaching)
   assert.equal(restored.status, "ready", JSON.stringify(restored))
   const reloaded = await waitForRevision(4)
@@ -588,6 +849,8 @@ try {
   const importedLease = { sessionId: imported.id, attachmentId: importedView.attachmentId }
   await invoke(CANVAS_API.setViewport, { ...importedLease, bounds, viewportSeq: 1, visible: true })
   await waitTheme("codex-light")
+  await waitCanvasPixel("#335a9e", "center")
+  assert.equal(await layerTree(`document.querySelector('[title="适应画布"]').textContent`), "100%")
   const importedPagePixel = await waitCanvasPixel(solidPageColor)
   assert.deepEqual(await invoke(CANVAS_API.setTheme, {
     ...importedLease, sequence: 1, theme: themeFor("codex-dark")
@@ -600,7 +863,16 @@ try {
     attachmentId: importedView.attachmentId
   })
 
-  const blank = await invoke<{ id: string }>(CANVAS_API.create, { requestId: "overlay-and-images" })
+  const drawRequest = { requestId: "manual-drawing", groupId, initialSettings: { outputStyle: "concise" } }
+  const drawing = await invoke<import("../src/shared/managed-design-session").DesignSessionSnapshot>(
+    CANVAS_API.create, drawRequest
+  )
+  assert.equal(drawing.meta.groupId, groupId)
+  assert.equal(drawing.state.canvas?.revision, 0)
+  assert.equal(drawing.settings?.outputStyle, "concise")
+  assert.equal((await invoke<{ id: string }>(CANVAS_API.create, drawRequest)).id, drawing.id)
+  await assert.rejects(invoke(CANVAS_API.create, { requestId: drawRequest.requestId }))
+  await assert.rejects(invoke(CANVAS_API.create, { requestId: "orphan", groupId: "missing" }), /分组不存在/)
   const [overlayPage, overlayWindowId] = await Promise.all([
     app!.waitForEvent("window", { timeout: 15_000 }),
     app!.evaluate(async ({ BrowserWindow }, [preloadPath, bootstrap]) => {
@@ -625,7 +897,7 @@ try {
   overlayPage.on("console", reportConsoleError)
   const verifyOverlay = async (): Promise<void> => {
     const url = pathToFileURL(overlayHtml)
-    url.searchParams.set("session", blank.id)
+    url.searchParams.set("session", drawing.id)
     await overlayPage.goto(url.href)
     await overlayPage.waitForFunction(() => Boolean(window.canvasOverlay?.attachment))
     const overlayAttachment = await overlayPage.evaluate(() => window.canvasOverlay.attachment)
@@ -662,6 +934,68 @@ try {
       }, expected)
     }
     await waitVisibility(true)
+    const layout = overlayPage.getByTestId("design-workspace")
+    const chat = overlayPage.getByRole("button", { name: "AI 对话" })
+    assert.equal(await layout.getAttribute("data-layout"), "canvas")
+    assert.equal(await layout.getByRole("separator").count(), 0)
+    const banner = overlayPage.getByRole("status").filter({ hasText: "已打开空白画布" })
+    const bannerBounds = await banner.boundingBox()
+    const hostBounds = await overlayPage.getByTestId("design-canvas-host").boundingBox()
+    assert.ok(bannerBounds && hostBounds && bannerBounds.y + bannerBounds.height <= hostBounds.y)
+    const nativeBounds = await app!.evaluate(({ BrowserWindow, WebContentsView }, id) => {
+      const contents = globalThis.canvasFixture.host.webContents
+      return BrowserWindow.fromId(id)!
+        .contentView.children.find(
+          (view) => view instanceof WebContentsView && view.webContents === contents
+        )
+        ?.getBounds()
+    }, overlayWindowId)
+    assert.ok(nativeBounds && nativeBounds.y >= Math.round(bannerBounds.y + bannerBounds.height))
+    assert.equal(nativeBounds.y, Math.round(hostBounds.y))
+    assert.equal((await state()).revision, 0)
+    await app!.evaluate(async () => {
+      const contents = globalThis.canvasFixture.host.webContents!
+      const { x, y } = await contents.executeJavaScript(`(() => {
+        document.querySelector('[data-tool="RECTANGLE"]').click()
+        const rect = document.querySelector(".design-canvas").getBoundingClientRect()
+        return { x: Math.round(rect.left + rect.width / 3), y: Math.round(rect.top + rect.height / 3) }
+      })()`)
+      contents.focus()
+      contents.sendInputEvent({ type: "mouseMove", x, y })
+      contents.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 })
+      for (let offset = 10; offset <= 80; offset += 10) {
+        contents.sendInputEvent({
+          type: "mouseMove",
+          x: x + offset,
+          y: y + offset / 2,
+          button: "left",
+          modifiers: ["leftbuttondown"]
+        })
+      }
+      contents.sendInputEvent({
+        type: "mouseUp",
+        x: x + 80,
+        y: y + 40,
+        button: "left",
+        clickCount: 1
+      })
+    })
+    const drawn = await waitForRevision(1)
+    assert.ok(
+      drawn.canUndo && drawn.nodes.some((node) => node.type === "RECTANGLE" && node.width > 1)
+    )
+    for (const mode of ["split", "canvas"]) {
+      await chat.click()
+      await overlayPage.locator(`[data-layout="${mode}"]`).waitFor()
+      await overlayPage.evaluate(
+        () =>
+          new Promise<void>((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => done()))
+          )
+      )
+      await waitVisibility(true)
+      assert.equal((await state()).revision, 1)
+    }
     const hideRequests = await overlayPage.evaluate(() => window.canvasOverlay.hideRequests)
     await model.click()
     await popover.waitFor()
@@ -716,6 +1050,18 @@ try {
     overlayPage.off("console", reportConsoleError)
     await app!.evaluate(({ BrowserWindow }, id) => BrowserWindow.fromId(id)?.destroy(), overlayWindowId)
   }
+
+  const blank = await invoke<{ id: string }>(CANVAS_API.create, { requestId: "image-fixture" })
+  const another = await invoke<CanvasAvailabilityStatus>(CANVAS_API.attach, { ...attaching, sessionId: blank.id })
+  assert.equal(another.status, "ready")
+  assert.equal((await state()).revision, 0)
+  const reopened = await invoke<CanvasAvailabilityStatus>(CANVAS_API.attach, { ...attaching, sessionId: drawing.id })
+  assert.equal(reopened.status, "ready")
+  assert.ok((await waitForRevision(1)).nodes.some(node => node.type === "RECTANGLE"))
+  await invoke(CANVAS_API.history, { sessionId: drawing.id, attachmentId: reopened.attachmentId,
+    action: "undo", commandId: "undo-manual-draw", baseRevision: 1 })
+  assert.ok(!(await waitForRevision(2)).nodes.some(node => node.type === "RECTANGLE"))
+  console.log("PASS grouped manual drawing, native view stability, switch, reopen and undo")
 
   const editable = await invoke<{ attachmentId: string }>(CANVAS_API.attach, { ...attaching, sessionId: blank.id })
   const imageLease = { sessionId: blank.id, attachmentId: editable.attachmentId }
@@ -813,7 +1159,7 @@ try {
         parentId: afterGradient.pageId,
         properties: { fontFamily: family, text: "测试 Font", name: family }
       }]
-    }] as const
+    }] satisfies [CanvasAttachment, CanvasBatchRequest]
   )
   const fontNotice = (): Promise<unknown> => layerTree('document.querySelector(".editor-font-notice")?.textContent ?? ""')
   async function waitForFontNotice(family: string): Promise<string> {

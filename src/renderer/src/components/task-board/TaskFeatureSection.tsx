@@ -1,20 +1,18 @@
-import { useMemo, useState } from "react"
-import { ArrowUpRight, CheckCircle2, ChevronDown, ChevronUp, SendHorizontal } from "lucide-react"
+import { useState } from "react"
+import { ArrowUpRight, CheckCircle2, Circle, CircleCheck, Plus } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { useAppStore } from "@/lib/store"
 import { cn } from "@/lib/utils"
-import type { BotClient } from "../../../../shared/bots/contracts"
 import type {
-  BotBoardWorkItem,
   BotWorkBoardStatus,
   BotWorkFeatureAttention,
   BotWorkFeatureSnapshot
 } from "../../../../shared/bots/work"
 import { MANAGED_RUN_STATUS_LABELS } from "../../../../shared/harness-board-types"
-import { FEATURE_SESSION_PHASE_LABELS, mergeFeatureSnapshot } from "./board-actions"
-import { useBoardRead } from "./use-task-board"
+import { FEATURE_SESSION_PHASE_LABELS, NEW_FEATURE_SESSION_TARGET } from "./board-actions"
+import { formatBoardTime } from "./board-format"
 
 const featureLabels = { todo: "未开始", in_progress: "进行中", done: "已完成", error: "异常", archived: "已归档" }
 const redundantStageStatusByBoard: Partial<Record<BotWorkBoardStatus, ReadonlySet<string>>> = {
@@ -22,7 +20,6 @@ const redundantStageStatusByBoard: Partial<Record<BotWorkBoardStatus, ReadonlySe
   in_progress: new Set(["进行中"]),
   done: new Set(["已完成"])
 }
-export const FEATURE_SESSIONS_VISIBLE_LIMIT = 3
 
 export async function decideFeatureHumanGate(
   notificationId: string,
@@ -66,51 +63,42 @@ export function openBoardFeature(projectId: string, slug: string, threadId?: str
   useAppStore.setState({ botFeatureDestination: { projectId, slug, threadId } })
 }
 
+export function FeatureStatusLine({ snapshot, boardStatus }: {
+  snapshot: BotWorkFeatureSnapshot
+  boardStatus: BotWorkBoardStatus
+}) {
+  const managed = snapshot.managedRun?.status
+  const status = snapshot.featureStatus && featureLabels[snapshot.featureStatus]
+  const labels = new Set([snapshot.stageName, snapshot.stageStatus, status])
+  for (const label of redundantStageStatusByBoard[boardStatus] ?? []) labels.delete(label)
+  if (managed && !(managed === "failed" && snapshot.attentions.some(item => item.kind === "failed")))
+    labels.add(managed === "cancelled" ? "托管已停止" : MANAGED_RUN_STATUS_LABELS[managed])
+  const line = [...labels].filter(Boolean).join(" · ")
+  return line ? <p className="text-xs text-muted-foreground">{line}</p> : null
+}
+
 export function TaskFeatureSection({
-  client,
-  work,
+  snapshot,
+  error,
+  refresh,
   onChanged,
-  featureDetail,
-  featureDetailError,
-  onRefreshFeatureDetail,
   selectedTargetThreadId,
   onSelectTargetThread,
   handledAttentionKinds,
   handledNotificationIds
 }: {
-  client: BotClient
-  work: BotBoardWorkItem
-  onChanged?(): void
-  featureDetail?: BotWorkFeatureSnapshot | null
-  featureDetailError?: string
-  onRefreshFeatureDetail?(): void
+  snapshot: BotWorkFeatureSnapshot
+  error?: string
+  refresh(): void
+  onChanged(): void
   selectedTargetThreadId?: string
   onSelectTargetThread?(threadId: string): void
-  handledAttentionKinds?: ReadonlySet<BotWorkFeatureAttention["kind"]>
-  handledNotificationIds?: ReadonlySet<string>
+  handledAttentionKinds: ReadonlySet<BotWorkFeatureAttention["kind"]>
+  handledNotificationIds: ReadonlySet<string>
 }) {
-  const controlled = onRefreshFeatureDetail !== undefined
-  const read = useMemo(
-    () => (!controlled && client.board ? () => client.board!.getFeatureDetail(work.id) : null),
-    [controlled, client, work.id]
-  )
-  const localRead = useBoardRead(client, read, "无法读取特性详情。")
-  const value = controlled ? featureDetail : localRead.value
-  const error = controlled ? featureDetailError : localRead.error
-  const refresh = controlled ? onRefreshFeatureDetail : localRead.refresh
-
   const [deciding, setDeciding] = useState<{ notificationId: string; action: "approve" | "reject" } | null>(null)
   const [gateError, setGateError] = useState("")
-  const [sessionsExpanded, setSessionsExpanded] = useState(false)
-  const { projectId, featureSlug } = work
-  if (!projectId || !featureSlug) return null
-  const snapshot = mergeFeatureSnapshot(work, value) ?? {
-    projectId,
-    slug: featureSlug,
-    attentions: [],
-    updatedAt: 0
-  }
-  const open = (threadId?: string) => openBoardFeature(projectId, featureSlug, threadId)
+  const open = (threadId?: string) => openBoardFeature(snapshot.projectId, snapshot.slug, threadId)
   const decideGate = async (notificationId: string, action: "approve" | "reject") => {
     if (deciding) return
     setDeciding({ notificationId, action })
@@ -118,7 +106,7 @@ export function TaskFeatureSection({
     try {
       await decideFeatureHumanGate(notificationId, action)
       refresh()
-      onChanged?.()
+      onChanged()
     } catch (cause) {
       setGateError(botErrorMessage(cause, "门禁操作未完成，请重试。"))
     } finally {
@@ -127,39 +115,17 @@ export function TaskFeatureSection({
   }
 
   const visibleAttentions = snapshot.attentions.filter(attention => {
-    if (handledAttentionKinds?.has(attention.kind)) return false
-    if (attention.notificationId && handledNotificationIds?.has(attention.notificationId)) return false
+    if (handledAttentionKinds.has(attention.kind)) return false
+    if (attention.notificationId && handledNotificationIds.has(attention.notificationId)) return false
     return true
   })
   const sessions = snapshot.sessions ?? []
-  const hiddenSessionCount = Math.max(0, sessions.length - FEATURE_SESSIONS_VISIBLE_LIMIT)
-  const visibleSessions = sessionsExpanded ? sessions : sessions.slice(0, FEATURE_SESSIONS_VISIBLE_LIMIT)
   const managedRunning = snapshot.managedRun?.status === "running"
   const managedThreadId = snapshot.managedRun?.currentThreadId
+  const newSelected = selectedTargetThreadId === NEW_FEATURE_SESSION_TARGET
 
   return (
-    <section aria-label="关联特性" className="space-y-3 border-t border-border pt-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <h3 className="flex-1 text-sm font-semibold">关联特性</h3>
-        <Button variant="outline" size="sm" onClick={() => open()}>
-          <ArrowUpRight className="size-4" />
-          在项目模式中打开
-        </Button>
-      </div>
-      <p className="break-words text-sm">
-        {snapshot.title && <span className="mr-2 font-medium">{snapshot.title}</span>}
-        <span className="text-muted-foreground">{featureSlug}</span>
-      </p>
-      {snapshot.stageName && (
-        <p className="text-sm">
-          当前阶段　{snapshot.stageName}
-          {snapshot.stageStatus ? ` · ${snapshot.stageStatus}` : ""}
-        </p>
-      )}
-      {snapshot.featureStatus && <p className="text-sm">特性进度　{featureLabels[snapshot.featureStatus]}</p>}
-      {snapshot.managedRun && (
-        <p className="text-sm">托管状态　{MANAGED_RUN_STATUS_LABELS[snapshot.managedRun.status]}</p>
-      )}
+    <section aria-label="项目会话" className="space-y-2">
       {visibleAttentions.map(({ kind, label, detail, threadId, notificationId }, index) => {
         const canDecideGate = kind === "human_gate" && Boolean(notificationId)
         const busyThisGate = Boolean(notificationId && deciding?.notificationId === notificationId)
@@ -211,89 +177,81 @@ export function TaskFeatureSection({
         )
       })}
       {gateError && <p role="alert" className="text-xs text-destructive">{gateError}</p>}
-      {!!sessions.length && (
-        <div className="space-y-1">
-          <ul className="space-y-0.5" aria-label="项目会话">
-            {visibleSessions.map(session => {
-              const isSelectedTarget = selectedTargetThreadId === session.threadId
-              const unavailable = session.phase === "unavailable"
-              const lockSwitch = managedRunning && session.threadId !== managedThreadId
-              return (
-                <li
-                  key={session.threadId}
-                  className={cn(
-                    "group flex items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-muted/60",
-                    isSelectedTarget && "bg-primary/5"
-                  )}
-                >
-                  <button
-                    type="button"
-                    disabled={unavailable}
-                    onClick={() => open(session.threadId)}
-                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-xs disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <span className="min-w-0 truncate font-medium text-foreground">{session.title}</span>
-                    {session.stageName && (
-                      <span className="max-w-28 shrink-0 truncate text-[11px] text-muted-foreground">
-                        · {session.stageName}
-                      </span>
-                    )}
-                    <span className="shrink-0 text-[11px] text-muted-foreground">
-                      · {FEATURE_SESSION_PHASE_LABELS[session.phase]}
-                    </span>
-                  </button>
-                  {onSelectTargetThread && (
-                    <button
-                      type="button"
-                      disabled={unavailable || lockSwitch}
-                      data-selected-target={isSelectedTarget ? "true" : undefined}
-                      aria-label={`发消息到此会话：${session.title}`}
-                      title={
-                        lockSwitch
-                          ? "托管运行中不可切换会话"
-                          : isSelectedTarget
-                            ? "当前发送目标"
-                            : "发消息到此会话"
-                      }
-                      onClick={() => onSelectTargetThread(session.threadId)}
-                      className={cn(
-                        "inline-flex size-6 shrink-0 items-center justify-center rounded-md transition-opacity disabled:cursor-not-allowed disabled:opacity-35",
-                        isSelectedTarget
-                          ? "bg-primary/12 text-primary opacity-100"
-                          : "text-muted-foreground opacity-0 hover:bg-background hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
-                      )}
-                    >
-                      <SendHorizontal className="size-3.5" aria-hidden="true" />
-                    </button>
-                  )}
-                </li>
-              )
-            })}
-          </ul>
-          {hiddenSessionCount > 0 && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-6 gap-1 px-2 text-xs text-muted-foreground"
-              aria-expanded={sessionsExpanded}
-              onClick={() => setSessionsExpanded(value => !value)}
-            >
-              {sessionsExpanded ? (
-                <>
-                  <ChevronUp className="size-3.5" aria-hidden="true" />
-                  收起
-                </>
-              ) : (
-                <>
-                  <ChevronDown className="size-3.5" aria-hidden="true" />
-                  展开其余 {hiddenSessionCount} 条会话
-                </>
-              )}
-            </Button>
-          )}
-        </div>
+      <div className="flex items-center gap-1.5 text-xs font-medium">
+        项目会话
+        {!!sessions.length && (
+          <span className="rounded-full bg-muted px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">
+            {sessions.length}
+          </span>
+        )}
+        {onSelectTargetThread && !managedRunning && sessions.length > 0 && (
+          <Button
+            type="button"
+            variant={newSelected ? "secondary" : "ghost"}
+            size="sm"
+            className="ml-auto h-7 gap-1 rounded-lg px-2 text-xs"
+            aria-pressed={newSelected}
+            title="选择新建当前阶段会话"
+            onClick={() => onSelectTargetThread(NEW_FEATURE_SESSION_TARGET)}
+          >
+            {newSelected ? <CircleCheck className="size-3.5" /> : <Plus className="size-3.5" />}
+            新建会话
+          </Button>
+        )}
+      </div>
+      {!sessions.length && !error && (
+        <p className="py-4 text-center text-xs text-muted-foreground">
+          {snapshot.sessions ? "暂无项目会话" : "正在读取项目会话…"}
+        </p>
       )}
+      <ul className="space-y-1">
+        {sessions.map(session => {
+          const selected = selectedTargetThreadId === session.threadId
+          const unavailable = session.phase === "unavailable"
+          const locked = managedRunning && session.threadId !== managedThreadId
+          const title = session.title.replace(/^auto[\w-]+[·・]\s*/i, "") || session.title
+          const lastManaged = !managedRunning && managedThreadId === session.threadId
+          return (
+            <li key={session.threadId} className={cn(
+              "flex items-center gap-1 rounded-lg pr-1.5 transition-colors",
+              selected ? "bg-muted" : "hover:bg-muted/60"
+            )}>
+              <button
+                type="button"
+                aria-pressed={selected}
+                disabled={!onSelectTargetThread || unavailable || managedRunning}
+                title={locked ? "托管运行中不可切换会话" : session.title}
+                onClick={() => onSelectTargetThread?.(session.threadId)}
+                className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left disabled:cursor-default"
+              >
+                {selected
+                  ? <CircleCheck className="size-4 shrink-0" aria-hidden="true" />
+                  : <Circle className="size-4 shrink-0 text-muted-foreground/50" aria-hidden="true" />}
+                <span className="min-w-0">
+                  <span className={cn("block truncate text-sm font-medium", unavailable && "text-muted-foreground")}>{title}</span>
+                  <span className="mt-0.5 block truncate text-xs text-muted-foreground">
+                    {FEATURE_SESSION_PHASE_LABELS[session.phase]}
+                    {lastManaged && " · 上次托管"}
+                    {session.updatedAt != null && ` · ${formatBoardTime(session.updatedAt).slice(5, 16)}`}
+                  </span>
+                </span>
+              </button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="size-7 shrink-0 rounded-lg text-muted-foreground"
+                disabled={unavailable}
+                aria-label={`打开项目会话：${title}`}
+                title="打开项目会话"
+                onClick={() => open(session.threadId)}
+              >
+                <ArrowUpRight className="size-4" aria-hidden="true" />
+              </Button>
+            </li>
+          )
+        })}
+      </ul>
       {error && (
         <p role="alert" className="text-sm text-destructive">
           {error} <Button variant="ghost" size="sm" onClick={refresh}>重试</Button>

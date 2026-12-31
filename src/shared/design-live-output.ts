@@ -31,10 +31,12 @@ export interface DesignLiveOutput {
   responseReceivedAt?: number
   outputAt?: number
   toolName?: string
+  activityLabel?: string
   canvasToolProgress?: { stage: "generating"; argumentChars: number } | ({ stage: "running" } & CanvasToolCounts)
 }
 export interface DesignModelActivity {
   scope: string
+  label?: string
   toolCallChunks?: unknown
   canvasToolCallChunks?: readonly CanvasToolCallProgress[]
   reasoning?: string
@@ -261,6 +263,7 @@ export class DesignLiveOutputTracker {
     }
   }
   activity(activity: DesignModelActivity): void {
+    if (activity.label) this.state.activityLabel = activity.label
     this.state.responseReceivedAt ??= this.now()
     if (activity.completed) {
       if (activity.reasoning !== undefined) this.appendReasoning(activity.reasoning, "snapshot", true, activity.scope, true)

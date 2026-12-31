@@ -37,6 +37,7 @@ export class BotBrowserWindow extends BaseWindow {
   private readonly page: WebContentsView
   private generation?: number
   private instruction?: string
+  private pendingDialog?: () => void
 
   constructor(options: WebContentsViewConstructorOptions = {}) {
     super({
@@ -89,6 +90,39 @@ export class BotBrowserWindow extends BaseWindow {
       if (this.toolbar && !this.toolbar.webContents.isDestroyed()) this.toolbar.webContents.close()
       if (!this.webContents.isDestroyed()) this.webContents.close()
     })
+    this.routePageDialogs()
+  }
+
+  private routePageDialogs(): void {
+    // Electron 39 also opens a native sheet for a hidden WebContentsView. Its
+    // disableDialogs option would answer confirm/prompt before CDP could decide.
+    // Gate only this page's built-in handler, never the application-wide dialog API.
+    const events: NodeJS.EventEmitter = this.webContents
+    const listeners = events.listeners("-run-dialog")
+    if (listeners.length !== 1) {
+      this.destroy()
+      throw new Error("当前浏览器版本不支持后台弹窗处理")
+    }
+    const native = listeners[0] as (...args: unknown[]) => void
+    const clear = () => { this.pendingDialog = undefined }
+    events.removeListener("-run-dialog", native)
+    events.on("-run-dialog", (...args) => {
+      this.pendingDialog = () => native.apply(this.webContents, args)
+      if (this.isVisible()) this.presentPendingDialog()
+    })
+    // CDP can settle a decision without Electron's native cancellation event.
+    this.webContents.debugger.on("message", (_event, method) => {
+      if (method === "Page.javascriptDialogClosed") clear()
+    })
+    events.on("-cancel-dialogs", clear)
+    events.once("destroyed", clear)
+  }
+
+  presentPendingDialog(): void {
+    if (!this.toolbar || !this.pendingDialog) return
+    const show = this.pendingDialog
+    this.pendingDialog = undefined
+    show()
   }
 
   private layout(): void {

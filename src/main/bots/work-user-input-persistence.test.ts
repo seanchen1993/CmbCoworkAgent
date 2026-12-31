@@ -227,7 +227,7 @@ describe("M4 persisted work user input", () => {
     const { remote } = remoteQuestions()
     const card = () => remote.resolveCardAnswers({ requestId: f.request.requestId,
       principalId: "owner", conversationKey: "room", feedback: [] })
-    const expired = "应用已重启，该卡片已失效，请在桌面任务看板中继续处理。"
+    const expired = "原提问已失效，请在桌面任务看板中查看当前问题。"
     expect(await card()).toBe(expired)
     const enqueueProactiveReplies = vi.fn(async () => [])
     const acknowledgeReceipt = vi.fn(async () => {})

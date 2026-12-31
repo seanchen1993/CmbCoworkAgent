@@ -12,7 +12,7 @@ const validation = vi.hoisted(() => ({ check: vi.fn(async () => null as string |
 vi.mock("../agent/standard-thread-turn", async () => {
   const { requestedBotSkill } = await import("./named-skill")
   return { validateExplicitSkillReference: validation.check, resolveNamedBotSkill: async (input: { name?: string; request: string }) => {
-    const name = requestedBotSkill(input.request, ["fixture"], input.name)
+    const name = requestedBotSkill(input.request, input.name)
     if (name !== "fixture") throw new Error("技能不可用")
     return { name, path: "/skills/fixture/SKILL.md" }
   } }
@@ -405,10 +405,10 @@ describe("work Runtime tools", () => {
     expect(f.store.listWorks(f.bot.id).items).toHaveLength(1)
   })
   it.each(["create", "continue", "schedule"] as const)("binds a typed skill to the admitted %s without changing the user's picker history", async destination => {
-    const f = fixture(undefined, "用 fixture 技能生成文档")
+    const f = fixture(undefined, "请借助 fixture 完成，结束后只解释变化。")
     await tick()
     const existing = destination === "continue" ? f.store.createWork({ botId: f.bot.id, operationId: "prev", title: "文档", goal: "原文" }) : undefined
-    const args = { title: "文档", ...(existing ? { workId: existing.work.id } : {}),
+    const args = { skillName: "fixture", title: "文档", ...(existing ? { workId: existing.work.id } : {}),
       ...(destination === "schedule" ? { delivery: { requiredFiles: ["日报.md"], confirmBeforeSending: true },
         schedule: { frequency: "once", runAt: "2099-01-01T08:00:00Z", message: "编写日报" } } : {}) }
     const tool = createBotWorkTools(f.source, () => f.host, new AbortController().signal).find(t => t.name === "bot_skill_dispatch")!
@@ -444,6 +444,29 @@ describe("work Runtime tools", () => {
       expect(f.store.listWorks(f.bot.id).items).toHaveLength(0)
     }
   })
+  it("keeps prior images out of normal source paging and does not expose a file selector across tasks", async () => {
+    const f = fixture()
+    await tick()
+    const created = await f.host.createWork({ botId: f.bot.id, operationId: "images", title: "Draft", goal: "Original" })
+    await tick()
+    const requestImages = vi.fn(() => 1)
+    const reader = (select?: () => number) => createBotWorkTools(created.task, () => f.host,
+      new AbortController().signal, undefined, false, undefined, undefined, select).find(t => t.name === "bot_work_input")!
+    const call = async (args: Record<string, unknown>, select?: () => number) => {
+      const tool = reader(select)
+      const result = await tool.invoke({ type: "tool_call", name: tool.name, id: "input", args }) as { content: string }
+      return JSON.parse(result.content)
+    }
+    expect((await call({ previousImages: true })).receipt.available).toBe(false)
+    expect((await call({ previousImages: true, assignmentId: "other" }, requestImages)).ok).toBe(false)
+    await call({}, requestImages)
+    expect(requestImages).not.toHaveBeenCalled()
+    expect((await call({ previousImages: true }, requestImages)).receipt).toEqual({
+      available: true, count: 1, source: "previous_work_input"
+    })
+    expect(requestImages).toHaveBeenCalledTimes(1)
+  })
+
   it("offers original inputs only to their independent assignment under its live lease", async () => {
     const f = fixture()
     await tick()

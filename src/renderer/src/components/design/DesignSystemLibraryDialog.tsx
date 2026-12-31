@@ -33,7 +33,7 @@ const fieldClass =
   "w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
 const sourceLabel = (system: DesignSystemInfo) =>
   system.ownership === "market"
-    ? `设计市场 · ${system.marketOwnerName || "作者"}`
+    ? `设计资源 · ${system.marketOwnerName || "作者"}`
     : system.source === "web"
       ? "网页提取"
       : system.source === "file"
@@ -54,7 +54,8 @@ export function DesignSystemLibraryDialog({
   onChanged,
   onSelect,
   onClose,
-  onBrowseMarket
+  onBrowseMarket,
+  onManage
 }: {
   systems: DesignSystemInfo[]
   mode: DesignSystemLibraryMode
@@ -64,6 +65,7 @@ export function DesignSystemLibraryDialog({
   onSelect: (system: DesignSystemInfo | null) => void
   onClose: () => void
   onBrowseMarket?: () => void
+  onManage?: () => void
 }) {
   const initial = systems.find((item) => item.id === initialId)
   const [group, setGroup] = useState<"builtin" | "market" | "user">(
@@ -583,7 +585,7 @@ export function DesignSystemLibraryDialog({
                   <div className="flex flex-wrap gap-2">
                     {onBrowseMarket && (
                       <Button variant="outline" size="sm" onClick={onBrowseMarket}>
-                        浏览设计市场
+                        浏览设计资源
                       </Button>
                     )}
                     <Button variant="outline" size="sm" onClick={() => showPanel("upload")}>
@@ -635,7 +637,7 @@ export function DesignSystemLibraryDialog({
                             {item.ownership === "user"
                               ? `我的 · v${item.version || 1}`
                               : item.ownership === "market"
-                                ? `来自设计市场 · v${item.marketVersion || "1.0.0"}`
+                                ? `来自设计资源 · v${item.marketVersion || "1.0.0"}`
                                 : "系统内置"}
                           </span>
                         </button>
@@ -643,7 +645,7 @@ export function DesignSystemLibraryDialog({
                     ) : (
                       <p className="py-8 text-sm text-muted-foreground">
                         {group === "market"
-                          ? "暂无已下载的设计市场规范，可点击右上角“浏览设计市场”下载。"
+                          ? "暂无已下载的设计资源规范，可点击右上角“浏览设计资源”下载。"
                           : "上传文件或从网页提取，创建你的第一份设计规范。"}
                       </p>
                     )}
@@ -663,7 +665,7 @@ export function DesignSystemLibraryDialog({
                           {currentSystem.ownership === "user"
                             ? `我的 · v${currentSystem.version}`
                             : currentSystem.ownership === "market"
-                              ? `设计市场 · v${currentSystem.marketVersion || "1.0.0"} · 只读`
+                              ? `设计资源 · v${currentSystem.marketVersion || "1.0.0"} · 只读`
                               : "系统内置 · 只读"}
                         </span>
                         {!inspect && currentMarketVersions.length > 1 && (
@@ -1004,6 +1006,20 @@ export function DesignSystemLibraryDialog({
         </div>
 
         <DialogFooter className="shrink-0 flex-wrap gap-2 border-t border-border px-6 py-4">
+          {panel === "library" && mode === "inspect" && (
+            <>
+              {onManage && (
+                <Button variant="outline" onClick={onManage}>
+                  管理设计系统
+                </Button>
+              )}
+              {onBrowseMarket && (
+                <Button variant="outline" onClick={onBrowseMarket}>
+                  浏览设计资源
+                </Button>
+              )}
+            </>
+          )}
           {panel === "library" && mode === "select" && (
             <Button
               variant="ghost"

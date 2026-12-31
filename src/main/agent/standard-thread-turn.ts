@@ -1,4 +1,5 @@
 import { templateSkills, templateSkillFilter } from "../bots/template-scope"
+import { botContextBudgetForRun } from "../bots/context-budget"
 import type { TraceConversation } from "./trace/types"
 import { getProjectThreadSearchRoute } from "../../shared/thread-search-scope"
 import { getDefaultModelConfig, getModelConfigByRef, toModelRef } from "../models/registry"
@@ -26,8 +27,7 @@ import {
   getDisabledSkillDirs,
   getEnabledPluginSkillSourceMetadata,
   getEnabledSkillsSources,
-  getGlobalRoutingMode,
-  getStoredBotContextBudget
+  getGlobalRoutingMode
 } from "../storage"
 import {
   isSkillVisibleForProjectMode,
@@ -429,10 +429,9 @@ export async function validateExplicitSkillReference(
 /** Resolve names within the current Bot catalog; only the host supplies the installation path. */
 export async function resolveNamedBotSkill(input: { name: string } | { name?: string; request: string; original?: string },
   allowedSkillNames?: readonly string[]) {
+  const name = "request" in input ? requestedBotSkill(input.request, input.name) : input.name
+  if ("request" in input && input.original !== undefined) requestedBotSkill(input.original, name)
   const registry = await buildSkillLifecycleRegistryForHooks({ projectMode: false }, allowedSkillNames)
-  const names = "request" in input ? registry?.names() ?? [] : []
-  const name = "request" in input ? requestedBotSkill(input.request, names, input.name) : input.name
-  if ("request" in input && input.original !== undefined) requestedBotSkill(input.original, names, name)
   const matches = registry?.exactNameMatches(name).filter(skill => !isDisabledSkillMatch(skill)) ?? []
   if (matches.length !== 1) throw new Error(matches.length
     ? `存在多个同名技能「${name}」，请先确认唯一的安装项。`
@@ -977,6 +976,7 @@ export interface RemoteTurnPolicy {
 
 export interface StandardThreadRuntimeFactoryInput {
   source: StandardTurnSource
+  botRunWorkId?: string
   runLease: { owner: LocalThreadRunOwner; runId: string }
   baseOptions:
     | Omit<CreateAgentRuntimeOptions, "modelId">
@@ -1048,7 +1048,7 @@ export function prepareStandardThreadRuntimeFactory(
   input: StandardThreadRuntimeFactoryInput
 ): PreparedThreadRuntimeFactory {
   // Snapshot once per run so a file edit cannot change the budget during model failover.
-  const botContextBudget = input.source === "bot" ? getStoredBotContextBudget() : undefined
+  const botContextBudget = input.source === "bot" ? botContextBudgetForRun(input.botRunWorkId) : undefined
   const optionsForModel = (modelId?: string): CreateAgentRuntimeOptions => {
     const callerOptions =
       typeof input.baseOptions === "function" ? input.baseOptions() : input.baseOptions
@@ -1061,6 +1061,7 @@ export function prepareStandardThreadRuntimeFactory(
         input.remotePolicy
       ),
       ...(botContextBudget !== undefined ? { contextBudgetTokens: botContextBudget } : {}),
+      botTaskRunId: input.source === "bot" ? input.runLease.runId : undefined,
       designAccess: input.source === "desktop" ? input.designAccess : undefined,
       // Only the foreground desktop caller or the Bot Host can grant media access.
       chatImageMessageScope: (input.source === "desktop" && isDesktopChatImageScope(callerOptions.chatImageMessageScope)) ||

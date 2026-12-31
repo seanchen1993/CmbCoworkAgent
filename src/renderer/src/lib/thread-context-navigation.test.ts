@@ -13,6 +13,27 @@ describe("thread context navigation isolation", () => {
     "utf8"
   )
 
+  it("clears an interrupted stream's compaction but keeps an independent /compact running", () => {
+    const start = source.indexOf("const clearRunningContextCompactionForStoppedStream =")
+    const end = source.indexOf("const publishThreadLoadingStates =", start)
+    const code = ts.transpileModule(source.slice(start, end), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 }
+    }).outputText
+    const states = {
+      manual: { contextCompaction: { phase: "started", manualThreadId: "manual" } },
+      automatic: { contextCompaction: { phase: "started" } }
+    }
+    const stop = runInNewContext(code + "\nclearRunningContextCompactionForStoppedStream", {
+      useCallback: (fn: unknown) => fn,
+      threadStatesRef: { current: states },
+      updateThreadState: (id: keyof typeof states, patch: () => object) => Object.assign(states[id], patch())
+    })
+    stop("manual")
+    stop("automatic")
+    expect(states.manual.contextCompaction).toMatchObject({ phase: "started" })
+    expect(states.automatic.contextCompaction).toBeNull()
+  })
+
   it("does not navigate when live or restored background approvals arrive", () => {
     expect(source).not.toContain("Auto-switching to thread")
     expect(source).not.toMatch(
@@ -29,7 +50,7 @@ describe("thread context navigation isolation", () => {
       "utf8"
     )
     const subscription = source.match(
-      /return window\.api\.bots\?\.subscribe\(\(\{ hostId, reminder \}\) => \{([\s\S]*?)\n    \}\)/
+      /return window\.api\.bots\?\.subscribe\(\(\{ hostId, reminder \}\) => \{([\s\S]*?)\n {4}\}\)/
     )?.[1]
     expect(conversation).not.toMatch(/subscribe\([^]*?\breminder\b/)
     expect(subscription).toContain("hostId !== LOCAL_BOT_HOST_ID || !reminder")

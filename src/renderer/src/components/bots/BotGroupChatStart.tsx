@@ -1,27 +1,9 @@
 import { useId, useState } from "react"
 import { ChevronDown } from "lucide-react"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
-import { usesBotMainThread, type BotGroupContextSelection } from "../../../../shared/bots/im-channel"
+import { usesBotMainThread } from "../../../../shared/bots/im-channel"
+import type { GroupStartDraft } from "./use-group-start-selection"
 import { BotGroupImportWorkPicker } from "./BotGroupImportWorkPicker"
-
-export type GroupStartDraft = {
-  start: "blank" | "import" | "current"
-  includeHistory: boolean
-  includeWorkspaceFiles: boolean
-  /** Undefined uses the recent private runs. An explicit empty list means no tasks. */
-  workIds?: string[]
-}
-
-export function groupStartDraft(selection?: BotGroupContextSelection): GroupStartDraft {
-  if (!selection) return { start: "blank", includeHistory: true, includeWorkspaceFiles: true }
-  const includeHistory = selection.mode === "copy_private_history"
-  const workIds = "workIds" in selection ? selection.workIds : []
-  const includeWorkspaceFiles = "includeWorkspaceFiles" in selection && !!selection.includeWorkspaceFiles
-  return {
-    start: selection.mode === "connect_current" ? "current" : includeHistory || selection.mode === "copy_tasks" || includeWorkspaceFiles ? "import" : "blank",
-    includeHistory, workIds, includeWorkspaceFiles
-  }
-}
 
 export function BotGroupChatStart({ bot, works, draft, workIds, summary, noRecentRuns, recentFailed, onRetry, onChange, disabled, legacyTaskRetry }: {
   bot: BotDefinition
@@ -54,8 +36,8 @@ export function BotGroupChatStart({ bot, works, draft, workIds, summary, noRecen
               <span>
                 <strong id={id + start}>{start === "blank" ? "从空白开始" : "从私聊带入内容"}</strong>
                 <span id={id + start + "-note"} aria-live={start === "import" ? "polite" : undefined}>{start === "blank"
-                  ? "私聊里的聊天记录、任务和文件都不带入招乎群聊"
-                  : importing && summary ? summary : "将私聊内容复制到群里，之后两边各自聊天。"}</span>
+                  ? "不带入私聊记录、任务和文件。"
+                  : importing && summary ? summary : "复制选中的内容，之后群聊和私聊互相独立。"}</span>
               </span>
             </label>
             {start === "import" && importing && <button type="button" className="bot-im-settings-toggle"
@@ -79,7 +61,7 @@ export function BotGroupChatStart({ bot, works, draft, workIds, summary, noRecen
                 <strong id={id + "-history"}>私聊记录</strong>
                 <span id={id + "-history-note"}>{shared ? "请先解除当前对话的群接入。" : wasShared
                   ? "只带入恢复私聊后的聊天记录。"
-                  : "群里的 Bot 可以参考生成指令前的全部私聊记录。"}</span>
+                  : "群里的 Bot 可以参考接入前的全部私聊记录。"}</span>
               </span>
             </label>
             <label className="bot-im-workspace-option">
@@ -108,8 +90,11 @@ export function BotGroupChatStart({ bot, works, draft, workIds, summary, noRecen
             <span>
               <strong id={id + "-current"}>将群接到当前 Bot 对话</strong>
               <span id={id + "-current-note"}>{shared ? `当前对话已接到「${bot.threadContext?.groupLabel || "招乎群"}」，解除后可换群。` :
-                "在群里 @Bot 就能接着聊。App 里的讨论默认不逐条发群，Bot 回答群成员时仍可能参考这段对话。"}
+                "群里 @Bot 可接着聊，回复可能参考私聊记录。App 讨论默认不逐条发群。"}
               </span>
+              {draft.start === "current" && wasShared && !shared && (
+                <span>这段对话曾接入其他群。Bot 在新群回答时可以参考之前的私聊和群聊记录。</span>
+              )}
               {draft.start === "current" && <span>接入成功后，原招乎私聊连接会解除。</span>}
             </span>
           </label>

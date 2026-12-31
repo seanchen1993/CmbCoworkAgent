@@ -45,7 +45,8 @@ export function projectSidebarRows(
   pinOrder: readonly string[],
   hiddenBotIds: readonly string[],
   showHidden: boolean,
-  query: string
+  query: string,
+  pinnedProjectIds: readonly string[] = []
 ) {
   const search = query.trim().toLocaleLowerCase()
   const hidden = new Set(hiddenBotIds)
@@ -59,7 +60,9 @@ export function projectSidebarRows(
     return [{ project, bot }]
   })
   const order = (bot: BotDefinition) => rank.get(`bot:${bot.id}`) ?? pinOrder.length
-  return rows.sort((a, b) => order(a.bot) - order(b.bot))
+  const pins = new Map(pinnedProjectIds.map((id, index) => [id, index]))
+  const position = (id: string) => pins.get(id) ?? pinnedProjectIds.length
+  return rows.sort((a, b) => position(a.project.projectId) - position(b.project.projectId) || order(a.bot) - order(b.bot))
 }
 
 /** Binding identity, never the title, owns pins, read state and retained history. */

@@ -13,6 +13,7 @@ import { useResourcePreviewRequest } from "@/lib/use-resource-preview-request"
 import type { OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
 import { isHarnessPluginRunArtifactGrantFresh } from "@/lib/harness-plugin-run-artifacts"
 import { LOCAL_BOT_HOST_ID, type BotClient } from "../../../../shared/bots/contracts"
+import type { WorkspaceFilePreviewSource } from "../../../../shared/workspace-file-preview"
 import { BotJsonFilePreview } from "./BotJsonFilePreview"
 
 const botJsonFilePreview: TextFilePreviewAdapter = {
@@ -35,6 +36,8 @@ const botOfficeFilePreview: OfficeFilePreviewAdapter = {
 
 type BotFilePreviewProps = {
   botId: string
+  projectMainThreadId?: string
+  projectWorkId?: string
   presentation?: "panel" | "dialog"
   groupId?: string
   imConversationId?: string
@@ -74,6 +77,8 @@ function BotFileDialog({ children, clear }: { children: ReactNode; clear(): void
 /** The caller owns the preview lifetime; threadId remains the exact read-only delivery source. */
 export function BotFileDeliveryPreview({
   botId,
+  projectMainThreadId,
+  projectWorkId,
   presentation = "panel",
   groupId,
   imConversationId,
@@ -89,31 +94,23 @@ export function BotFileDeliveryPreview({
   request: OpenResourcePreviewDetail | null
   clear(): void
 }) {
-  const transport = useMemo(
-    () =>
-      groupId
-        ? {
-            ...client.filePreview,
-            readFilePreview: (input: Parameters<typeof client.filePreview.readFilePreview>[0]) =>
-              client.filePreview.readFilePreview({
-                ...input,
-                source:
-                  input.source.threadId !== undefined
-                    ? { ...input.source, botGroupId: groupId }
-                    : input.source
-              }),
-            openMediaPreview: (input: Parameters<typeof client.filePreview.openMediaPreview>[0]) =>
-              client.filePreview.openMediaPreview({
-                ...input,
-                source:
-                  input.source.threadId !== undefined
-                    ? { ...input.source, botGroupId: groupId }
-                    : input.source
-              })
-          }
-        : client.filePreview,
-    [client, groupId]
-  )
+  const transport = useMemo<BotClient["filePreview"]>(() => {
+    if (!groupId && !projectMainThreadId && !projectWorkId) return client.filePreview
+    const scoped = (source: WorkspaceFilePreviewSource): WorkspaceFilePreviewSource => {
+      if (source.threadId === undefined) return source
+      if (groupId) return { ...source, botGroupId: groupId }
+      if (!projectMainThreadId || source.threadId !== threadId || (!projectWorkId && threadId !== projectMainThreadId))
+        throw new Error("项目文件不属于当前会话")
+      return { ...source, botProjectOwnerId: botId,
+        ...(projectWorkId ? { botProjectWork: { workId: projectWorkId, parentThreadId: projectMainThreadId } } : {}) }
+    }
+    return {
+      ...client.filePreview,
+      readFilePreview: input => client.filePreview.readFilePreview({ ...input, source: scoped(input.source) }),
+      openMediaPreview: input => client.filePreview.openMediaPreview(
+        input.botDeliveryImage ? input : { ...input, source: scoped(input.source) })
+    }
+  }, [client, groupId, projectMainThreadId, projectWorkId, botId, threadId])
   const [saving, setSaving] = useState(false)
   const savingRef = useRef(false)
   const resolveExternalPreviewGrant = useMemo(() => {
@@ -152,7 +149,8 @@ export function BotFileDeliveryPreview({
         if (!client.im?.exportFile) throw new Error("当前主机不支持保存招乎群文件")
         await client.im.exportFile(botId, imConversationId, request.filePath, undefined, fileName)
       } else if (groupId) await client.exportGroupFile(groupId, request.filePath, fileName)
-      else await client.exportFile(botId, request.filePath, undefined, undefined, fileName)
+      else await client.exportFile(botId, request.filePath, undefined, projectWorkId, fileName,
+        ...(projectWorkId || projectMainThreadId === undefined ? [] : [projectMainThreadId]))
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "文件保存失败，请重试")
     } finally {

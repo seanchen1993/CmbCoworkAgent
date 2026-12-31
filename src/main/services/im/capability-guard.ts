@@ -1,3 +1,4 @@
+import { readDesignConversation } from "../design/conversation-execution"
 import { existsSync, realpathSync, statSync } from "node:fs"
 import { resolve } from "node:path"
 import { DEFAULT_IM_CHANNEL_ID } from "../../../shared/im-gateway-contract"
@@ -42,7 +43,7 @@ export type ImRemoteCapabilityReason =
 export type ImRemoteCapabilityDecision =
   | {
       allowed: true
-      thread: ThreadRow
+      thread: ThreadRow | null
       metadata: Record<string, unknown>
       workspacePath: string
       target: ImTargetSnapshot
@@ -96,7 +97,8 @@ function sameSnapshot(left: ImTargetSnapshot, right: ImTargetSnapshot): boolean 
     canonicalPath(left.workspacePath) === canonicalPath(right.workspacePath) &&
     (left.kind === "inbox" ||
       (left.kind === "thread" && right.kind === "thread"
-        ? left.grantId === right.grantId && left.grantVersion === right.grantVersion
+        ? left.grantId === right.grantId && left.grantVersion === right.grantVersion &&
+          left.subjectKind === right.subjectKind && left.workspaceRevision === right.workspaceRevision
         : left.kind === "feature" &&
           right.kind === "feature" &&
           left.bindingId === right.bindingId &&
@@ -198,7 +200,8 @@ export class ImRemoteCapabilityGuard {
           grantId: snapshot.grantId,
           grantVersion: snapshot.grantVersion,
           route,
-          threadId: snapshot.threadId
+          threadId: snapshot.threadId,
+          subjectKind: snapshot.subjectKind
         })
       } else if (snapshot.kind === "feature") {
         if (!snapshot.grantId || !snapshot.grantVersion) {
@@ -221,6 +224,16 @@ export class ImRemoteCapabilityGuard {
       }
     }
 
+    if (snapshot.kind === "thread" && snapshot.subjectKind === "design") {
+      const session = readDesignConversation(snapshot.threadId)
+      const grant = this.dependencies.grants.getThreadGrantById(snapshot.grantId)
+      if (!session || session.workspaceRevision !== snapshot.workspaceRevision ||
+        grant?.workspaceRevision !== session.workspaceRevision ||
+        canonicalPath(session.workspacePath) !== canonicalPath(snapshot.workspacePath)) {
+        return { allowed: false, reasonCode: "REMOTE_THREAD_MISSING", message: "设计会话已移动或删除，请重新接入。" }
+      }
+      return { allowed: true, thread: null, metadata: {}, workspacePath: session.workspacePath, target: snapshot }
+    }
     const thread = this.dependencies.getThread(snapshot.threadId)
     if (!thread) {
       return {

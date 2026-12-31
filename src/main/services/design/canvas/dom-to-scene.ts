@@ -1,7 +1,18 @@
+import { prototypePlugin, type DomBoard } from "../../../../shared/design-canvas-split"
+import {
+  CANVAS_IMPORT_BYTES,
+  CANVAS_MAX_ASSETS_BYTES,
+  CANVAS_SCENE_NODES,
+  assertNoMixedCanvasImageTransports,
+  cloneCanvasBinaryImages,
+  mapCanvasSceneLayers
+} from "../../../../shared/design-canvas-scene"
 import { cssColor, parseCssGradient, splitCss } from "../../../../shared/design-css-gradient"
 import type {
   CanvasBounds,
+  CanvasBinaryImages,
   CanvasDiagnostic,
+  CanvasSceneBundle,
   SerializedCanvasScene
 } from "../../../../shared/design-canvas"
 import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
@@ -28,9 +39,9 @@ const MiB = 1024 * 1024
 export const DOM_SCENE_LIMITS = {
   nodes: DOM_SNAPSHOT_LIMITS.nodes,
   depth: DOM_SNAPSHOT_LIMITS.depth,
-  sceneNodes: 50_000,
-  document: 32 * MiB,
-  assets: 256 * MiB,
+  sceneNodes: CANVAS_SCENE_NODES,
+  document: CANVAS_IMPORT_BYTES,
+  assets: CANVAS_MAX_ASSETS_BYTES,
   captureAssets: 6 * MiB,
   asset: 4 * MiB,
   svg: 128_000,
@@ -83,18 +94,21 @@ export interface DomSceneBuilder {
   readTokenFields?(id: string, origins: Record<string, string>): DomTokenReading[]
   installTokens?(tokens: DomDesignToken[]): { variables: number; variableBindings: number }
   componentize?(name: string, ids: string[]): number
-  serialize(): SerializedCanvasScene
+  serialize(): CanvasSceneBundle
 }
 export interface DomSceneEngine {
   parseColor?(value: string): Color | undefined
   create(title: string): DomSceneBuilder
-  validate(scene: SerializedCanvasScene): void
-  occupied(scene: SerializedCanvasScene): CanvasBounds[]
+  validate(bundle: CanvasSceneBundle): void
+  occupied(bundle: CanvasSceneBundle): CanvasBounds[]
 }
 
 export interface CompiledDomScene {
   scene: SerializedCanvasScene
+  images: CanvasBinaryImages
   artboardId: string
+  artboardIds?: string[]
+  insertedRootIds?: string[]
   diagnostics: CanvasDiagnostic[]
   summary?: CanvasDomImportSummary
 }
@@ -135,30 +149,58 @@ function relative(box: CanvasBounds, origin: CanvasBounds): CanvasBounds {
 export function compileDomToScene(
   snapshot: CanvasDomSnapshot,
   assets: Readonly<Record<string, DomAsset>>,
-  engine: DomSceneEngine
+  engine: DomSceneEngine,
+  boards?: DomBoard[]
 ): CompiledDomScene & { summary: CanvasDomImportSummary } {
-  return compileScene(snapshot, assets, engine, true)
+  return compileScene(snapshot, assets, engine, true, boards)
 }
 
 function compileScene(snapshot: CanvasDomSnapshot, assets: Readonly<Record<string, DomAsset>>, engine: DomSceneEngine,
-  enrich: boolean): CompiledDomScene & { summary: CanvasDomImportSummary } {
-  validateBounds(snapshot.bounds)
-  const normalized = normalizeDomSnapshot(snapshot)
+  enrich: boolean, boards?: DomBoard[]): CompiledDomScene & { summary: CanvasDomImportSummary } {
+  const inputs = boards?.length ? boards.map(board => board.snapshot) : [snapshot]
+  const normalized = inputs.map(input => {
+    validateBounds(input.bounds)
+    return normalizeDomSnapshot(input)
+  })
   const graph = engine.create(snapshot.title)
   const parseColor = (value: string) => cssColor(value) ?? engine.parseColor?.(value)
   const solidColor = (value?: string) => value ? parseColor(value) ?? color(value) : undefined
   const diagnostics: CanvasDiagnostic[] = []
   const summary: Required<CanvasDomImportSummary> = { editableTexts: 0, frames: 0, shapes: 0, images: 0, vectors: 0,
-    layoutFallbacks: 0, rasterizedNodes: 0, placeholders: 0, collapsedWrappers: normalized.collapsedWrappers,
+    layoutFallbacks: 0, rasterizedNodes: 0, placeholders: 0, collapsedWrappers: normalized.reduce((n, item) => n + item.collapsedWrappers, 0),
     components: 0, instances: 0, variables: 0, variableBindings: 0 }
-  const artboardId = graph.create("FRAME", graph.pageId, {
-    ...snapshot.bounds,
-    x: 0,
-    y: 0,
-    name: snapshot.title,
-    clipsContent: true,
-    fills: [solid(white)]
+  let x = 0, y = 0, rowHeight = 0
+  const rowWidth = Math.max(2400, ...inputs.map(input => input.bounds.width * 2 + 96))
+  const artboardIds = inputs.map((input, i) => {
+    const { width, height } = input.bounds
+    const change = boards && i && boards[i - 1].choice.kind !== boards[i].choice.kind
+    if (change || (x && x + width > rowWidth)) {
+      x = 0
+      y += rowHeight + (change ? 156 : 96)
+      rowHeight = 0
+    }
+    if (y + height > 100_000) throw new Error("画板范围过大，请减少选中的画板")
+    const id = graph.create("FRAME", graph.pageId, {
+      x, y, width, height, name: input.title, clipsContent: true, fills: [solid(white)]
+    })
+    x += width + 96
+    rowHeight = Math.max(rowHeight, height)
+    return id
   })
+  const artboardId = artboardIds[0]
+  const links = new Map<string, string>()
+  const routes = new Map<string, string>()
+  boards?.forEach((board, index) => {
+    for (const source of [board, ...(board.aliases ?? [])]) {
+      if (source.pageKey) routes.set(source.pageKey, artboardIds[index])
+      for (const key of source.triggers) {
+        const scoped = source.scope + "/" + key
+        if (!links.has(scoped) || board.choice.kind === "state") links.set(scoped, artboardIds[index])
+      }
+    }
+  })
+  let current = 0
+  let activeBounds = snapshot.bounds
   let bytes = 0
   const images = new Set<string>()
   const dimensions = new Map<string, Pick<CanvasBounds, "width" | "height">>()
@@ -396,6 +438,14 @@ function compileScene(snapshot: CanvasDomSnapshot, assets: Readonly<Record<strin
         : {})
     })
     layerIds.set(layer, id)
+    const hints = node.semanticHints
+    if (boards && hints) {
+      const target = (hints.linkKey && routes.get(hints.linkKey)) ||
+        (hints.triggerKey && links.get(boards[current].scope + "/" + hints.triggerKey))
+      if (target && target !== artboardIds[current]) {
+        graph.update(id, { pluginData: [{ pluginId: prototypePlugin, key: "target", value: target }] })
+      }
+    }
     if (enrich && graph.readTokenFields) {
       const refs = node.tokenRefs ?? {}
       const origins = { ...refs }
@@ -455,9 +505,9 @@ function compileScene(snapshot: CanvasDomSnapshot, assets: Readonly<Record<strin
       let childParent = id
       let childOrigin = layer.bounds
       if (clipInner && layer.children.length) {
-        const visualExtent = snapshot.bounds.width + snapshot.bounds.height
-        childOrigin = { x: layer.clip.x ? contentClip.x : Math.max(-50_000, Math.min(layer.bounds.x, snapshot.bounds.x) - visualExtent),
-          y: layer.clip.y ? contentClip.y : Math.max(-50_000, Math.min(layer.bounds.y, snapshot.bounds.y) - visualExtent),
+        const visualExtent = activeBounds.width + activeBounds.height
+        childOrigin = { x: layer.clip.x ? contentClip.x : Math.max(-50_000, Math.min(layer.bounds.x, activeBounds.x) - visualExtent),
+          y: layer.clip.y ? contentClip.y : Math.max(-50_000, Math.min(layer.bounds.y, activeBounds.y) - visualExtent),
           width: layer.clip.x ? contentClip.width : Math.min(100_000, visualExtent * 3),
           height: layer.clip.y ? contentClip.height : Math.min(100_000, visualExtent * 3) }
         const innerRadii = radii.map((radius, index) => clipBoth ? Math.max(0, radius - Math.max(weights[index], weights[(index + 3) % 4])) : 0)
@@ -483,12 +533,16 @@ function compileScene(snapshot: CanvasDomSnapshot, assets: Readonly<Record<strin
     }
     return id
   }
-  for (const node of normalized.children) visit(node, artboardId, snapshot.bounds)
+  for (const [i, input] of inputs.entries()) {
+    current = i
+    activeBounds = input.bounds
+    for (const node of normalized[i].children) visit(node, artboardIds[i], activeBounds)
+  }
   if (enrich && graph.readTokenFields && graph.installTokens) {
     const readings = [...tokenOrigins].flatMap(([id, origins]) => graph.readTokenFields!(id, origins))
-    Object.assign(summary, graph.installTokens(planDomDesignTokens(snapshot.customProperties ?? [], readings, parseColor)))
+    Object.assign(summary, graph.installTokens(planDomDesignTokens(inputs.flatMap(input => input.customProperties ?? []), readings, parseColor)))
   }
-  if (enrich && graph.componentize) for (const group of planDomComponents(normalized.children)) {
+  if (enrich && graph.componentize) for (const group of planDomComponents(normalized.flatMap(item => item.children))) {
     const ids = group.occurrences.flatMap(node => layerIds.get(node) ?? [])
     const installed = graph.componentize(group.name, ids)
     if (installed > 0) {
@@ -497,18 +551,18 @@ function compileScene(snapshot: CanvasDomSnapshot, assets: Readonly<Record<strin
       summary.frames -= installed
     }
   }
-  let scene: SerializedCanvasScene
+  let bundle: CanvasSceneBundle
   try {
-    scene = graph.serialize()
-    checkSceneBudget(scene)
+    bundle = graph.serialize()
+    checkSceneBudget(bundle.scene, bundle.images)
   } catch (error) {
     if (!(summary.components || summary.variables)) throw error
-    const fallback = compileScene(snapshot, assets, engine, false)
+    const fallback = compileScene(snapshot, assets, engine, false, boards)
     diagnostic(fallback.diagnostics, "dom_enrichment_budget", "组件或变量超出文档预算，已保留可编辑图层和样式", fallback.artboardId)
     return fallback
   }
-  engine.validate(scene)
-  return { scene, artboardId, diagnostics, summary }
+  engine.validate(bundle)
+  return { ...bundle, artboardId, ...(boards ? { artboardIds } : {}), diagnostics, summary }
 }
 
 type EncodedMap<T> = { $canvasType: "map"; entries: [string, T][] }
@@ -522,13 +576,29 @@ function entries<T>(field: unknown): [string, T][] {
   if (map?.$canvasType !== "map" || !Array.isArray(map.entries)) throw new Error("画布场景映射无效")
   return map.entries
 }
-function checkSceneBudget(scene: SerializedCanvasScene) {
+function inlineImages(scene: SerializedCanvasScene): CanvasBinaryImages {
+  const output = Object.create(null) as CanvasBinaryImages
+  const field = scene.graph.images as EncodedMap<EncodedBytes> | undefined
+  if (field?.$canvasType !== "map" || !Array.isArray(field.entries)) return output
+  for (const [key, value] of field.entries) {
+    if (!value || value.$canvasType !== "bytes" || !Array.isArray(value.entries))
+      throw new Error("画布图片编码无效")
+    output[key] = Uint8Array.from(value.entries)
+  }
+  return output
+}
+
+function structuralScene(scene: SerializedCanvasScene): SerializedCanvasScene {
+  return { ...scene, graph: { ...scene.graph, images: encodedMap([]) } }
+}
+
+function checkSceneBudget(scene: SerializedCanvasScene, images: CanvasBinaryImages) {
   if (entries(scene.graph.nodes).length > DOM_SCENE_LIMITS.sceneNodes)
     throw new Error("画布节点数量超出限制")
-  const assets = entries<EncodedBytes>(scene.graph.images)
+  const totalAssets = Object.values(images).reduce((sum, value) => sum + value.byteLength, 0)
   if (
-    assets.reduce((sum, [, asset]) => sum + asset.entries.length, 0) > DOM_SCENE_LIMITS.assets ||
-    new TextEncoder().encode(JSON.stringify(scene)).length > DOM_SCENE_LIMITS.document
+    totalAssets > DOM_SCENE_LIMITS.assets ||
+    new TextEncoder().encode(JSON.stringify(structuralScene(scene))).byteLength > DOM_SCENE_LIMITS.document
   )
     throw new Error("画布文档或资源超出限制")
 }
@@ -537,34 +607,56 @@ export function mergeDomArtboard(
   target: SerializedCanvasScene,
   compiled: CompiledDomScene,
   commandId: string,
-  engine: DomSceneEngine
+  engine: DomSceneEngine,
+  targetImages: CanvasBinaryImages = {}
 ): CompiledDomScene {
-  const merged = mergeCanvasRoots(target, compiled, commandId, engine, compiled.artboardId)
+  const merged = mergeCanvasRoots(target, compiled, commandId, engine, compiled.artboardId, compiled.scene.pageId, compiled.artboardIds, targetImages)
   return compiled.summary ? { ...merged, summary: compiled.summary } : merged
 }
 
 export function mergeCanvasRoots(
   target: SerializedCanvasScene,
-  imported: Pick<CompiledDomScene, "scene" | "diagnostics">,
+  imported: Pick<CompiledDomScene, "scene" | "images" | "diagnostics">,
   commandId: string,
   engine: DomSceneEngine,
   domArtboardId?: string,
-  sourcePageId = imported.scene.pageId
+  sourcePageId = imported.scene.pageId,
+  domRoots?: string[],
+  targetImages: CanvasBinaryImages = {}
 ): CompiledDomScene {
-  const base = target.graph.rootId ? target : engine.create("Page 1").serialize()
-  engine.validate(base)
+  const targetInlineImages = inlineImages(target)
+  assertNoMixedCanvasImageTransports(Object.keys(targetInlineImages).length > 0, targetImages)
+  const baseBundle = target.graph.rootId
+    ? {
+        scene: structuralScene(mapCanvasSceneLayers(target, "restore")),
+        images: cloneCanvasBinaryImages(
+          Object.keys(targetImages).length ? targetImages : targetInlineImages
+        )
+      }
+    : engine.create("Page 1").serialize()
+  const base = baseBundle.scene
+  engine.validate(baseBundle)
   const nodes = new Map(entries<Layer>(base.graph.nodes))
   const page = nodes.get(base.pageId)
-  const incoming = new Map(entries<Layer>(imported.scene.graph.nodes))
+  const importedScene = structuralScene(mapCanvasSceneLayers(imported.scene, "restore"))
+  const importedInlineImages = inlineImages(imported.scene)
+  assertNoMixedCanvasImageTransports(Object.keys(importedInlineImages).length > 0, imported.images)
+  const importedImages = cloneCanvasBinaryImages(
+    Object.keys(imported.images ?? {}).length ? imported.images : importedInlineImages
+  )
+  const incoming = new Map(entries<Layer>(importedScene.graph.nodes))
   const sourcePage = incoming.get(sourcePageId)
   const artboard = domArtboardId ? incoming.get(domArtboardId) : undefined
-  const rootIds = domArtboardId ? [domArtboardId] : sourcePage?.childIds
+  const rootIds = domArtboardId ? domRoots ?? [domArtboardId] : sourcePage?.childIds
   if (page?.type !== "CANVAS" || sourcePage?.type !== "CANVAS" || !rootIds?.length ||
-      (domArtboardId && artboard?.type !== "FRAME"))
+      (domArtboardId && (rootIds[0] !== domArtboardId || rootIds.some(id =>
+        incoming.get(id)?.type !== "FRAME" || incoming.get(id)?.parentId !== sourcePage.id))))
     throw new Error("画布页面或导入画板无效")
 
-  // The DOM compiler imports one unrotated artboard. Pixso roots may be offset or rotated.
-  const occupied = artboard ? [artboard] : engine.occupied({ ...imported.scene, pageId: sourcePageId })
+  // Keep relative offsets across the whole set when inserting into an existing canvas.
+  const occupied = artboard
+    ? rootIds.map(id => incoming.get(id)!)
+    : engine.occupied({ scene: { ...importedScene, pageId: sourcePageId }, images: importedImages })
   let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
   for (const box of occupied) {
     left = Math.min(left, box.x)
@@ -573,12 +665,12 @@ export function mergeCanvasRoots(
     bottom = Math.max(bottom, box.y + box.height)
   }
   if (![left, top, right, bottom].every(Number.isFinite)) throw new Error("导入画板范围无效")
-  const at = locateCanvasSpace(engine.occupied(base), right - left, bottom - top)
+  const at = locateCanvasSpace(engine.occupied(baseBundle), right - left, bottom - top)
   if (!at) throw new Error("当前页面没有可放置画板的位置")
   const keepRoots = new Set(rootIds)
-  const images = new Map(entries<EncodedBytes>(base.graph.images))
+  const images = new Map(Object.entries(baseBundle.images))
   const hashes = new Map<string, string>()
-  for (const [key, data] of entries<EncodedBytes>(imported.scene.graph.images)) {
+  for (const [key, data] of Object.entries(importedImages)) {
     let id = key
     for (let suffix = 1; ; suffix++) {
       const stored = images.get(id)
@@ -586,10 +678,7 @@ export function mergeCanvasRoots(
         images.set(id, data)
         break
       }
-      if (
-        stored.entries.length === data.entries.length &&
-        stored.entries.every((byte, index) => byte === data.entries[index])
-      )
+      if (stored.byteLength === data.byteLength && stored.every((byte, index) => byte === data[index]))
         break
       id = key + "_" + suffix
     }
@@ -827,6 +916,11 @@ export function mergeCanvasRoots(
     const { source: metadata, ...content } = original
     delete content.instanceOverrides
     const node = JSON.parse(JSON.stringify(content, rewrite)) as Layer
+    if (domArtboardId && node.pluginData) node.pluginData = node.pluginData.flatMap(entry => {
+      if (entry.pluginId !== prototypePlugin || entry.key !== "target") return [entry]
+      const value = ids.get(entry.value)
+      return value ? [{ ...entry, value }] : []
+    })
     const isRoot = keepRoots.has(source)
     const isMaster = masterRoots.has(source)
     const componentId = original.componentId ? ids.get(original.componentId) ?? null : null
@@ -891,17 +985,21 @@ export function mergeCanvasRoots(
     version: 1,
     revision: target.revision + 1,
     pageId: base.pageId,
-    graph: { ...base.graph, nodes: encodedMap([...nodes]), images: encodedMap([...images]),
+    graph: { ...base.graph, nodes: encodedMap([...nodes]), images: encodedMap([]),
       ...(variables.collections.size ? {
         variables: encodedMap([...entries(base.graph.variables), ...variables.variables]),
         variableCollections: encodedMap([...entries(base.graph.variableCollections), ...variables.collections])
       } : {}) }
   }
-  checkSceneBudget(scene)
-  engine.validate(scene)
+  const packed = mapCanvasSceneLayers(scene, "share")
+  const outputImages = Object.fromEntries(images)
+  checkSceneBudget(packed, outputImages)
+  engine.validate({ scene: packed, images: outputImages })
   return {
-    scene,
+    scene: packed,
+    images: outputImages,
     artboardId: inserted[0],
+    insertedRootIds: inserted,
     diagnostics
   }
 }

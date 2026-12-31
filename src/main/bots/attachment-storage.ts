@@ -17,14 +17,18 @@ import { verifiedWorkResultThread } from "./work-result-thread"
 export const botAttachmentReceiptKey = (threadId: string, row: NonNullable<ReturnType<typeof getThreadCore>>) =>
   `thread-${createHash("sha256").update(JSON.stringify([threadId, captureThreadIncarnation(row)])).digest("hex")}`
 
-/** Only project/directory work and existing linked work move system copies outside the project. */
-export function usesManagedWorkAttachmentStorage(work?: BotWorkItem): work is BotWorkItem {
-  return Boolean(work && !work.source && work.audienceKey === "desktop" &&
+type AttachmentOwner = BotWorkItem | { kind: "project-main"; threadId: string }
+
+/** Never write picked files or internal snapshots directly into a project's checkout. */
+export function usesManagedWorkAttachmentStorage(work?: AttachmentOwner): work is AttachmentOwner {
+  if (!work) return false
+  if ("kind" in work) return true
+  return Boolean(!work.source && work.audienceKey === "desktop" &&
     (work.workspace?.kind === "directory" || work.workspace?.kind === "project" ||
       work.conversation?.origin === "existing"))
 }
 
-export function workAttachmentStorage(workspace: string, work?: BotWorkItem, create = true): string | undefined {
+export function workAttachmentStorage(workspace: string, work?: AttachmentOwner, create = true): string | undefined {
   if (!usesManagedWorkAttachmentStorage(work)) return undefined
   const row = getThreadCore(work.threadId)
   if (!row) throw new Error("原任务会话不存在，无法保存资料。")

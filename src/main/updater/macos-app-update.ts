@@ -20,6 +20,7 @@ import {
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { open as openZip, type Entry, type ZipFile } from "yauzl"
+import macosCompatibility from "../../../scripts/macos-compatibility.cjs"
 import { getUpdatesDir } from "./downloader"
 import { updaterLog } from "./logger"
 
@@ -197,14 +198,6 @@ async function command(file: string, args: string[], timeout = 60_000): Promise<
   return result.stdout.trim()
 }
 
-async function plist(bundle: string, key: string): Promise<string> {
-  return command("/usr/libexec/PlistBuddy", [
-    "-c",
-    `Print :${key}`,
-    join(bundle, "Contents/Info.plist")
-  ])
-}
-
 async function signature(bundle: string): Promise<{ details: string; requirement: string }> {
   await command("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle])
   const result = await execFileAsync("/usr/bin/codesign", ["-d", "-r-", "--verbose=4", bundle], {
@@ -237,29 +230,71 @@ async function validateBundle(
   installed: string,
   version?: string,
   recordedBackupCdHash?: string
-): Promise<string> {
+): Promise<{ backupCdHash: string; candidateVersion: string }> {
   await checkExtractedLinks(candidate)
-  const [candidateId, installedId, executable, candidateVersion] = await Promise.all([
-    plist(candidate, "CFBundleIdentifier"),
-    plist(installed, "CFBundleIdentifier"),
-    plist(candidate, "CFBundleExecutable"),
-    plist(candidate, "CFBundleShortVersionString")
-  ])
-  if (!candidateId || candidateId !== installedId) throw new Error("更新包应用标识不匹配")
-  if (version && candidateVersion !== version) throw new Error("更新包版本与更新清单不匹配")
-  if (!executable || executable !== basename(executable)) throw new Error("更新包启动文件无效")
+  const info = macosCompatibility.readInfoPlist(join(candidate, "Contents/Info.plist"))
+  const installedInfo = macosCompatibility.readInfoPlist(join(installed, "Contents/Info.plist"))
+  const {
+    CFBundleIdentifier: candidateId,
+    CFBundleExecutable: executable,
+    CFBundleShortVersionString: candidateVersion
+  } = info
+  if (
+    typeof candidateId !== "string" ||
+    !candidateId ||
+    candidateId !== installedInfo.CFBundleIdentifier
+  ) {
+    throw new Error("更新包应用标识不匹配")
+  }
+  if (
+    typeof candidateVersion !== "string" ||
+    !candidateVersion ||
+    (version && candidateVersion !== version)
+  ) {
+    throw new Error("更新包版本与更新清单不匹配")
+  }
+  if (
+    typeof executable !== "string" ||
+    !executable ||
+    executable !== basename(executable) ||
+    executable === "." ||
+    executable === ".."
+  ) {
+    throw new Error("更新包启动文件无效")
+  }
   const executablePath = join(candidate, "Contents/MacOS", executable)
   await access(executablePath, constants.X_OK)
-  const architectures = (await command("/usr/bin/lipo", ["-archs", executablePath])).split(/\s+/)
-  if (!architectures.includes(process.arch)) throw new Error("更新包不支持当前 Mac 架构")
+  const slice = macosCompatibility
+    .readMachOSlices(executablePath)
+    .find(({ arch }) => arch === process.arch)
+  if (!slice) throw new Error("更新包不支持当前 Mac 架构")
+  if (!slice.minOS) throw new Error("无法确认更新包支持的最低 macOS 版本")
+  let minimum = slice.minOS
+  for (const { version } of macosCompatibility.getPlistMinimums(info, process.arch)) {
+    if (macosCompatibility.compareMacVersions(version, minimum) > 0) minimum = version
+  }
+  const runningVersion = process.getSystemVersion()
+  if (macosCompatibility.compareMacVersions(minimum, runningVersion) > 0) {
+    throw new Error(`更新包需要 macOS ${minimum} 或更高版本，当前为 ${runningVersion}`)
+  }
   const [currentSignature, nextSignature] = await Promise.all([
     signature(installed),
     signature(candidate)
   ])
   const nextAdhoc = /^Signature=adhoc$/m.test(nextSignature.details)
   if (!nextAdhoc) {
-    await command("/usr/bin/xcrun", ["stapler", "validate", candidate])
-    await command("/usr/sbin/spctl", ["--assess", "--type", "execute", candidate])
+    const assessment = await execFileAsync(
+      "/usr/sbin/spctl",
+      ["--assess", "--type", "execute", "--verbose=4", candidate],
+      {
+        timeout: 60_000,
+        env: { ...process.env, LC_ALL: "C" }
+      }
+    )
+    const details = `${assessment.stdout}\n${assessment.stderr}`
+    if (!details.split(/\r?\n/).includes("source=Notarized Developer ID")) {
+      throw new Error("无法确认 macOS 更新包已通过 Apple 公证")
+    }
   }
   // An ad-hoc UAT install may move to a notarized Developer ID release. Once signed,
   // the installed designated requirement pins every subsequent update to its publisher.
@@ -279,7 +314,7 @@ async function validateBundle(
   }
   const backupCdHash = currentSignature.details.match(/^CDHash=([a-f0-9]+)$/m)?.[1]
   if (!backupCdHash) throw new Error("无法确认当前应用的签名摘要")
-  return backupCdHash
+  return { backupCdHash, candidateVersion }
 }
 
 function shellQuote(value: string): string {
@@ -434,7 +469,7 @@ export async function installMacAppUpdate(
     await mkdir(extracted, { mode: 0o700 })
     await command("/usr/bin/ditto", ["-x", "-k", archivePath, extracted], 300_000)
     const candidatePath = join(extracted, root)
-    const backupCdHash = await validateBundle(candidatePath, appPath, toVersion)
+    const { backupCdHash } = await validateBundle(candidatePath, appPath, toVersion)
     const state: MacUpdateState = {
       appPath,
       backupPath,
@@ -481,8 +516,12 @@ export async function rollbackMacAppUpdate(): Promise<void> {
     } catch {
       // Backups from a prior updater still use normal publisher signature validation.
     }
-    await validateBundle(backupPath, appPath, undefined, recordedBackupCdHash)
-    const toVersion = await plist(backupPath, "CFBundleShortVersionString")
+    const { candidateVersion: toVersion } = await validateBundle(
+      backupPath,
+      appPath,
+      undefined,
+      recordedBackupCdHash
+    )
     workPath = await mkdtemp(join(dirname(appPath), ".cmbdevclaw-rollback-"))
     await chmod(workPath, 0o700)
     await launchSwap(

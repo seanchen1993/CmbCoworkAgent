@@ -26,13 +26,14 @@ export interface FeatureOwner extends FeatureScope {
   projectName: string
   title: string
 }
-export type FeatureOperation = "session" | "continue" | "manage" | "stop" | "interrupt"
+export type FeatureOperation = "session" | "continue" | "manage" | "stop" | "interrupt" | "schedule" | "cancel_schedule"
 export interface FeatureReceipt {
   id: string
   followId: string
   taskId: string
   action: FeatureOperation
   state: "starting" | "active" | "finished" | "failed"
+  terminalPhase?: "stopped" | null
   threadId?: string
   runId?: string
   error?: string
@@ -45,7 +46,7 @@ interface SessionClaim {
   nodeId?: string
 }
 const operationColumns =
-  "id, follow_id AS followId, task_id AS taskId, action, state, thread_id AS threadId, run_id AS runId, error, decision_id AS decisionId"
+  "id, follow_id AS followId, task_id AS taskId, action, state, thread_id AS threadId, run_id AS runId, error, terminal_phase AS terminalPhase, decision_id AS decisionId"
 
 export class BotFeatureStore {
   constructor(
@@ -151,6 +152,9 @@ export class BotFeatureStore {
     }
     return result
   }
+  requestId(taskId: string, key: string) {
+    return createHash("sha256").update(JSON.stringify([taskId, key])).digest("hex")
+  }
   begin(
     owner: FeatureOwner,
     taskId: string,
@@ -158,9 +162,7 @@ export class BotFeatureStore {
     action: FeatureOperation,
     input: unknown
   ) {
-    const id = createHash("sha256")
-      .update(JSON.stringify([taskId, key]))
-      .digest("hex")
+    const id = this.requestId(taskId, key)
     const hash = createHash("sha256")
       .update(JSON.stringify([owner.id, action, input]))
       .digest("hex")
@@ -200,6 +202,13 @@ export class BotFeatureStore {
     )
     if (!this.db.getRowsModified()) throw new Error("Feature 操作已结束")
     this.touch(this.receipt(id).followId)
+  }
+  // Preserve the initial session on retries even after management switches stages.
+  recordStartSession(id: string, runId: string, threadId: string) {
+    this.db.run(
+      "UPDATE bot_feature_ops SET thread_id=? WHERE id=? AND run_id=? AND thread_id IS NULL",
+      [threadId, id, runId]
+    )
   }
   finish(id: string, error?: string, terminalPhase?: "stopped") {
     this.db.run(

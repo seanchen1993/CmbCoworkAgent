@@ -11,7 +11,7 @@ export type BotWorkWorkspaceRequest =
   | { kind: "project"; projectId: string }
 export type BotSkillWorkspaceTarget =
   | BotWorkWorkspaceRequest
-  | { kind: "work"; workId: string; threadId: string }
+  | { kind: "work"; workId: string; threadId: string; projectMainThreadId?: string }
 export type BotWorkWorkspace = (
   | { kind: "default" | "directory"; path: string }
   | { kind: "project"; path: string; projectId: string; projectName: string }
@@ -32,7 +32,7 @@ export interface BotWorkWorkspacePort {
 export const BOT_WORK_BOARD_STATUSES = ["todo", "in_progress", "in_review", "blocked", "done", "cancelled"] as const
 export type BotWorkBoardStatus = (typeof BOT_WORK_BOARD_STATUSES)[number]
 export type BotWorkActiveBoardStatus = Exclude<BotWorkBoardStatus, "done" | "cancelled">
-export type BotWorkCompletionPolicy = "review_required" | "chat_continuous" | "auto_on_criteria"
+export type BotWorkCompletionPolicy = "review_required" | "bot_review" | "chat_continuous" | "auto_on_criteria"
 export type BotWorkCompletionRule = { kind: "feature_all_done" | "external_verifier"; verifierId?: string; params?: Record<string, unknown> }
 export type BotWorkLastCheck = {
   checkedAt: number
@@ -42,7 +42,11 @@ export type BotWorkLastCheck = {
   waitingOn?: string
   lastSuccessAt?: number
 }
-export type BotWorkReviewInfo = { kind: "delivery"; requestId?: string; summary?: string; sinceAt: number }
+export type BotWorkReviewInfo = {
+  kind: "delivery"; requestId?: string; summary?: string; sinceAt: number
+  /** Only the caller of this exact submission can accept it on delivery. */
+  peerSubmission?: { executionTaskId: string; expectedVersion: number }
+}
 export type BotWorkOriginKind = "chat" | "manual" | "feature"
 export type BotWorkBlockedInfo = {
   kind: "user_input" | "user_input_expired" | "legacy_needs_user" | "browser" | "browser_session_lost" |
@@ -125,6 +129,8 @@ export interface BotWorkBoardProjection {
   readonly featureSnapshot?: BotWorkFeatureSnapshot | null
   readonly allowGroupInput: boolean
   readonly syncToGroup: boolean
+  /** Project chat delivery only. Absent for shared work, empty for desktop-only requests. */
+  readonly imOwnerBinding?: string
   readonly allowAutonomousFollowup: boolean
   readonly followupEpoch: number
   readonly dueAt: number | null
@@ -140,6 +146,8 @@ export interface BotSpaceImChannel {
   channelType: "group" | "dm"
   bindingId: string | null
   externalBindingId?: string
+  bindingVersion?: number
+  publicationMode?: import("./im-channel").BotChannelMode
   conversationKey: string | null
   syncEnabled: boolean
   label: string | null
@@ -168,6 +176,8 @@ export interface BotWorkSummary extends Pick<BotWorkBoardProjection, "spaceId" |
   botId: string
   threadId: string
   parentThreadId: string
+  /** Project summaries include readiness. Older directories may omit it. */
+  threadInitialized?: boolean
   title: string
   state: "active" | "completed"
   /** Explicit work-level Stop. Reading, renaming and result receipts do not clear it. */
@@ -177,6 +187,7 @@ export interface BotWorkSummary extends Pick<BotWorkBoardProjection, "spaceId" |
   /** Durable deletion is complete. The row may still be read for historical receipts. */
   deletionCommitted?: boolean
   resultReviewState?: "executing" | "waiting" | "checking" | "interrupted"
+  combiningResults?: boolean
   /** Brief text from the current published result that needs a user decision. */
   resultNeedsUser?: string
   /** Acknowledged message in this work's parent chat, for direct navigation. */
@@ -187,8 +198,7 @@ export interface BotWorkSummary extends Pick<BotWorkBoardProjection, "spaceId" |
     backgroundServicesOnly?: true
     /** Display only: an acknowledged result's required service has stopped. */
     unavailableDependency?: true }
-  /** Absent on existing work: the Bot retains its original management behavior. */
-  /** Presence grants input control immediately. Settling tracks outstanding work from before takeover. */
+  /** Pre-cooperation tasks only. Keep their queued instructions held until explicitly released. */
   userControl?: { settling: boolean; heldInputs: number; stopping?: true }
   version: number
   createdAt: number
@@ -211,6 +221,8 @@ export interface BotWorkSummary extends Pick<BotWorkBoardProjection, "spaceId" |
   workspace?: BotWorkWorkspace
 }
 export interface BotWorkItem extends BotWorkSummary {
+  /** Display-only receipt. Closing a task does not reopen publication or sharing permissions. */
+  timelinePublication?: { messageId: string; publishedAt: number; summary: string; combinedCount?: number }
   resultConclusion?: NonNullable<BotWorkSummary["resultConclusion"]> & {
     /** Full delivery text when it differs from the preview, included only on detail reads. */
     detail?: string
@@ -218,6 +230,21 @@ export interface BotWorkItem extends BotWorkSummary {
   goal: string
   audienceKey: string
   threadInitialized: boolean
+}
+
+/** The App can contribute without acquiring exclusive control. Channel permissions are checked separately. */
+export function botWorkInputBlockedReason(work?: BotWorkItem): string | undefined {
+  if (!work) return
+  if (work.boardStatus === "cancelled") return "任务已取消。"
+  if (work.deletionPending || work.deletionCommitted) return "任务正在删除或已删除。"
+  if (work.userControl?.stopping) return "正在停止原任务，草稿已保留。"
+  if (work.conversation && work.conversation.state !== "bound") return "任务会话正在关联或已解除。"
+  // A closed local task still accepts chat. Board transitions and automatic dispatch have their own guards.
+  if (work.dispatchStopped || (work.state === "completed" &&
+      (work.boardStatus !== "done" || !isDesktopOrSpaceWork(work) || work.featureSlug || work.userControl?.settling)))
+    return "请先继续处理任务。"
+  if (work.boardStatus === "todo") return "请先启动任务。"
+  return undefined
 }
 
 export function isDesktopOrSpaceWork(work: Pick<BotWorkItem, "source" | "audienceKey" | "spaceId">): boolean {
@@ -229,6 +256,12 @@ export function isDesktopOrSpaceWork(work: Pick<BotWorkItem, "source" | "audienc
 /** Private work reactions follow the current audience, even when history came from desktop. */
 export function supportsBotWorkReactions(work: Pick<BotWorkItem, "audienceKey" | "source" | "spaceId" | "conversation">): boolean {
   return isDesktopOrSpaceWork(work) && (!work.conversation || work.conversation.state === "bound")
+}
+
+/** Local reactions only update presentation. They never resume or dispatch work. */
+export function canReactToBotWork(work: BotWorkItem): boolean {
+  return supportsBotWorkReactions(work) && !work.userControl?.stopping && !work.deletionPending &&
+    !work.deletionCommitted && work.boardStatus !== "cancelled"
 }
 
 /** A channel switch preserves an existing native thread’s identity. */
@@ -256,9 +289,20 @@ export function isAppGroupWorkRequest(task: BotTask, work: BotWorkItem): boolean
     task.workId === work.id && task.threadId === work.threadId && task.origin.appGroupBindingId === scope &&
     task.threadContext?.groupScopeId === scope && work.audienceKey === `im:${scope}`
 }
+
+/** Shared desktop work and settled legacy takeovers use the same composer. */
+export function canCompactBotWork(work: BotWorkItem): boolean {
+  return !work.source && !work.spaceId && work.audienceKey === "desktop" && work.threadInitialized &&
+    !botWorkInputBlockedReason(work) && !work.userControl?.settling
+}
+
 /** The parent freezes delivery requirements at dispatch. It cannot choose another audience. */
 export interface BotResultDelivery {
   review?: "independent" | "combine"
+  /** For combined assignments, keep a single release when the answer needs all results. */
+  waitForAll?: boolean
+  /** The requester reserved final acceptance. Separate from permission to send. */
+  requireUserReview?: boolean
   confirmBeforeSending?: boolean
   requiredFiles?: string[]
   allowInterim?: boolean
@@ -285,7 +329,6 @@ export interface BotBoardQuery {
   scope: BotBoardScope
   projectId?: string
   search?: string
-  hideChatOrigin?: boolean
   activeCursor?: Partial<Record<BotWorkActiveBoardStatus, string>>
   doneCursor?: string
   cancelledCursor?: string
@@ -317,23 +360,26 @@ export interface BotBoardWorkOperation {
   operationId: string
   expectedVersion: number
 }
-export type BotBoardFeatureStartOption = {
-  mode: "manage" | "session"
+interface BotBoardFeatureOptions {
+  workspacePath?: string
+  scheduledAt?: string
+  threadId?: string
   modelSelection?: ManagedRunModelSelection
   message?: string
 }
+export type BotBoardFeatureStartOption = BotBoardFeatureOptions & { mode: "manage" | "session" }
 export type BotBoardStartWorkInput = BotBoardWorkOperation & {
   featureStart?: BotBoardFeatureStartOption
 }
 export type BotBoardCommentInput = BotBoardWorkOperation & {
   message: string
   targetThreadId?: string
+  keepBlocked?: boolean
+  /** Explicit review question. Older clients can still submit a revision via a comment. */
+  questionOnly?: boolean
 }
-export type BotBoardControlFeatureInput = BotBoardWorkOperation & {
+export type BotBoardControlFeatureInput = BotBoardWorkOperation & BotBoardFeatureOptions & {
   action: "manage" | "session" | "stop" | "interrupt"
-  modelSelection?: ManagedRunModelSelection
-  threadId?: string
-  message?: string
 }
 export type BotBoardUpdateMetaInput = BotBoardWorkOperation & { meta: BotBoardWorkMeta }
 export type BotBoardRejectInput = BotBoardWorkOperation & { feedback: string }
@@ -355,7 +401,7 @@ export interface BotProjectConfigClient {
   clear(projectId: string): Promise<void>
   ensureMainThread(projectId: string): Promise<BotProjectConfig>
   setSpaceImDmSync(projectId: string, enabled: boolean): Promise<BotProjectConfig>
-  unbindSpaceImGroup(projectId: string): Promise<BotProjectConfig>
+  unbindSpaceImChannel(projectId: string, kind: "group" | "dm"): Promise<BotProjectConfig>
 }
 export interface SaveBotWorkWakeupInput extends Omit<BotScheduleInput, "name" | "message"> {
   workId: string
@@ -416,7 +462,6 @@ export interface BotBoardClient {
   correctStatus(input: BotBoardCorrection): Promise<BotBoardWorkItem>
   markRead(workId: string, throughEventId: number): Promise<void>
   timeline(workId: string, beforeId?: number): Promise<BotBoardTimeline>
-  featureWorkId(projectId: string, slug: string): Promise<string | null>
   getFeatureDetail(workId: string): Promise<BotWorkFeatureSnapshot | null>
   listWakeups(workId: string): Promise<BotSchedule[]>
   saveWakeup(input: SaveBotWorkWakeupInput): Promise<BotSchedule>
@@ -457,6 +502,8 @@ export type BotNamedSkill = import("./skill-selection").BotSkillSelection & {
   requestId: string
 }
 export interface CreateBotWorkInput {
+  /** Project main conversation that owns the sidebar assignment or skill draft. */
+  projectMainThreadId?: string
   featureSlug?: string
   attachmentSubmission?: import("./contracts").BotAttachmentSubmission
   botId: string
@@ -535,7 +582,7 @@ export type BotWorkInteraction = BotWorkQuestion | BotWorkApproval
 export const GROUP_IMPORT_RECENT_WORK = { limit: 3, days: 30 } as const
 
 export interface BotWorkClient {
-  activityPage?(botId: string, groupId?: string, cursor?: string): Promise<BotWorkPage>
+  activityPage?(botId: string, groupId?: string, cursor?: string, projectMainThreadId?: string): Promise<BotWorkPage>
   recentForGroupImport?(botId: string): Promise<string[]>
   eligibleForGroupImport?(botId: string, workIds: string[]): Promise<string[]>
   pendingQuestions?(botId: string, groupId?: string, workId?: string): Promise<BotWorkInteraction[]>
@@ -545,11 +592,11 @@ export interface BotWorkClient {
   associations?(botId: string): Promise<{ items: import("./work-history").BotWorkAssociation[]; hasMore: boolean }>
   resolveSource?(botId: string, source: import("./work-history").BotWorkHistorySource, projectMainThreadId?: string): Promise<import("./work-history").BotWorkHistoryTarget>
 
-  list(botId: string, cursor?: string, query?: string): Promise<BotWorkPage>
-  get(botId: string, workId: string): Promise<BotWorkItem>
+  list(botId: string, cursor?: string, query?: string, projectMainThreadId?: string): Promise<BotWorkPage>
+  get(botId: string, workId: string, projectMainThreadId?: string): Promise<BotWorkItem>
   markAllRead(botId: string, throughVersion: number): Promise<void>
   /** Historical cards may refer to work that has since been deleted. */
-  summaries(botId: string, workIds: string[], allowMissing?: true): Promise<BotWorkSummary[]>
+  summaries(botId: string, workIds: string[], allowMissing?: true, projectMainThreadId?: string): Promise<BotWorkSummary[]>
   validateSkillWorkspace?(botId: string, target: BotSkillWorkspaceTarget): Promise<void>
   create(input: CreateBotWorkInput): Promise<BotWorkReceipt>
   /** Stop this work and persist the decision to stop automatic dispatch. */
@@ -564,4 +611,9 @@ export interface BotWorkClient {
 }
 export function botWorkBrowserScope(workId: string, botId: string): string {
   return `work-${workId}--${botId}`
+}
+
+/** Project task requests resolve on the host to the task's existing, durable page owner. */
+export function botProjectBrowserScope(threadId: string, botId: string, workId?: string): string {
+  return `project-${threadId}--${botId}${workId === undefined ? "" : `--${workId}`}`
 }

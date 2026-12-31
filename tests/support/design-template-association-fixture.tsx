@@ -1,12 +1,11 @@
-import React, { useEffect, useState } from "react"
+import { useEffect, useState } from "react"
 import { createRoot } from "react-dom/client"
 import type { DesignSystemInfo } from "../../src/shared/design-system"
 import { DesignTemplateSelector } from "../../src/renderer/src/components/design/DesignTemplateSelector"
 import { useDesignTemplateSelection } from "../../src/renderer/src/components/design/use-design-template-selection"
-import { ProductModeNavigation } from "../../src/renderer/src/components/requirement/ProductModeNavigation"
 import { useRequirementStore } from "../../src/renderer/src/components/requirement/requirement-store"
 
-function Picker({
+export function Picker({
   system,
   systems
 }: {
@@ -24,18 +23,18 @@ function Picker({
     </>
   )
 }
-function Fixture() {
+export function Fixture() {
   const systems = (window as unknown as { fixtureSystems: DesignSystemInfo[] }).fixtureSystems
   const [id, setId] = useState("")
   const [shown, setShown] = useState(true)
-  const [activeTab, setActiveTab] = useState<"requirements" | "design">("design")
   useEffect(() => {
-    useRequirementStore.getState().setSystemList(systems)
+    const { setSystemList, setRequirementSystemOptions } = useRequirementStore.getState()
+    setSystemList(systems)
+    setRequirementSystemOptions(systems.map(({ id, name }) => ({ id, name })))
   }, [systems])
   return (
     <>
-      <ProductModeNavigation activeTab={activeTab} onTabChange={setActiveTab} />
-      <div hidden={activeTab !== "design"}>
+      <div>
         <label>
           测试当前设计系统
           <select aria-label="测试当前设计系统" value={id} onChange={(e) => setId(e.target.value)}>

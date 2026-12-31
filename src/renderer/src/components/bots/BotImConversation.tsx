@@ -1,3 +1,8 @@
+import { botChannelPolicy } from "../../../../shared/bots/channel-policy"
+import { ImMentionLabels } from "./ImMentionLabels"
+import { useImSpeakers } from "./use-im-speakers"
+import { ImMessageSpeaker } from "./ImMessageSpeaker"
+import { BotConversationTitle } from "./BotConversationHeader"
 import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
 import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
 import { BotDeliveredFile } from "./BotDeliveredFile"
@@ -9,9 +14,8 @@ import {
   ArrowUpRight,
   Brain,
   ChevronDown,
-  MessageCircle,
+  Settings2,
   Loader2,
-  Square,
   MoreHorizontal,
   PanelRight,
   RefreshCw,
@@ -32,7 +36,10 @@ import type {
 import type { BotImConversation as Conversation } from "../../../../shared/bots/im-channel"
 import type { BotMockFeedEntry } from "../../../../shared/bots/mock-channel"
 import { botErrorMessage } from "@/lib/bot-error-message"
+import { ImGroupQueue, useImGroupQueue } from "./ImGroupQueue"
 import { ImGroupComposer } from "./ImGroupComposer"
+import { GroupStopButton } from "./GroupComposerActions"
+import { useImGroupExecution } from "./use-im-group-execution"
 import type { ImComposerTarget } from "./use-im-group-reply"
 import { refreshBotImHistory } from "@/lib/bot-im-history"
 import { BotAvatar } from "./BotAvatar"
@@ -44,7 +51,8 @@ import { BotTaskBrowser } from "./BotTaskBrowser"
 import { BotWorkAttention } from "./BotWorkAttention"
 import { BotGroupQuestionBody } from "./BotGroupQuestion"
 import { BotWorkQuestions } from "./BotWorkQuestions"
-import { botImBrowserScope } from "../../../../shared/bots/im-channel"
+import { botImBrowserScope, imFileScope } from "../../../../shared/bots/im-channel"
+import { BotFilesPanel } from "./BotFilesPanel"
 import { BotSchedulePanel } from "./BotSchedulePanel"
 import { BotDetailCard, BotDetailRow, BotDetailTabs } from "./BotDetailsPane"
 import { Tabs, TabsContent } from "@/components/ui/tabs"
@@ -127,7 +135,7 @@ export function BotImConversation({
   const publicationMode = configurablePublicationMode(conversation, !!client.im?.setPublicationMode)
   const appView = writableGroup && !!publicationMode
   const imComposer: ImComposerTarget | undefined = writableGroup ? {
-    conversation, intent: appView ? conversation.publicationMode === "sync_conversation" ? "sync" : "app" : "group"
+    conversation, intent: appView ? botChannelPolicy(conversation.publicationMode).conversation ? "sync" : "app" : "group"
   } : undefined
   const headerMode = !appView && !detailOpen && publicationMode ? publicationModeLabels[publicationMode] : undefined
   const executionThreadId = (showExecutionDetails || appView) ? conversation.threadId : undefined
@@ -136,37 +144,17 @@ export function BotImConversation({
     (state) =>
       !state.historyLoading && !state.dehydrated && state.historyConversationPresence !== "unknown"
   )
-  const [stopping, setStopping] = useState(false)
   const [controlError, setControlError] = useState<string | null>(null)
-  const groupTasks = tasks.filter(
-    (task) =>
-      ((task.mockSource?.transport === "im" && task.mockSource.bindingId === conversation.id) ||
-        (appView && task.origin.kind === "user" && task.origin.appGroupBindingId === conversation.id)) &&
-      task.botId === bot.id &&
-      !task.workId &&
-      !("rootWorkId" in task.origin && task.origin.rootWorkId)
-  )
-  const activeTasks = groupTasks.filter((task) =>
-    ["queued", "running", "waiting_user"].includes(task.state)
-  )
   const backgroundBusy = Boolean(
     collaborationPending ||
     (conversation.threadId && backgroundThreads.includes(conversation.threadId))
   )
+  const { groupTasks, activeTasks, execution, stop } = useImGroupExecution(
+    client, conversation, tasks, appView, backgroundBusy, setControlError
+  )
+  const queue = useImGroupQueue(conversation, activeTasks, executionThreadId)
   const pendingGroupTask = !executionThreadId && conversation.state === "active"
     ? activeTasks.find(task => task.state === "waiting_user" && task.threadId === conversation.threadId) : undefined
-  const stop = async () => {
-    if (stopping) return
-    setStopping(true)
-    setControlError(null)
-    try {
-      await client.im!.stopConversation(bot.id, conversation.id)
-    } catch (cause) {
-      if (mounted.current) setControlError(botErrorMessage(cause))
-    } finally {
-      if (mounted.current) setStopping(false)
-    }
-  }
   const [entries, setEntries] = useState<BotMockFeedEntry[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -275,7 +263,7 @@ export function BotImConversation({
   useBotReadState(
     client,
     executionThreadId ? conversation.activity : presented,
-    executionThreadId ? executionReady === true : latestVisible
+    executionThreadId ? executionReady === true && queue.presented : latestVisible
   )
   useLayoutEffect(() => {
     const node = scroll.current
@@ -314,7 +302,8 @@ export function BotImConversation({
       if (mounted.current) setMoreBusy(false)
     }
   }
-  const ordered = [...entries].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+  const speakers = useImSpeakers(client, executionThreadId && !queue.tasks.length ? undefined : conversation)
+  const ordered = executionThreadId ? [] : [...entries].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
   return (
     <>
       <header className="bot-chat-header bot-im-header">
@@ -329,38 +318,25 @@ export function BotImConversation({
             <ArrowLeft size={19} />
           </button>
         </div>
-        <button
-          className="bot-title-pill"
-          onClick={onDetails}
-          aria-label="查看招乎群详情"
-          aria-expanded={detailOpen}
-        >
-          <UsersRound size={22} strokeWidth={1.6} />
+        <BotConversationTitle title={conversation.title} label="查看招乎群详情" open={detailOpen}
+          onToggle={onDetails} channels={{ group: conversation, dm: conversation.ownerDm }}>
+          <UsersRound size={22} strokeWidth={1.6} className="shrink-0" aria-hidden="true" />
           <span>{conversation.title}</span>
-        </button>
-        <button
-          className="bot-icon-button"
-          onClick={onDetails}
-          aria-label={detailOpen ? "关闭群详情" : "打开群详情"}
-          aria-expanded={detailOpen}
-        >
-          <PanelRight size={19} />
-        </button>
+        </BotConversationTitle>
+        <div className="bot-im-header-tools">
+          <button type="button" onClick={onManage} aria-haspopup="dialog"
+            className="bot-icon-button"
+            title={headerMode ? `发群方式：${headerMode}` : "招乎群设置"}
+            aria-label={headerMode ? `发群方式：${headerMode}，打开招乎群设置` : "打开招乎群设置"}>
+            {headerMode && <span className="bot-im-header-mode">{headerMode}<ChevronDown size={13} aria-hidden="true" /></span>}
+            <MoreHorizontal size={17} aria-hidden="true" />
+          </button>
+          <button type="button" className="bot-icon-button" onClick={onDetails}
+            aria-label={detailOpen ? "关闭群详情" : "打开群详情"} aria-expanded={detailOpen}>
+            <PanelRight size={19} />
+          </button>
+        </div>
       </header>
-      <div className="bot-im-context">
-        <span>
-          <span
-            className="bot-im-connection-dot"
-            data-online={conversation.state === "active" && conversation.connected}
-          />
-          {imConversationStatus(conversation)}
-        </span>
-        <button onClick={onManage} aria-haspopup="dialog" aria-label={headerMode ? `发群方式：${headerMode}，管理群接入` : "管理群接入"}>
-          {headerMode
-            ? <>发群方式 · {headerMode}<ChevronDown size={13} aria-hidden="true" /></>
-            : <MoreHorizontal size={17} aria-hidden="true" />}
-        </button>
-      </div>
       {appView && <BotGroupPublicationNotice key={conversation.id} client={client} group={conversation} />}
       {controlError && (
         <div className="bot-notice" role="alert">
@@ -385,6 +361,7 @@ export function BotImConversation({
             client={client}
             botId={bot.id}
             imConversationId={conversation.id}
+            speakerGroup={conversation}
             conversationThreadId={executionThreadId}
             imComposer={imComposer}
             bots={[bot]}
@@ -462,7 +439,8 @@ export function BotImConversation({
           let stateLabel = stateLabels[entry.state]
           if (entry.fromApp && entry.state === "pending") stateLabel = "等待发送"
           if (entry.fromApp && entry.state === "sending") stateLabel = "正在发送"
-          if (entry.retrying) stateLabel = "正在重试发送"
+          if (entry.mentionError) stateLabel = entry.mentionError
+          else if (entry.retrying) stateLabel = "正在重试发送"
           else if (entry.canRetryText === false) stateLabel = "旧记录未注明哪一段发送失败，请先在招乎群核对。"
           else if ((entry.fromApp || entry.kind === "bot") && entry.state === "failed") stateLabel = "发送失败，请检查招乎连接"
           const date = new Date(entry.createdAt).toLocaleDateString()
@@ -475,13 +453,17 @@ export function BotImConversation({
                 <div className="bot-im-message-avatar">
                   {entry.kind === "bot" ? (
                     <BotAvatar color={bot.color} shape={bot.shape} size={26} />
-                  ) : entry.fromApp ? <UserRound size={19} strokeWidth={1.6} /> : (
+                  ) : entry.fromApp ? <UserRound size={19} strokeWidth={1.6} /> : !speakers && (
                     <UsersRound size={19} strokeWidth={1.6} />
                   )}
                 </div>
                 <div className="bot-im-message-content">
                   <div className="bot-group-author">
-                    <span>{entry.fromApp ? "我 · App" : entry.kind === "bot" ? bot.name : "群成员"}</span>
+                    {entry.kind === "user" && !entry.fromApp && speakers
+                      ? <ImMessageSpeaker feed scope={speakers} id={entry.id}
+                          previousId={!newDate && ordered[i - 1].kind === "user" && !ordered[i - 1].fromApp &&
+                            entry.createdAt - ordered[i - 1].createdAt < 30 * 60_000 ? ordered[i - 1].id : undefined} />
+                      : <span>{entry.fromApp ? "我 · App" : entry.kind === "bot" ? bot.name : "群成员"}</span>}
                     <time dateTime={new Date(entry.createdAt).toISOString()}>
                       {new Date(entry.createdAt).toLocaleTimeString([], {
                         hour: "2-digit",
@@ -491,6 +473,7 @@ export function BotImConversation({
                   </div>
                   {entry.text && (
                     <div className="bot-group-bubble bot-im-bubble">
+                      <ImMentionLabels labels={entry.mentionLabels} />
                       {entry.fromApp ? <span className="bot-im-app-text">{entry.text}</span> : <ReactMarkdown
                         remarkPlugins={[remarkGfm]}
                         components={{
@@ -573,33 +556,20 @@ export function BotImConversation({
           查看新消息
         </button>
       )}
-      {(activeTasks.length > 0 || backgroundBusy) && (
-        <div className="bot-im-execution-bar" role="status">
-          <span>
-            {backgroundBusy || activeTasks.some((task) => task.state === "running")
-              ? "正在处理"
-              : activeTasks.some((task) => task.state === "waiting_user")
-                ? "等待你处理"
-                : "等待执行"}
-          </span>
-          <button disabled={stopping} onClick={() => void stop()}>
-            <Square size={13} />
-            {stopping ? "正在停止…" : "停止群内执行"}
-          </button>
-        </div>
-      )}
+      {queue.tasks.length > 0 && <ImGroupQueue queue={queue} speakers={speakers} />}
       {imComposer ? <ImGroupComposer
         key={JSON.stringify([client.hostId, conversation.id, conversation.bindingVersion, appView && conversation.publicationMode])}
-        client={client} botName={bot.name} {...imComposer}
+        client={client} botName={bot.name} execution={execution} {...imComposer}
       /> : (
       <footer className="bot-im-composer-note">
         <UsersRound size={17} strokeWidth={1.5} />
         <span>
           {conversation.state === "revoked"
             ? "接入已解除，历史消息仍可查看"
-            : conversation.contextMode === "reuse_bot_thread" ? "请在本群招乎连接中解除旧连接，再重新接入。"
+            : conversation.contextMode === "reuse_bot_thread" ? "请在招乎群设置中解除旧连接，再重新接入。"
             : bot.archived || bot.deleting ? "此 Bot 已停用，历史消息仍可查看" : "请在招乎群内 @机器人继续交流"}
         </span>
+        {execution && <GroupStopButton execution={execution} />}
       </footer>)}
     </>
   )
@@ -643,7 +613,10 @@ export function BotImConversationDetails({
   schedules?: BotSchedule[]
   onBack(): void
 }) {
-  const [view, setView] = useState<"details" | "memory" | "computer">("details")
+  const [view, setView] = useState<"details" | "memory" | "files" | "computer">("details")
+  const filesAvailable = !!client.im?.listGroupFiles && !!imFileScope(conversation) &&
+    conversation.botId === bot.id && conversation.threadId !== bot.threadId && !bot.archived && !bot.deleting
+  const tab = view === "memory" || (view === "files" && !filesAvailable) ? "details" : view
   const memoryTriggerRef = useRef<HTMLButtonElement>(null)
   const returnToDetails = () => {
     setView("details")
@@ -651,6 +624,8 @@ export function BotImConversationDetails({
   }
   const mainLabel = workOpen ? "返回群主对话" : bot.threadContext?.groupScopeId ? "前往 Bot 主对话" : "前往私人主对话"
   const publicationMode = configurablePublicationMode(conversation, !!client.im?.setPublicationMode)
+  const managesMembers = conversation.state === "active" && conversation.contextMode !== "reuse_bot_thread" &&
+    !conversation.spaceProjectId && conversation.bindingVersion !== undefined && client.im?.searchGroupMembers && !bot.archived && !bot.deleting
   const connectionSummary = publicationMode
     ? `${conversation.connected ? "已连接招乎" : "离线"} · ${publicationModeLabels[publicationMode]}`
     : imConversationStatus(conversation)
@@ -666,10 +641,10 @@ export function BotImConversationDetails({
         <h2 title={conversation.title}>{conversation.title}</h2>
         <span className="bot-im-type-label">招乎群聊 · {conversation.state === "revoked" ? "已解除接入" : conversation.contextMode === "connect_current" ? "已接到 Bot 主对话" : conversation.contextMode === "reuse_bot_thread" ? "与 App 主对话共享" : "群专属对话"}</span>
       </div>
-      <Tabs value={view === "memory" ? "details" : view} onValueChange={tab => {
-        if (tab === "computer" || tab === "details") setView(tab)
+      <Tabs value={tab} onValueChange={tab => {
+        if (tab === "computer" || tab === "details" || tab === "files") setView(tab)
       }}>
-        <BotDetailTabs label="招乎群详情导航" tabs={["details", "computer"]}
+        <BotDetailTabs label="招乎群详情导航" tabs={filesAvailable ? ["details", "files", "computer"] : ["details", "computer"]}
           onDetails={view === "memory" ? returnToDetails : undefined} />
         <TabsContent value="details" className="mt-0">
           {view === "memory" ? (
@@ -685,8 +660,8 @@ export function BotImConversationDetails({
                   onClick={workOpen ? onBack : onMain} />
                 <BotDetailRow ref={memoryTriggerRef} icon={<Brain size={16} aria-hidden="true" />}
                   label="管理记忆" description="Bot 共享记忆与本群记忆" onClick={() => setView("memory")} />
-                <BotDetailRow label="本群招乎连接" icon={<MessageCircle size={16} aria-hidden="true" />}
-                  description={connectionSummary} aria-haspopup="dialog" onClick={onManage} />
+                <BotDetailRow label="招乎群设置" icon={<Settings2 size={16} aria-hidden="true" />}
+                  description={[connectionSummary, conversation.ownerDm && "招乎私聊", managesMembers && "群成员"].filter(Boolean).join(" · ")} aria-haspopup="dialog" onClick={onManage} />
               </BotDetailCard>
               {recentActivity}
               <BotWorkPanel
@@ -701,6 +676,7 @@ export function BotImConversationDetails({
                 onSelect={(id) => (id ? onWork(id) : onBack())}
                 onBack={onBack}
                 groupId={conversation.id}
+                speakerGroup={conversation}
                 readOnlyGroup={conversation.state !== "active"}
                 heading="群内任务"
                 backLabel="返回群聊"
@@ -720,6 +696,10 @@ export function BotImConversationDetails({
             </div>
           )}
         </TabsContent>
+        {filesAvailable && <TabsContent value="files" className="mt-0">
+          <BotFilesPanel bot={bot} client={client} imGroup={conversation}
+            refreshKey={String(conversation.activity.version)} />
+        </TabsContent>}
         <TabsContent value="computer" className="mt-0">
           <BotTaskBrowser client={client} botId={bot.id}
             mainScope={botImBrowserScope(conversation.id, bot.id)}

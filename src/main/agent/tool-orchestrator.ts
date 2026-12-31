@@ -1,3 +1,4 @@
+import type { ConversationSubject } from "../../shared/conversation-subject"
 /**
  * Tool Orchestrator: approval + sandbox + retry pipeline.
  *
@@ -12,7 +13,9 @@
 import { randomUUID } from "crypto"
 import { lstat, realpath } from "fs/promises"
 import path from "path"
+import { rejectedCommand } from "./command-receipt"
 import { ApprovalStore } from "./approval-store"
+import { ToolQueueBusy } from "./tool-admission"
 import {
   assessCommandSafety,
   containsIndirectGitPush,
@@ -290,7 +293,7 @@ export class ToolOrchestrator {
     private sandboxEscapeAllowed: boolean = true,
     /** Thread workspace boundary; execute() cwd may be a nested shell directory. */
     private workspacePath?: string,
-    private taskCommit?: { threadId: string; canReview: () => boolean }
+    private taskCommit?: { threadId: string; subject?: ConversationSubject; canReview: () => boolean }
   ) {}
 
   /**
@@ -425,7 +428,7 @@ export class ToolOrchestrator {
         )
         const decision = this.mapDecisionToReview(approval.type)
         if (decision === "denied" || decision === "abort" || execution?.signal.aborted) {
-          return { output: "Command rejected by user.", exitCode: 1, truncated: false }
+          return rejectedCommand()
         }
         return rawExecute(command, sandboxMode, cwd)
       }
@@ -516,11 +519,7 @@ export class ToolOrchestrator {
       )
 
       if (decision === "denied" || decision === "abort") {
-        return {
-          output: "Command rejected by user.",
-          exitCode: 1,
-          truncated: false
-        }
+        return rejectedCommand()
       }
 
       // 6. Execute (with sandbox), then offer a one-shot bypass prompt if the failure
@@ -573,12 +572,12 @@ export class ToolOrchestrator {
       "commit"
     )
     const binding = this.taskCommit
-      ? await (await import("../services/task-commit-binding")).readTaskCommitBinding(this.taskCommit.threadId)
+      ? await (await import("../services/task-commit-binding")).readTaskCommitBinding(this.taskCommit.subject ?? this.taskCommit.threadId)
       : null
     let commitBoundary = workspaceBoundary
     if (gitCommandCwdError && binding && this.taskCommit) {
       const { resolveTaskCommitTarget } = await import("../services/task-commit-target")
-      const target = await resolveTaskCommitTarget(this.taskCommit.threadId, workspaceBoundary,
+      const target = await resolveTaskCommitTarget(this.taskCommit.subject ?? this.taskCommit.threadId, workspaceBoundary,
         gitCommandCwd, binding.version)
       if (!("error" in target) && target.external) commitBoundary = target.gitRoot
     }
@@ -696,6 +695,7 @@ export class ToolOrchestrator {
       const { tryTaskBoundCommit } = await import("../services/task-commit-request")
       const outcome = await tryTaskBoundCommit({
         threadId: this.taskCommit.threadId,
+        subject: this.taskCommit.subject,
         binding,
         target: operationTarget,
         files: suggestedCommitFilePaths,
@@ -891,7 +891,10 @@ export class ToolOrchestrator {
       allowed_decisions: ["approve", "reject"],
       allowed_approval_types: ["approve", "reject"]
     }
-    const approval = await this.requestShellApproval(request, execution?.signal)
+    const approval = await this.requestShellApproval(request, execution?.signal).catch(error => {
+      if (!(error instanceof ToolQueueBusy)) throw error
+      return { type: "reject" as const }
+    })
     const decision = this.mapDecisionToReview(approval.type)
     if (decision === "denied" || decision === "abort" || execution?.signal.aborted) {
       // Surface the original sandbox failure to the agent so it can adjust its plan.

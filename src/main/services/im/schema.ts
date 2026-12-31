@@ -1,3 +1,4 @@
+import { runSchemaMigration } from "../../db/schema-migration"
 import { observeImDeliveryOrder } from "./delivery-order"
 import type { Database as SqlJsDatabase } from "sql.js"
 
@@ -480,6 +481,51 @@ export function ensureImServiceSchema(database: SqlJsDatabase): void {
     create: createRemoteApprovalAuditTable
   })
 
+  runSchemaMigration(database, "im-design-targets-v1", () => {
+    const tables = [
+      {
+        name: "im_targets",
+        columns: "target_id, conversation_key, kind, thread_id, binding_id, grant_id, grant_version, project_id, feature_slug, project_name, feature_title, thread_title, workspace_path, state, suspend_reason, created_at, updated_at",
+        transform: (sql: string) => sql
+          .replace("'inbox', 'feature', 'thread'", "'inbox', 'feature', 'thread', 'design'")
+          .replace("UNIQUE(conversation_key, thread_id)", "UNIQUE(conversation_key, subject_kind, thread_id)")
+          .replace("UNIQUE(binding_id)", "UNIQUE(binding_id), CHECK((kind = 'design') = (subject_kind = 'design'))"),
+        extra: "workspace_revision INTEGER,"
+      },
+      {
+        name: "im_thread_grants",
+        columns: "grant_id, principal_id, conversation_key, thread_id, title_snapshot, state, grant_version, suspend_reason, created_at, updated_at, revoked_at",
+        transform: (sql: string) => sql
+          .replace("thread_id TEXT NOT NULL UNIQUE", "thread_id TEXT NOT NULL")
+          .replace("revoked_at INTEGER", "revoked_at INTEGER, UNIQUE(subject_kind, thread_id)"),
+        extra: "workspace_revision INTEGER,"
+      },
+      {
+        name: "im_session_links",
+        columns: "code, principal_id, conversation_key, thread_id, target_kind, target_label, created_at",
+        transform: (sql: string) => sql.replace(
+          "UNIQUE(principal_id, conversation_key, thread_id)",
+          "UNIQUE(principal_id, conversation_key, subject_kind, thread_id, link_generation)"
+        ),
+        extra: "link_generation INTEGER NOT NULL DEFAULT 0, invalidated_at INTEGER,"
+      }
+    ]
+    for (const { name, columns, transform, extra } of tables) {
+      const definition = tableDefinition(database, name)
+      if (!definition) throw new Error(`Missing IM table: ${name}`)
+      const sql = transform(definition).replace("(", `(
+        subject_kind TEXT NOT NULL DEFAULT 'thread' CHECK(subject_kind IN ('thread','design')),
+        ${extra}
+      `)
+      database.run(`ALTER TABLE ${name} RENAME TO ${name}_before_subject`)
+      database.run(sql)
+      database.run(`INSERT INTO ${name} (${columns}) SELECT ${columns} FROM ${name}_before_subject`)
+      database.run(`DROP TABLE ${name}_before_subject`)
+    }
+    ensureColumn(database, "im_remote_approval_audit", "subject_kind", "TEXT NOT NULL DEFAULT 'thread'")
+  })
+  database.run("CREATE INDEX IF NOT EXISTS idx_im_session_link_route ON im_session_links(conversation_key,code)")
+  database.run("CREATE INDEX IF NOT EXISTS idx_im_design_targets_subject ON im_targets(subject_kind, thread_id)")
   database.run(
     "CREATE INDEX IF NOT EXISTS idx_im_targets_conversation ON im_targets(conversation_key, state)"
   )

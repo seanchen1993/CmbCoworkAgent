@@ -1,4 +1,4 @@
-import { isForbiddenDesignHostPath } from "./page-assets"
+import { isForbiddenDesignHostPath } from "./page-assets.ts"
 import fs from "node:fs"
 import path from "node:path"
 import { parse } from "parse5"
@@ -7,7 +7,7 @@ import {
   DEFAULT_PACKAGE_SIZE_LIMITS,
   normalizePackageRelativePath,
   type PackageSizeLimits
-} from "./streaming-zip"
+} from "./streaming-zip.ts"
 
 export interface ExtractedReference {
   reference: string
@@ -328,7 +328,8 @@ export function copySingleHtmlWithDependencies(
 export function auditPackageDependencies(
   filesRoot: string,
   entryPath: string,
-  files: string[]
+  files: string[],
+  htmlOverride?: string
 ): PackageDependencyAuditResult {
   const fileSet = new Set(files)
   const fileLower = new Set(files.map((item) => item.toLowerCase()))
@@ -366,8 +367,8 @@ export function auditPackageDependencies(
   }
 
   const entryFile = path.join(filesRoot, entryPath)
-  if (fs.existsSync(entryFile) && fs.statSync(entryFile).isFile()) {
-    const html = fs.readFileSync(entryFile, "utf8")
+  if (htmlOverride !== undefined || (fs.existsSync(entryFile) && fs.statSync(entryFile).isFile())) {
+    const html = htmlOverride ?? fs.readFileSync(entryFile, "utf8")
     for (const item of extractHtmlReferences(html)) {
       const parsed = stripReferenceQueryAndDecode(item.reference)
       if (parsed.remote) {

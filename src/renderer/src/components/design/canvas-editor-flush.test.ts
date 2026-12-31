@@ -42,3 +42,16 @@ describe("cross-origin editor flush", () => {
     await expect(flushing).rejects.toThrow("无法确认")
   })
 })
+
+it("waits for the tracked database save even if the editor acknowledges first", async () => {
+  const bridge = new CanvasEditorFlush()
+  bridge.ready = true
+  let rejectSave!: (error: Error) => void
+  bridge.track(new Promise((_resolve, reject) => { rejectSave = reject }))
+  const flushing = bridge.flush(id => {
+    bridge.reply(id)
+    return true
+  })
+  rejectSave(new Error("保存失败"))
+  await expect(flushing).rejects.toThrow("保存失败")
+})

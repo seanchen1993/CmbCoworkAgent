@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from "fs"
+import { execFileSync } from "node:child_process"
 import { tmpdir } from "os"
 import { join } from "path"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
@@ -56,6 +57,68 @@ afterAll(async () => {
 })
 
 describe("thread database narrow projections", () => {
+  it("only skips startup Workers for a proven empty transcript at the current read", ({ onTestFinished }) => {
+    const read = threadDb.getSubagentTranscriptStartupSource
+    const db = threadDb.getDb()
+    db.run("SAVEPOINT startup_source_probe")
+    onTestFinished(() => {
+      db.run("ROLLBACK TO startup_source_probe; RELEASE startup_source_probe")
+    })
+    const threadId = "startup-source-probe"
+    expect(read(threadId)).toBe("missing")
+    db.run("INSERT INTO threads (thread_id, created_at, updated_at, status) VALUES (?, 1, 1, 'idle')", [threadId])
+    expect(read(threadId)).toBe("empty")
+    const setValues = (value: string) =>
+      db.run("UPDATE threads SET thread_values = ? WHERE thread_id = ?", [value, threadId])
+    setValues('{"messageTimes":{"m":1}}')
+    expect(read(threadId)).toBe("empty")
+    db.run(
+      "INSERT INTO thread_subagent_buckets (thread_id, subagent_id, updated_at) VALUES (?, 'worker', 1)",
+      [threadId]
+    )
+    expect(read(threadId)).toBe("buckets") // even an empty bucket has a visible subagent ID
+    for (const value of ['{"\\u0073ubagentTranscripts":null}', '{"subagentTranscripts":{}}', "{broken"]) {
+      setValues(value)
+      expect(read(threadId)).toBe("check-legacy")
+    }
+    setValues(LARGE_THREAD_VALUES)
+    const parse = vi.spyOn(JSON, "parse")
+    try {
+      expect(read(threadId)).toBe("check-legacy")
+      expect(parse).not.toHaveBeenCalled()
+    } finally {
+      parse.mockRestore()
+    }
+  })
+
+  it("looks up a large legacy value without materializing it in SQLite", () => {
+    const prepare = vi.spyOn(threadDb.getDb(), "prepare")
+    let sql: string
+    try {
+      expect(threadDb.getSubagentTranscriptStartupSource(TARGET_THREAD_ID)).toBe("check-legacy")
+      sql = prepare.mock.calls[0][0]
+    } finally {
+      prepare.mockRestore()
+    }
+
+    // SQLite's hard heap limit is process-wide. A separate reader can service
+    // this query with a small page cache, but cannot allocate the 16 MiB TEXT.
+    const probe = `
+      const { DatabaseSync } = require("node:sqlite")
+      const [file, sql] = process.argv.slice(1)
+      const seed = new DatabaseSync(file)
+      seed.exec("CREATE TABLE threads(thread_id TEXT PRIMARY KEY, thread_values TEXT);" +
+        "CREATE TABLE thread_subagent_buckets(thread_id TEXT, subagent_id TEXT, PRIMARY KEY(thread_id,subagent_id));" +
+        "INSERT INTO threads VALUES('large',cast(zeroblob(16777216) AS TEXT))")
+      seed.close()
+      const reader = new DatabaseSync(file, { readOnly: true })
+      reader.exec("PRAGMA cache_size=-128; PRAGMA hard_heap_limit=2097152")
+      require("node:assert/strict").equal(reader.prepare(sql).get("large").small_values, null)
+      reader.close()
+    `
+    execFileSync(process.execPath, ["-e", probe, join(temporaryDirectory, "bounded.sqlite"), sql])
+  })
+
   it("keeps 20k-thread list, core reads, and metadata updates away from thread_values", () => {
     const database = threadDb.getDb()
     const originalPrepare = database.prepare

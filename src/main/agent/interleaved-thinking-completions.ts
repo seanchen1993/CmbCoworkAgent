@@ -1,6 +1,8 @@
 import type { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager"
 import type { BaseMessage } from "@langchain/core/messages"
 import type { ChatGenerationChunk, ChatResult } from "@langchain/core/outputs"
+import { TrackedChatCompletions } from "./model-stream-activity"
+import { repetitionStream } from "./model-repetition-stream"
 import {
   ChatOpenAICompletions,
   convertMessagesToCompletionsMessageParams,
@@ -43,7 +45,7 @@ function extractReasoningText(reasoning: unknown): string {
   return ""
 }
 
-function extractReasoningFromRecord(record: Record<string, unknown>): string {
+export function extractReasoningFromRecord(record: Record<string, unknown>): string {
   const additionalKwargs = asRecord(record.additional_kwargs)
   return extractReasoningText(
     record.reasoning ??
@@ -137,7 +139,46 @@ function mergeReasoningIntoContent(content: unknown, reasoning: unknown): string
   return contentText ? `${reasoningBlock}\n${contentText}` : reasoningBlock
 }
 
-export class ToolCallAwareChatOpenAICompletions extends ChatOpenAICompletions {
+export class ToolCallAwareChatOpenAICompletions extends TrackedChatCompletions {
+  override completionWithRetry(
+    request: OpenAIClient.Chat.ChatCompletionCreateParamsStreaming,
+    requestOptions?: OpenAIClient.RequestOptions
+  ): Promise<AsyncIterable<OpenAIClient.Chat.Completions.ChatCompletionChunk>>
+  override completionWithRetry(
+    request: OpenAIClient.Chat.ChatCompletionCreateParamsNonStreaming,
+    requestOptions?: OpenAIClient.RequestOptions
+  ): Promise<OpenAIClient.Chat.ChatCompletion>
+  override completionWithRetry(
+    request: OpenAIClient.Chat.ChatCompletionCreateParams,
+    requestOptions?: OpenAIClient.RequestOptions
+  ) {
+    if (!request.stream) return super.completionWithRetry(request, requestOptions)
+    const stream = super.completionWithRetry(request, requestOptions)
+    const attempt = repetitionStream.getStore()
+    return attempt
+      ? stream.then((source) => attempt.monitor(source, extractReasoningFromRecord))
+      : stream
+  }
+
+  override _streamResponseChunks(
+    messages: BaseMessage[],
+    options: this["ParsedCallOptions"],
+    runManager?: CallbackManagerForLLMRun
+  ): AsyncGenerator<ChatGenerationChunk> {
+    const stream = super._streamResponseChunks(messages, options, runManager)
+    const attempt = repetitionStream.getStore()
+    const chunks = attempt?.options.chunks
+    if (!attempt || !chunks) return stream
+    // LangGraph forwards this same object in messages mode, including usage
+    // chunks. A provider id can repeat across attempts and is not a safe key.
+    return (async function* () {
+      for await (const chunk of stream) {
+        chunks.set(chunk.message, attempt.draft)
+        yield chunk
+      }
+    })()
+  }
+
   override _convertCompletionsDeltaToBaseMessageChunk(
     ...args: Parameters<ChatOpenAICompletions["_convertCompletionsDeltaToBaseMessageChunk"]>
   ): ReturnType<ChatOpenAICompletions["_convertCompletionsDeltaToBaseMessageChunk"]> {

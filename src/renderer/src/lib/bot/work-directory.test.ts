@@ -85,11 +85,14 @@ function fixture(withIm = true) {
     return row
   })
   const conversationWorks = vi.fn<NonNullable<NonNullable<BotClient["im"]>["conversationWorks"]>>()
-  const client = { hostId: "local", subscribe: () => () => {}, works: { list, summaries, get },
+  const activityPage = vi.fn(async () => ({ priority: [], items: later, nextCursor: null }))
+  const client = { hostId: "local", subscribe: () => () => {}, works: { list, activityPage, summaries, get },
     im: withIm ? { conversationWorks } : undefined } as unknown as BotClient
-  const render = (selectedId: string | null = null, revision = 0, audience = "desktop", previewId?: string) => {
+  const render = (selectedId: string | null = null, revision = 0, audience = "desktop", previewId?: string,
+    project?: string, source: "activity" | "directory" = "directory") => {
     hooks.cursor = 0
-    const result = useBotWorks(client, "bot", selectedId, revision, audience, previewId)
+    const result = useBotWorks(client, "bot", selectedId, revision, audience, previewId,
+      project ? `space:${project}` : undefined, source, project && `main-${project}`)
     for (const effect of hooks.effects.splice(0)) effect()
     return result
   }
@@ -97,8 +100,32 @@ function fixture(withIm = true) {
     await render(selectedId, revision, audience).refresh()
     return render(selectedId, revision, audience)
   }
-  return { firstPage, later, rows, list, conversationWorks, summaries, get, render, refresh }
+  return { firstPage, later, rows, list, activityPage, conversationWorks, summaries, get, render, refresh }
 }
+
+it("filters mixed project replies and clears stale previews before rendering a different project", async () => {
+  const { firstPage, later, list, activityPage, get, summaries, render } = fixture()
+  const a = Object.assign(firstPage[0], { spaceId: "a", parentThreadId: "main-a" })
+  const b = Object.assign(firstPage[1], { spaceId: "b", parentThreadId: "main-b" })
+  const old = Object.assign(later[0], { spaceId: "a", parentThreadId: "main-a" })
+  const view = (project: string) => render(a.id, 0, "desktop", old.id, project)
+  await view("a").refresh()
+  expect(list).toHaveBeenCalledWith("bot", undefined, "", "main-a")
+  expect(get).toHaveBeenCalledWith("bot", old.id, "main-a")
+  expect(view("a").items).toEqual([a])
+  expect(view("a").preview).toEqual(old)
+  await view("a").more()
+  await view("a").refresh()
+  expect(summaries).toHaveBeenCalledWith("bot", [old.id], true, "main-a")
+  expect(view("a").items).toEqual([a, old])
+  expect(view("b")).toMatchObject({ items: [], preview: null, selected: null })
+  await view("b").refresh()
+  expect(view("b")).toMatchObject({ items: [b], preview: null, selected: null })
+  const activity = () => render(null, 0, "desktop", undefined, "a", "activity")
+  await activity().refresh()
+  expect(activityPage).toHaveBeenCalledWith("bot", undefined, undefined, "main-a")
+  expect(activity().items).toEqual([old])
+})
 
 it("keeps the open task selected when another task cannot be previewed", async () => {
   const { firstPage: [active], render } = fixture()

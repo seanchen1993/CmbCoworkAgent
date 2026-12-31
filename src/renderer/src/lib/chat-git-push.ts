@@ -5,6 +5,8 @@ export async function runChatGitPush(options: {
   requestId: string
   worktreePath?: string
   autoApproved: boolean
+  design?: boolean
+  approvalThreadId?: string
   visibleThread: { current: string | null }
   interrupt: () => void
 }) {
@@ -18,9 +20,10 @@ export async function runChatGitPush(options: {
     options.interrupt()
   }
   const sandbox = window.api.sandbox
-  const stopCancel = sandbox.onApprovalCancel(threadId, cancel)
-  const stopTimeout = sandbox.onApprovalTimeout(threadId, cancel)
-  const stopResolved = sandbox.onApprovalResolved(threadId, (event) => {
+  const approvalThreadId = options.approvalThreadId ?? threadId
+  const stopCancel = sandbox.onApprovalCancel(approvalThreadId, cancel)
+  const stopTimeout = sandbox.onApprovalTimeout(approvalThreadId, cancel)
+  const stopResolved = sandbox.onApprovalResolved(approvalThreadId, (event) => {
     if (event.decision === "reject") cancel(event)
   })
   try {
@@ -28,7 +31,8 @@ export async function runChatGitPush(options: {
       {
         threadId,
         label: worktreePath || "当前仓库",
-        target: { worktreePath, approvalRequestId: requestId }
+        target: { worktreePath, approvalRequestId: requestId,
+          designPush: options.design, designAutoApproved: options.design && options.autoApproved }
       },
       {
         controller,

@@ -15,13 +15,15 @@ import { dirname, join } from "node:path"
 import builder from "electron-builder"
 import afterPack from "./after-pack.js"
 import canvasManifest from "./design-canvas-manifest.cjs"
+import { makeMachO, writeBundlePlist, writeBundleRuntime } from "./test-helpers/macos.mjs"
 
 const { Arch } = builder
 
 function fixture(t, platform = "darwin") {
   const root = mkdtempSync(join(tmpdir(), "after-pack-"))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  const resources = join(root, "CMBDevClaw.app/Contents/Resources")
+  const bundle = join(root, "CMBDevClaw.app")
+  const resources = join(bundle, "Contents/Resources")
   const pty = join(resources, "app.asar.unpacked/node_modules/node-pty")
   const put = (file, contents = "fixture", mode = 0o644) => {
     mkdirSync(dirname(file), { recursive: true })
@@ -29,14 +31,26 @@ function fixture(t, platform = "darwin") {
     return file
   }
   const native = (directory, helper = true) => {
-    put(join(pty, directory, "pty.node"))
-    return helper ? put(join(pty, directory, "spawn-helper")) : null
+    const header = makeMachO({
+      arch: directory.endsWith("darwin-x64") ? "x64" : "arm64",
+      version: "11.0"
+    })
+    put(join(pty, directory, "pty.node"), header)
+    return helper ? put(join(pty, directory, "spawn-helper"), header) : null
   }
-  const rg = put(join(resources, "bin/darwin/rg"))
-  const canvas = join(platform === "darwin" ? resources : join(root, "resources"), "design-canvas")
+  if (platform === "darwin") {
+    writeBundlePlist(t, bundle)
+    writeBundleRuntime(bundle)
+    put(join(bundle, "Contents/MacOS/CMBDevClaw"), makeMachO(), 0o755)
+  }
+  const rg = put(join(resources, "bin/darwin/rg"), platform === "darwin" ? makeMachO() : "fixture")
+  const platformResources = platform === "darwin" ? resources : join(root, "resources")
+  const worker = join(platformResources, "app.asar.unpacked/out/main/design-canvas-plugin-worker.js")
+  const canvas = join(platformResources, "design-canvas")
   const wasm = "assets/canvaskit-test.wasm"
+  const quickJsWasm = "assets/emscripten-module-test.wasm"
   const files = Object.entries({
-    "index.html": "<!doctype html>", "decoder.html": "<!doctype html>", "compile-dom.html": "<!doctype html>", "export-codegen.html": "<!doctype html>", [wasm]: "test wasm",
+    "index.html": "<!doctype html>", "decoder.html": "<!doctype html>", "compile-dom.html": "<!doctype html>", "export-codegen.html": "<!doctype html>", "interactive-preview.html": "<!doctype html>", [wasm]: "test wasm", [quickJsWasm]: "quickjs wasm",
     "assets/taffy-test.wasm": "test taffy", "assets/harfbuzz-test.wasm": "test harfbuzz"
   }).map(
     ([path, value]) => {
@@ -48,7 +62,8 @@ function fixture(t, platform = "darwin") {
       }
     }
   )
-  put(join(canvas, "manifest.json"), JSON.stringify({ version: 1, files }))
+  put(join(canvas, "manifest.json"), JSON.stringify({ version: 1, files, required: { quickjsWasm: quickJsWasm } }))
+  put(worker, "worker")
   const context = {
     appOutDir: root,
     arch: Arch.arm64,
@@ -112,7 +127,7 @@ test("routes a Windows target to the task-commit Git installer", async (t) => {
 for (const target of ["darwin", "win32", "linux"]) {
   test(`accepts a complete canvas resource manifest on ${target}`, (t) => {
     const f = fixture(t, target)
-    assert.equal(canvasManifest.verifyDesignCanvasResources(dirname(f.canvas)).size, 7)
+    assert.equal(canvasManifest.verifyDesignCanvasResources(dirname(f.canvas)).size, 9)
   })
   test(`rejects a missing decoder entry on ${target}`, async (t) => {
     const f = fixture(t, target)
@@ -121,6 +136,14 @@ for (const target of ["darwin", "win32", "linux"]) {
     manifest.files = manifest.files.filter((file) => file.path !== "decoder.html")
     writeFileSync(path, JSON.stringify(manifest))
     await assert.rejects(afterPack(f.context), /missing decoder\.html/)
+  })
+  test(`rejects a missing interactive preview entry on ${target}`, async (t) => {
+    const f = fixture(t, target)
+    const path = join(f.canvas, "manifest.json")
+    const manifest = JSON.parse(readFileSync(path, "utf8"))
+    manifest.files = manifest.files.filter((file) => file.path !== "interactive-preview.html")
+    writeFileSync(path, JSON.stringify(manifest))
+    await assert.rejects(afterPack(f.context), /missing interactive-preview\.html/)
   })
   test(`rejects a missing DOM compiler entry on ${target}`, async (t) => {
     const f = fixture(t, target)
@@ -148,6 +171,32 @@ for (const target of ["darwin", "win32", "linux"]) {
     const f = fixture(t, target)
     writeFileSync(join(f.canvas, f.wasm), "edit wasm")
     await assert.rejects(afterPack(f.context), /hash mismatch.*canvaskit-test\.wasm/)
+  })
+  test(`rejects a missing required QuickJS WASM on ${target}`, async (t) => {
+    const f = fixture(t, target)
+    const path = join(f.canvas, "manifest.json")
+    const manifest = JSON.parse(readFileSync(path, "utf8"))
+    delete manifest.required.quickjsWasm
+    writeFileSync(path, JSON.stringify(manifest))
+    await assert.rejects(afterPack(f.context), /required\.quickjsWasm/)
+  })
+  test(`rejects an invalid required QuickJS WASM path on ${target}`, async (t) => {
+    const f = fixture(t, target)
+    const path = join(f.canvas, "manifest.json")
+    const manifest = JSON.parse(readFileSync(path, "utf8"))
+    manifest.required.quickjsWasm = "../escape.wasm"
+    writeFileSync(path, JSON.stringify(manifest))
+    await assert.rejects(afterPack(f.context), /required\.quickjsWasm/)
+  })
+  test(`rejects a tampered required QuickJS WASM on ${target}`, async (t) => {
+    const f = fixture(t, target)
+    writeFileSync(join(f.canvas, "assets/emscripten-module-test.wasm"), Buffer.alloc(Buffer.byteLength("quickjs wasm"), 0x7f))
+    await assert.rejects(afterPack(f.context), /hash mismatch.*emscripten-module-test\.wasm/)
+  })
+  test(`rejects a missing unpacked plugin worker on ${target}`, async (t) => {
+    const f = fixture(t, target)
+    rmSync(join(dirname(f.canvas), "app.asar.unpacked/out/main/design-canvas-plugin-worker.js"))
+    await assert.rejects(afterPack(f.context), /Missing unpacked canvas plugin worker/)
   })
 }
 

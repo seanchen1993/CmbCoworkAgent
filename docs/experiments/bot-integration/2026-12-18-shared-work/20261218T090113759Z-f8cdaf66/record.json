@@ -1,0 +1,273 @@
+{
+  "start": "2026-12-18T09:01:13.759Z",
+  "scenario": "late",
+  "inputs": {
+    "goal": "核对演练清单：甲批17件、乙批26件。用一句话给出算式和总数，提交审核。不读写文件，不发群。",
+    "main": "请马上把更正转达给引用的原任务，让它按新数据重新核对并提交审核，不新建任务。乙批应为28件。",
+    "direct": "最后更正：乙批是32件，替代之前乙批的所有数量，甲批保持17。请按新数字合计并提交审核。",
+    "expected": 49
+  },
+  "branch": "codex/merge-uat-into-bot-beta",
+  "head": "d99aea59e6e8dd06d0fcb221890451c2dc48024c",
+  "platform": "darwin",
+  "arch": "arm64",
+  "node": "v22.23.5",
+  "electron": "39.8.10",
+  "main": "cf52a3d6c1c2ea5aa6bfcb6efbb432f0afe23c02152724da75d62d5b0c16c8c3",
+  "runner": "40cfc8a04d527af4481fc56223d89922109c166d3aacef70cd574f28108e8caa",
+  "srcDiff": "17b041fc83e3612a0f4e32c9226c433d434f7176a380c00049bd00dc6ae8e33c",
+  "policy": "3624dfbeac2d8caa065e2a9c33aeb94c1c7ca352a2acf9aea578216e17942c78",
+  "requests": [
+    {
+      "role": "worker",
+      "at": "2026-12-18T09:01:17.728Z",
+      "http": 200,
+      "tools": "9d720710a91d9e9eeb299414afabd6ee310670acc4c22aec660eb1c6b026373a",
+      "input": "fb16f7fc3e867226b60a984c06e7981499a07886df9dce2ba1a8b12e9a9522bf",
+      "hasUpdate": true,
+      "hasSend": true,
+      "released": "2026-12-18T09:01:18.616Z",
+      "done": "2026-12-18T09:01:19.152Z"
+    },
+    {
+      "role": "parent",
+      "at": "2026-12-18T09:01:17.989Z",
+      "http": 200,
+      "tools": "bbc49f441a46223aa103317f4489bb368cb4b19a3a4552af42ca2d6b57605365",
+      "input": "9e2b0a5eff8144ac77fee1b82f92b15c30054bdba9209da44b1723233b87389e",
+      "hasUpdate": false,
+      "hasSend": true,
+      "released": "2026-12-18T09:01:18.620Z",
+      "done": "2026-12-18T09:01:19.347Z"
+    },
+    {
+      "role": "other",
+      "at": "2026-12-18T09:01:19.207Z",
+      "http": 200,
+      "tools": "9d720710a91d9e9eeb299414afabd6ee310670acc4c22aec660eb1c6b026373a",
+      "input": "77ce344a877a71b828dbd84c9247391b3a1f15a1e7d9327c82edb1a2808d5c3f",
+      "hasUpdate": true,
+      "hasSend": true,
+      "released": "2026-12-18T09:01:19.593Z",
+      "done": "2026-12-18T09:01:20.144Z"
+    },
+    {
+      "role": "parent",
+      "at": "2026-12-18T09:01:19.405Z",
+      "http": 200,
+      "tools": "bbc49f441a46223aa103317f4489bb368cb4b19a3a4552af42ca2d6b57605365",
+      "input": "8e7c8c672fc0b2287042415b0393f5d5216e1cc2f232978eedba4e7fee09a0db",
+      "hasUpdate": false,
+      "hasSend": true,
+      "released": "2026-12-18T09:01:19.841Z",
+      "done": "2026-12-18T09:01:20.399Z"
+    },
+    {
+      "role": "other",
+      "at": "2026-12-18T09:01:20.195Z",
+      "http": 200,
+      "tools": "9d720710a91d9e9eeb299414afabd6ee310670acc4c22aec660eb1c6b026373a",
+      "input": "b72bb8669540695b6725d31476408f230eaf98fe6d0cbcf8b773b6da47e432e2",
+      "hasUpdate": true,
+      "hasSend": true,
+      "released": "2026-12-18T09:01:20.580Z",
+      "done": "2026-12-18T09:01:20.818Z"
+    },
+    {
+      "role": "parent",
+      "at": "2026-12-18T09:01:20.462Z",
+      "http": 200,
+      "tools": "bbc49f441a46223aa103317f4489bb368cb4b19a3a4552af42ca2d6b57605365",
+      "input": "384ab66c8458283a8787ff47c36edb1f411131ea7862c6baf65029d2b0487e5a",
+      "hasUpdate": false,
+      "hasSend": true,
+      "released": "2026-12-18T09:01:20.605Z",
+      "done": "2026-12-18T09:01:21.619Z"
+    },
+    {
+      "role": "parent",
+      "at": "2026-12-18T09:01:21.742Z",
+      "http": 200,
+      "tools": "59e2697dd26effce683f4b746385dd6db8b412a218205f126aef3d4bc09e09ef",
+      "input": "d1eb3e14d2d7b8e63daa41dd506d71e21981a22e05cb76460706e84f6a4eb052",
+      "hasUpdate": true,
+      "hasSend": true,
+      "released": "2026-12-18T09:01:22.045Z",
+      "done": "2026-12-18T09:01:22.547Z"
+    },
+    {
+      "role": "parent",
+      "at": "2026-12-18T09:01:22.592Z",
+      "http": 200,
+      "tools": "59e2697dd26effce683f4b746385dd6db8b412a218205f126aef3d4bc09e09ef",
+      "input": "3384f4d18192dbc98ba26fc7bff0f063d301889bd502e9908d09c585f7eedd86",
+      "hasUpdate": true,
+      "hasSend": true,
+      "released": "2026-12-18T09:01:22.867Z",
+      "done": "2026-12-18T09:01:23.273Z"
+    },
+    {
+      "role": "parent",
+      "at": "2026-12-18T09:01:23.375Z",
+      "http": 200,
+      "tools": "bbc49f441a46223aa103317f4489bb368cb4b19a3a4552af42ca2d6b57605365",
+      "input": "100da4a96142b08ef6ac597864cd2833214bcd4b93895361789084a3da188260",
+      "hasUpdate": false,
+      "hasSend": true,
+      "released": "2026-12-18T09:01:23.764Z",
+      "done": "2026-12-18T09:01:24.259Z"
+    }
+  ],
+  "steps": [],
+  "exitCode": 1,
+  "model": "deepseek-flash",
+  "events": [
+    {
+      "name": "start",
+      "at": "2026-12-18T09:01:17.568Z"
+    },
+    {
+      "name": "main",
+      "at": "2026-12-18T09:01:17.889Z"
+    },
+    {
+      "name": "direct",
+      "at": "2026-12-18T09:01:18.048Z"
+    },
+    {
+      "name": "released",
+      "at": "2026-12-18T09:01:18.399Z"
+    },
+    {
+      "name": "finish",
+      "at": "2026-12-18T09:01:25.826Z"
+    }
+  ],
+  "final": {
+    "tasks": [
+      {
+        "origin": "introduction",
+        "state": "completed",
+        "work": false,
+        "joined": false
+      },
+      {
+        "origin": "user",
+        "state": "completed",
+        "work": true,
+        "joined": false
+      },
+      {
+        "origin": "user",
+        "state": "completed",
+        "work": false,
+        "joined": false
+      },
+      {
+        "origin": "user",
+        "state": "completed",
+        "work": true,
+        "joined": true
+      },
+      {
+        "origin": "work",
+        "dispatch": "follow_up",
+        "state": "completed",
+        "work": true,
+        "joined": false
+      },
+      {
+        "origin": "work_result",
+        "state": "completed",
+        "work": false,
+        "joined": false
+      },
+      {
+        "origin": "work_result",
+        "state": "completed",
+        "work": false,
+        "joined": false
+      }
+    ],
+    "works": 1,
+    "controlled": false,
+    "status": "in_review",
+    "summary": [
+      "28",
+      "32",
+      "17",
+      "45"
+    ],
+    "published": true
+  },
+  "actions": [
+    [
+      {
+        "tool": "bot_work_send",
+        "accepted": false,
+        "stale": true,
+        "error": false
+      },
+      {
+        "tool": "bot_work_read",
+        "accepted": true,
+        "stale": false,
+        "error": false
+      },
+      {
+        "tool": "bot_work_send",
+        "accepted": true,
+        "stale": false,
+        "error": false
+      }
+    ],
+    [
+      {
+        "tool": "bot_work_update",
+        "accepted": true,
+        "stale": false,
+        "error": false
+      },
+      {
+        "tool": "bot_work_update",
+        "accepted": true,
+        "stale": false,
+        "error": false
+      },
+      {
+        "tool": "bot_work_update",
+        "accepted": true,
+        "stale": false,
+        "error": false
+      }
+    ]
+  ],
+  "delivery": {
+    "messages": 1,
+    "published": 1,
+    "numbers": [
+      "28",
+      "17",
+      "28",
+      "45",
+      "1",
+      "6",
+      "8",
+      "447",
+      "46",
+      "7",
+      "7",
+      "216",
+      "38",
+      "35",
+      "6",
+      "042",
+      "6",
+      "5258"
+    ]
+  },
+  "pass": false,
+  "failure": "criteria",
+  "where": "probe.cjs:219",
+  "end": "2026-12-18T09:01:25.827Z"
+}

@@ -121,8 +121,10 @@ export class ImCardPublisher {
     expiresAt?: number
     botEventId?: string
     botBindingRef?: string
+    mentionMemberRefs?: string[]
     onRegistered?: (tag: string) => void
-    build: (tag: string) => CardComponent[]
+    requireMentions?: boolean
+    build: (tag: string, mentions?: string[]) => CardComponent[]
   }): Promise<ImCardInteraction | null> {
     if (!this.dependencies.gateway.isAuthenticated()) return null
     // Retention is the thread's, so collect cards whose thread is gone before
@@ -145,6 +147,9 @@ export class ImCardPublisher {
     // first await still comes after register. Not reported as a failed card:
     // no card was attempted.
     if (this.readsAsText(input.conversationKey)) return null
+    const mentions = input.mentionMemberRefs && this.dependencies.gateway.supportsGroupMentions?.()
+      ? input.mentionMemberRefs : undefined
+    if (input.requireMentions && !mentions) return null
     const interaction = this.dependencies.interactions.register({
       kind: input.kind,
       threadId: input.threadId,
@@ -164,8 +169,9 @@ export class ImCardPublisher {
         tag: interaction.tag,
         kind: input.kind,
         ...(input.botEventId ? { botEventId: input.botEventId } : {}),
+        ...(mentions ? { mentionMemberRefs: mentions } : {}),
         ...(input.botBindingRef ? { botBindingRef: input.botBindingRef } : {}),
-        content: input.build(interaction.tag)
+        content: input.build(interaction.tag, mentions)
       }
       assertRemoteImCardSendV1(card)
       const result = await this.dependencies.gateway.sendCard(card)

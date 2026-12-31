@@ -1,3 +1,4 @@
+import { compactDraftText, parseCompactCommand } from "../../../shared/context-compaction-events"
 import { attachmentV2WriteEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
 import { releaseDraftText } from "./draft-text"
 import { readFileSync } from "node:fs"
@@ -23,11 +24,16 @@ import { createCompactToolProjector, type CompactTurnOutcome } from "./compact-t
 import { findLegacyApprovalUserMessageId } from "./tool-call-display-state"
 import { getWorkerToolUiKey } from "./worker-tool-result-key"
 import type { Message, ToolCallState } from "../types"
-import { canClaimQueuedMessage, getQueuedBotMessageInput, nextOrdinaryQueuedMessage } from "./queued-message-content"
+import { canClaimQueuedMessage, getQueuedBotMessageInput, getQueuedModelContent, nextOrdinaryQueuedMessage } from "./queued-message-content"
 import { releaseSubmitInFlightLock, tryAcquireSubmitInFlightLock } from "./submit-in-flight-lock"
 import { appendBtwReferences, readBtwReferences } from "../../../shared/btw-references"
 import { BUILTIN_BROWSER_COMMAND } from "../features/builtin-browser/builtin-browser"
-import { BTW_SLASH_COMMANDS, buildSlashPopoverMode } from "../features/slash-commands/useSlashCommands"
+import {
+  BOT_WORK_SLASH_COMMANDS,
+  BTW_SLASH_COMMANDS,
+  buildSlashPopoverMode,
+  isGoalSlashCommandInput
+} from "../features/slash-commands/useSlashCommands"
 
 vi.mock("@/components/ui/popover", () => ({
   Popover: ({ children }: { children: React.ReactNode }) => children,
@@ -357,11 +363,14 @@ it.each([
   ["accepted", "old-A", "failed", "committed-guide", true, false],
   ["accepted", "old-A", "cancelled", "committed-guide", true, false],
   ["accepted", "old-A", "failed", "committed-guide", false, false],
+  ["failed", undefined, "repetition", undefined, true, false],
+  ["accepted", "old-A", "repetition", "committed-guide", true, false],
+  ["accepted", "old-A", "repetition", "committed-guide", false, false],
   ["accepted", "old-A", "hook-halt", "committed-guide", false, false],
   ["accepted", "old-A", "hook-halt", "committed-guide", true, false],
   ["missing", "old-A", "succeeded", undefined, true, true]
 ] as const)("reconciles image receipt %s with frozen model %s and outcome %s (guide %s, starts compact %s, stale design %s)", async (initialStatus, modelId, terminal, guideId, startsCompact, staleDesign) => {
-  const terminalStatus = terminal === "hook-halt" ? "failed" : terminal
+  const terminalStatus = terminal === "hook-halt" || terminal === "repetition" ? "failed" : terminal
   const now = new Date()
   const frozen = { modelId: "old-A", mode: "workflow", message: "original prepared message" }
   const text = staleDesign ? "请基于设计快照 da802b90-28e1-4450-9f97-79451405f563 继续" : "original"
@@ -384,6 +393,9 @@ it.each([
             compact = true
           }
           status = terminalStatus
+          // Repetition failure is reported before a normal IPC done. Its late
+          // image receipt must not replace the specific error with a generic one.
+          if (terminal === "repetition") return
           if (terminal === "hook-halt") {
             yield { event: "custom", data: { type: "hook_blocked", action: "halt", reason: "test hook" } }
             return
@@ -399,9 +411,15 @@ it.each([
   const bindings = { referencedDesignSnapshots,
     validateDesignDraft: vi.fn().mockResolvedValue("设计快照已过期，请续期后重试"),
     setRejectedDesignDraft: vi.fn(),
-    threadId: "thread", workspacePath: "/work", currentThread: {}, managedTurn: null, compactEnabled: startsCompact,
+    threadId: "thread", workspacePath: "/work", currentThread: {}, hasDefaultTitle: false, managedTurn: null, compactEnabled: startsCompact,
+    nextOrdinaryQueuedMessage,
+    threadContext: { getThreadState: () => ({
+      queuedMessages: [current],
+      failedRepetitionMessageId: terminal === "repetition" ? queued.id : undefined
+    }) },
     isBtwSubmissionBlocked: () => false,
     currentThreadIdRef: { current: "thread" }, chatViewMountedRef: { current: true }, readOnlyRef: { current: false },
+    parseCompactCommand,
     managedTurnRef: { current: null }, getQueuedMessage: () => current, stream: { submit: send },
     workspacePathRef: { current: "/work" },
     useAppStore: { getState: () => ({ threads: [{ thread_id: "thread" }] }) },
@@ -414,7 +432,7 @@ it.each([
     imageDeliveryAction, runFrozenImageOutbox, canReplayLegacyImageModel,
     LEGACY_FROZEN_MODEL_ERROR: "legacy frozen model unavailable",
     deleteQueuedMessage: deleted, setActiveTurnStartTime: vi.fn(),
-    imageSendPhases: new Map(), editingImageIds: new Set(), setQueuePumpTick: vi.fn(),
+    queueSendPhases: new Map(), editingImageIds: new Set(), setQueuePumpTick: vi.fn(),
     isActiveImageReceipt, setObservedImageReceipt: vi.fn(), setImageQueueError: vi.fn(), markImageReview: vi.fn(),
     clearFinishedWorkflowRun: vi.fn(), setError: vi.fn(), recordCompactTurnOutcome,
     currentModel: "new-B", models: [
@@ -463,7 +481,12 @@ it.each([
     expect(deleted).not.toHaveBeenCalled()
     return
   }
-  if (terminalStatus === "failed") {
+  if (terminal === "repetition") {
+    // The stream has already marked the work owner. The delayed image
+    // receipt only knows the original prompt and must not mark it again.
+    expect(recordCompactTurnOutcome).not.toHaveBeenCalled()
+    expect(bindings.setError).not.toHaveBeenCalled()
+  } else if (terminalStatus === "failed") {
     expect(recordCompactTurnOutcome).toHaveBeenCalledExactlyOnceWith(guideId ?? queued.id, "failed")
     expect(bindings.setError).toHaveBeenCalledWith("图片消息已接纳，但本次运行失败，请查看会话记录。")
   } else expect(recordCompactTurnOutcome).not.toHaveBeenCalled()
@@ -490,7 +513,7 @@ it.each(["unknown", "running", "rejected", "cancelled", "stale", "offline"] as c
       workspacePath: "/work", workspacePathRef: { current: "/work" }, managedTurnRef: { current: null },
       isSameGitWorkspacePath: (a: string, b: string) => a === b, isActiveImageReceipt,
       readOnlyRef: { current: false }, chatViewMountedRef: { current: true },
-      editingImageIds: new Set(), parkingImageIds: new Set(), imageSendPhases: new Map(),
+      editingImageIds: new Set(), parkingImageIds: new Set(), queueSendPhases: new Map(),
       getQueuedMessage: () => message, setError: vi.fn(), setQueuePumpTick: vi.fn(),
       markImageReview: vi.fn(), setCheckedImageReceiptKey: vi.fn(), clearImageQueueError: vi.fn(),
       threadContext: { getThreadState: () => ({ draftAttachments: [] }) }, attachmentImages: vi.fn(),
@@ -518,6 +541,29 @@ it.each(["unknown", "running", "rejected", "cancelled", "stale", "offline"] as c
     else expect(bindings.toast.error).not.toHaveBeenCalled()
   })
 
+it.each([
+  ["/goal", false], ["/goal", true], ["/compact", false], ["/compact", true]
+] as const)("keeps a restored ordinary %s draft out of automatic submission (attachment first=%s)", async (command, ordered) => {
+  const bindings = {
+    threadId: "thread", managedTurn: null, managedTurnRef: { current: null }, isBtwSubmissionBlocked: () => false,
+    stream: { submit: vi.fn() }, referencedDesignSnapshots, models: [], isGoalSlashCommandInput, parseCompactCommand,
+    getQueuedModelContent, deleteQueuedMessage: vi.fn(), setError: vi.fn()
+  }
+  const script = ts.transpileModule(`const submit = ${findCallback("submitQueuedMessage")};`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const submit = new Function(...Object.keys(bindings), script + "\nreturn submit")(...Object.values(bindings))
+  const text = ordered ? `${command} 新的目标` : `${command} clear`
+  const attachmentInputs = ordered ? {
+    files: [{ filename: "test.txt", content: "hello", attachmentId: "a" }], userText: text, allowTextOnly: false,
+    partsV2: [{ type: "attachment", attachmentId: "a" }, { type: "text", text }]
+  } : undefined
+  await submit({ id: "restored", text, attachmentInputs })
+  expect(bindings.setError).toHaveBeenCalledWith(expect.stringContaining(command))
+  expect(bindings.deleteQueuedMessage).not.toHaveBeenCalled()
+  expect(bindings.stream.submit).not.toHaveBeenCalled()
+})
+
 it.each([[false, 20_000], [true, 20_000], [true, 24_001]] as const)(
   "keeps queued text when the replacement model is smaller (V2=%s, chars=%s)", async (ordered, chars) => {
   const file = { filename: "report.txt", content: "x".repeat(chars), attachmentId: "source" }
@@ -528,11 +574,11 @@ it.each([[false, 20_000], [true, 20_000], [true, 24_001]] as const)(
   const queued = { id: "long", text: "summary", modelId: "removed", attachmentInputs: inputs }
   const preflight = vi.fn().mockRejectedValue(new Error("当前模型的上下文不足"))
   const bindings = {
-    referencedDesignSnapshots,
+    referencedDesignSnapshots, parseCompactCommand,
     threadId: "thread", workspacePath: "/work", managedTurn: null, managedTurnRef: { current: null },
     isBtwSubmissionBlocked: () => false, stream: { submit: vi.fn() }, currentModel: "small",
     models: [{ id: "small", available: true }], getQueuedMessage: () => queued,
-    getQueuedModelContent: () => file.content, deleteQueuedMessage: vi.fn(), setError: vi.fn(),
+    getQueuedModelContent: () => file.content, isGoalSlashCommandInput, deleteQueuedMessage: vi.fn(), setError: vi.fn(),
     window: { api: { file: { preflightAttachmentDelivery: preflight } } },
     threadContext: { getThreadState: () => ({ tokenUsage: { inputTokens: 12345 } }) }
   }
@@ -563,19 +609,30 @@ function bindQueuedEdit(text: string, sideComposer = true, extra: Record<string,
   }
   visit(source)
   const code = ts.transpileModule(`
+    const parseCompactCommand = ${parseCompactCommand.toString()};
     const message = { id: "queued", text, ...extra };
     const getQueuedMessage = () => message;
     const managedTurn = undefined;
     const guidingQueuedMessageIdsRef = { current: new Set() };
     let editingQueueId = null;
     let editingQueueText = "";
-    const queueLayout = { current: null };
+    let queueEdit;
     const queueSelection = { current: undefined };
-    const setEditingQueueId = id => { editingQueueId = id; };
-    const setEditingQueueText = value => { editingQueueText = value; };
+    const queueSendPhases = new Map();
+    const setQueueEdit = edit => { queueEdit = edit; editingQueueId = edit?.id; editingQueueText = edit?.text ?? ""; };
+    const replaceQueuedDraft = (original, next) => {
+      const patch = { text: next.text };
+      for (const field of Object.keys(next)) {
+        if (field !== "updated_at" && next[field] !== original[field]) patch[field] = next[field];
+      }
+      const error = updateQueuedMessage(original.id, patch);
+      if (!error) setQueueEdit(undefined);
+      return error;
+    };
     ${declarations.join("\n")}
     return {
       open: () => { startEditingQueuedMessage(message); return editingQueueText; },
+      current: () => editingQueueText,
       save: saveEditingQueuedMessage,
       setText: (text, caret = text.length, selection) => {
         queueSelection.current = selection;
@@ -584,11 +641,11 @@ function bindQueuedEdit(text: string, sideComposer = true, extra: Record<string,
     };
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   const updateQueuedMessage = vi.fn()
-  const toast = { error: vi.fn() }
+  const toast = { error: vi.fn(), message: vi.fn() }
   const edit = new Function("text", "sideComposer", "appendBtwReferences", "readBtwReferences", "updateQueuedMessage", "toast",
-    "extra", "editQueueLayout", "submissionText", code)
+    "extra", "editQueueLayout", "submissionText", "isGoalSlashCommandInput", code)
   return { ...edit(text, sideComposer, appendBtwReferences, readBtwReferences, updateQueuedMessage, toast,
-    extra, editQueueLayout, submissionText), updateQueuedMessage, toast }
+    extra, editQueueLayout, submissionText, isGoalSlashCommandInput), updateQueuedMessage, toast }
 }
 
 describe("queued auxiliary edits", () => {
@@ -608,6 +665,14 @@ describe("queued auxiliary edits", () => {
       expect(updated.attachmentInputs.userText).toBe("  leftright  !")
     }
   )
+  it("keeps a manual command out of queue edits", async () => {
+    const edit = bindQueuedEdit("original", false)
+    edit.open()
+    edit.setText("/compact 仅保留测试结论")
+    await edit.save()
+    expect(edit.updateQueuedMessage).not.toHaveBeenCalled()
+    expect(edit.toast.error).toHaveBeenCalledOnce()
+  })
   it("keeps an ordered Bot draft between repeated characters on a suffix edit", async () => {
     const text = { type: "text", text: "aa" }
     const photo = { type: "attachment", attachmentId: "photo" }
@@ -691,6 +756,42 @@ describe("queued auxiliary edits", () => {
       .toEqual(retyped ? [] : [{ ...mention, start: 4, end: 6 }])
   })
 
+  it("does not guide an old draft when editing starts during design validation", async () => {
+    const draft = { id: "design", text: "old" }
+    const state: { queueEdit?: typeof draft } = {}
+    const bindings = {
+      threadId: "thread", isBtwSubmissionBlocked: () => false, hasActiveGoalRunning: false,
+      getQueuedMessage: () => draft, referencedDesignSnapshots: () => ["snapshot"], parseCompactCommand,
+      validateDesignDraft: vi.fn().mockResolvedValue(null),
+      threadContext: { getThreadState: () => state },
+      guidingQueuedMessageIdsRef: { current: new Set() }, updateQueuedMessage: vi.fn()
+    }
+    const script = ts.transpileModule("const guide = " + findCallback("handleGuideQueuedMessage"), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 }
+    }).outputText
+    const guide = new Function(...Object.keys(bindings), script + "\nreturn guide")(...Object.values(bindings))
+    const pending = guide(draft)
+    state.queueEdit = { ...draft, text: "new" }
+    await pending
+    expect(bindings.validateDesignDraft).toHaveBeenCalledOnce()
+    expect(bindings.updateQueuedMessage).not.toHaveBeenCalled()
+  })
+
+  it("keeps unsaved edits through a failed save and refuses a change into a goal command", async () => {
+    const edit = bindQueuedEdit("old", false)
+    edit.open()
+    edit.setText("/goal clear")
+    await edit.save()
+    expect(edit.updateQueuedMessage).not.toHaveBeenCalled()
+    expect(edit.current()).toBe("/goal clear")
+    edit.setText("new")
+    edit.updateQueuedMessage.mockReturnValueOnce("not persisted")
+    await edit.save()
+    expect(edit.toast.error).toHaveBeenCalledWith("not persisted")
+    expect(edit.current()).toBe("new")
+    await edit.save()
+    expect(edit.current()).toBe("")
+  })
   it("validates the body separately and preserves long references on save", async () => {
     const body = "问".repeat(12000)
     const refs = [{ text: "甲".repeat(7000) }, { text: "乙".repeat(7000) }]
@@ -751,10 +852,17 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
     inputDisabled: false,
     composerControlsDisabled: false,
     firstSideQuestionPending: false,
+    contextCompaction: null,
     contextReminderPending: false,
     readOnly: false,
     input: "",
     inputPlaceholder: "输入消息",
+    compactDraftText,
+    draftInline: undefined,
+    attachments: [],
+    mentionedFiles: [],
+    selectedSkill: null,
+    selectedBuiltinBrowser: false,
     inputRef: { current: null },
     inline: new InlineComposerSession(),
     attachmentV2WriteEnabled, legacyLiteralAttachmentError, compositionDraft: { current: null }, compositionText: null,
@@ -766,6 +874,7 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
     totalPendingFileChars: 0,
     hasPendingFilePayload: false,
     composerRightClearanceClass: "",
+    isDraftCreation: false,
     cn: (...values: unknown[]) => values.filter((value) => typeof value === "string").join(" "),
     ...overrides
   }
@@ -857,7 +966,20 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   const openSideQuestion = vi.fn()
   const error = vi.fn()
   const bindings = {
+    submissionBlocked: false,
     input: "/btw What changed?",
+    parseCompactCommand,
+    contextCompaction: null,
+    isLoading: false,
+    pendingApproval: null,
+    pendingUserInput: null,
+    approvalQueue: [],
+    queuedMessages: [],
+    activeImageReceipt: null,
+    imageReceiptCheckPending: false,
+    submitInFlightRef: { current: new Set<string>() },
+    currentThreadIdRef: { current: "thread" },
+    toast: { info: vi.fn(), error: vi.fn() },
     presentedDelivery: { current: undefined },
     surface: "default",
     desktopBtw: true,
@@ -865,10 +987,15 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     workspaceFiles: [],
     loadMoreWorkspaceMentionFiles: vi.fn(),
     inputCaret: 0,
+    botCaret: 0,
+    draftBotMentions: [],
     hasPendingFilePayload: false,
     selectedSkill: null,
     selectedBuiltinBrowser: false,
     draftBotReplyTo: null,
+    draftInline: undefined,
+    compactDraftText,
+    mentionedFiles: [],
     managedTurn: undefined,
     managedTurnRef: { current: undefined },
     attachments: [],
@@ -894,6 +1021,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     useSlashCommands: (params: Parameters<typeof buildSlashPopoverMode>[0]) => ({ mode: buildSlashPopoverMode(params) }),
     useAtFileMentions: (params: { disabled: boolean }) => params,
     BUILTIN_BROWSER_COMMAND,
+    BOT_WORK_SLASH_COMMANDS,
     BTW_SLASH_COMMANDS,
     isBtwSubmissionBlocked: () => false,
     getSideQuestion: () => undefined,
@@ -903,6 +1031,8 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     ...overrides
   }
   const predicateNames = [
+    "manualCompactionRunning",
+    "compactDraft",
     "SIDE_COMPOSER_SLASH_COMMANDS",
     "sideComposer",
     "sideParentAvailable",
@@ -928,7 +1058,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   }
   visit(source)
   if (!submit || !ts.isBlock(submit.body)) throw new Error("Composer submit handler was not found")
-  const parentStart = submit.body.statements.findIndex(statement => statement.getText(source).startsWith("const submittedHistoryWorkspace"))
+  const parentStart = submit.body.statements.findIndex(statement => /^(?:const|let) submittedHistoryWorkspace\b/.test(statement.getText(source)))
   if (parentStart < 0) throw new Error("Ordinary submission boundary was not found")
   const routing = submit.body.statements.slice(0, parentStart).map(statement => statement.getText(source))
   const evaluate = new Function(...Object.keys(bindings), "referencedDesignSnapshots", `
@@ -1090,7 +1220,7 @@ function bindQueuedReceipt(
     getQueuedMessage: () => next,
     deleteQueuedMessage: vi.fn(),
     appendQueued: vi.fn(),
-    imageSendPhases: new Map(),
+    queueSendPhases: new Map(),
     models: [{ id: next.modelId, available: true }],
     setActiveTurnStartTime: vi.fn(),
     clearFinishedWorkflowRun: vi.fn(),
@@ -1107,6 +1237,23 @@ function bindQueuedReceipt(
   const drain = new Function(...Object.keys(bindings), code)(...Object.values(bindings)) as () => Promise<void>
   return { ...bindings, drain, reconcile, state }
 }
+
+it("keeps the Bot audience control beside submit inside the native composer", () => {
+  const placements: string[] = []
+  function visit(node: ts.Node) {
+    if (ts.isPropertyAccessExpression(node) && node.name.text === "composerSendAction") {
+      const bar = ts.findAncestor(node, parent => ts.isJsxElement(parent) &&
+        parent.openingElement.attributes.properties.some(attr =>
+          ts.isJsxAttribute(attr) && attr.name.getText(source) === "data-composer-actions"))
+      const side = ts.findAncestor(node, ts.isJsxElement)
+      if (bar && side && side !== bar) placements.push(side.getText(source))
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  expect(placements).toHaveLength(1)
+  expect(placements[0]).toContain('type="submit"')
+})
 
 it.each([false, true])("resumes the main queue after leaving fullscreen preview (compact: %s)", async compactEnabled => {
   const app = ts.createSourceFile("App.tsx", readFileSync(new URL("../App.tsx", import.meta.url), "utf8"),
@@ -1144,17 +1291,17 @@ it.each([false, true])("resumes the main queue after leaving fullscreen preview 
   const bindings = {
     compactEnabled, submitQueuedMessage, submitInFlightRef, tryAcquireSubmitInFlightLock,
     releaseSubmitInFlightLock, nextOrdinaryQueuedMessage, isBtwSubmissionBlocked: () => false,
-    threadId: "main", stream: {}, queuedMessages: [draft], imageSendPhases: new Map(),
+    threadId: "main", stream: {}, queuedMessages: [draft], queueSendPhases: new Map(),
     managedTurn: undefined, sideRestoring: false, queueAutoDrainSuppressed: false,
     pendingApproval: undefined, threadError: null, historyLoading: false, readOnly: false,
     contextReminderPending: false, bizRetryPending: false, hasActiveGoalRunning: false,
     activeImageReceipt: false, imageReceiptCheckPending: false, parkingImageIds: new Set(), editingImageIds: new Set()
   }
-  const code = ts.transpileModule(`const run = (isLoading: boolean) => (${effect.getText(source)})();`, {
+  const code = ts.transpileModule(`const run = (isLoading: boolean, editingQueueId?: string) => (${effect.getText(source)})();`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022 }
   }).outputText
   const drain = new Function(...Object.keys(bindings), `${code}\nreturn run`)(...Object.values(bindings)) as
-    (isLoading: boolean) => void
+    (isLoading: boolean, editingQueueId?: string) => void
   const updateChat = (fullscreen: boolean, isLoading: boolean): void => {
     if (isMounted(false, fullscreen, "thread")) drain(isLoading)
   }
@@ -1162,6 +1309,7 @@ it.each([false, true])("resumes the main queue after leaving fullscreen preview 
   updateChat(false, true)
   updateChat(true, true)
   updateChat(true, false)
+  drain(false, draft.id)
   expect(submitQueuedMessage).not.toHaveBeenCalled()
   updateChat(false, false)
   expect(submitQueuedMessage).toHaveBeenCalledExactlyOnceWith(draft)
@@ -1169,6 +1317,28 @@ it.each([false, true])("resumes the main queue after leaving fullscreen preview 
 })
 
 describe("Chat composer rendered decision guards", () => {
+  it("blocks keyboard submission while draft skills are preparing without disabling input", async () => {
+    const pending = bindSideSubmit({ input: "我的需求", submissionBlocked: true })
+    expect(await pending.submit({ preventDefault: vi.fn() })).toBeUndefined()
+    expect(pending.openSideQuestion).not.toHaveBeenCalled()
+    const ready = bindSideSubmit({ input: "我的需求", submissionBlocked: false })
+    expect(await ready.submit({ preventDefault: vi.fn() })).toBe("parent")
+  })
+  it("blocks resuming a paused queue while any visible draft is being edited", () => {
+    const click = source.text.indexOf("onClick={() => resumeRepetitionQueue(")
+    const button = source.text.slice(source.text.lastIndexOf("<button", click),
+      source.text.indexOf("</button>", click) + "</button>".length)
+    const code = ts.transpileModule(`return ${button}`, {
+      compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022 }
+    }).outputText
+    const render = new Function("React", "visibleQueuedMessages", "editingQueueId", code)
+    const queue = [{ id: "first" }, { id: "second" }]
+    expect(render(React, queue, "first").props.disabled).toBe(true)
+    expect(render(React, queue, "second").props.disabled).toBe(true)
+    expect(render(React, queue, null).props.disabled).toBe(false)
+    expect(render(React, queue, "removed").props.disabled).toBe(false)
+  })
+
   it("keeps the existing decision guards when a Bot adds its composer callbacks", () => {
     const managedTurn = { submitDraft: async () => {}, attachFiles: async () => {} }
     expectAvailability(renderComposer({ managedTurn }), false)
@@ -1305,8 +1475,105 @@ describe("Chat composer rendered decision guards", () => {
       const parent = bindSideSubmit({ input: "/" }, route)
       expect(parent.sideEntryAvailable).toBe(false)
       expect(parent.slashMode).toMatchObject({
-        kind: "slash", commands: [{ id: "goal" }, { id: BUILTIN_BROWSER_COMMAND.id }]
+        kind: "slash", commands: [{ id: "goal" }, { id: BUILTIN_BROWSER_COMMAND.id }, { id: "compact" }]
       })
+    }
+  )
+
+  it("keeps pasted or dropped files out of the text-only command editor", () => {
+    const script = ts.transpileModule(`const guard = ${findCallback("guardCompactTransfer")}`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 }
+    }).outputText
+    const guard = new Function("toast", "setDragOver", script + "\nreturn guard")({ info: vi.fn() }, vi.fn())
+    for (const key of ["clipboardData", "dataTransfer"]) {
+      const plain = { files: [], items: [], types: ["text/plain"] }
+      const event = { preventDefault: vi.fn(), stopPropagation: vi.fn() }
+      guard({ ...event, [key]: plain })
+      expect(event.preventDefault).not.toHaveBeenCalled()
+      for (const data of [{ files: [{}] }, { items: [{ kind: "file" }] }, { types: ["image/png", "text/plain"] }]) {
+        guard({ ...event, [key]: { ...plain, ...data } })
+      }
+      expect(event.preventDefault).toHaveBeenCalledTimes(3)
+      expect(event.stopPropagation).toHaveBeenCalledTimes(3)
+    }
+  })
+
+  it("shows only editable instructions after selection and hides the command while compressing", () => {
+    const input = "/compact 保留文件名和待办"
+    const ready = renderComposer({ input })
+    expect(ready).toContain("保留文件名和待办")
+    expect(ready).not.toContain("/compact")
+    expect(ready).toContain('aria-disabled="true"')
+    const running = renderComposer({ input, contextCompaction: { phase: "started", manualThreadId: "thread" } })
+    expectAvailability(running, true)
+    expect(running).not.toContain("保留文件名和待办")
+    expect(renderComposer({ input: "/compactly 保留原文" })).toContain("/compactly 保留原文")
+    expect(renderComposer({ input, surface: "bot", managedTurn: {} })).toContain(input)
+  })
+
+  it.each([["/compact", ""], ["/compact 保留文件名和待办", "保留文件名和待办"]])(
+    "routes %s to compaction without submitting a chat turn", async (input, focus) => {
+      const compactContext = vi.fn(async () => "completed")
+      const setInput = vi.fn()
+      const chat = bindSideSubmit({
+        input, compactContext, setInput, threadContext: { getThreadState: () => ({ draftInput: input }) }
+      })
+      expect(await chat.submit({ preventDefault: vi.fn() })).toBeUndefined()
+      expect(compactContext).toHaveBeenCalledExactlyOnceWith(focus)
+      expect(setInput).toHaveBeenCalledExactlyOnceWith("")
+    }
+  )
+
+  it.each(["/compact", "/compact 保留报错原文"])("handles %s locally in the Bot work composer", async input => {
+    const compactContext = vi.fn(async () => "completed")
+    const setInput = vi.fn()
+    const managedTurn = {
+      manualCompactionWorkId: "work-1", submitDraft: vi.fn(),
+      mentionOptions: { filesOnly: true, bots: [], groups: [] }
+    }
+    const surface = "bot"
+    expect(bindSideSubmit({ surface, managedTurn, input: "/" }).slashMode).toMatchObject({
+      kind: "slash", commands: [{ id: "compact" }]
+    })
+    const chat = bindSideSubmit({
+      input, surface, managedTurn, compactContext, setInput,
+      threadContext: { getThreadState: () => ({ draftInput: input }) }
+    })
+    expect(await chat.submit({ preventDefault: vi.fn() })).toBeUndefined()
+    expect(compactContext).toHaveBeenCalledExactlyOnceWith(input.slice(8).trim(), "work-1")
+    expect(managedTurn.submitDraft).not.toHaveBeenCalled()
+    expect(setInput).toHaveBeenCalledExactlyOnceWith("")
+  })
+
+  it.each([undefined, {}, { ownerConversation: true }, { manualCompactionWorkId: "work-1" },
+    { manualCompactionWorkId: "work-1", ownerConversation: true }])(
+    "does not offer the workbench browser on Bot surfaces: %j", managedTurn => {
+      for (const input of ["/browser", "/内置浏览器", "/网页操作"]) {
+        const { slashMode } = bindSideSubmit({ surface: "bot", managedTurn, input })
+        expect(slashMode).toMatchObject({ kind: "slash", commands: [] })
+      }
+    }
+  )
+
+  it.each([{}, { ownerConversation: true }, { mentionOptions: { bots: [], groups: [] } }])(
+    "keeps /compact out of other Bot composers: %j", async managedTurn => {
+      const compactContext = vi.fn()
+      expect(bindSideSubmit({ surface: "bot", managedTurn, input: "/" }).slashMode)
+        .toMatchObject({ kind: "slash", commands: [] })
+      const chat = bindSideSubmit({ surface: "bot", managedTurn, input: "/compact", compactContext })
+      expect(chat.slashMode).toMatchObject({ kind: "slash", commands: [] })
+      expect(await chat.submit({ preventDefault: vi.fn() })).toBeUndefined()
+      expect(compactContext).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([{ isLoading: true }, { pendingApproval: {} }, { pendingUserInput: {} }, { queuedMessages: [{}] },
+    { selectedSkill: {} }, { hasPendingFilePayload: true }, { managedTurn: {} }, { surface: "btw" }])(
+    "never sends or queues blocked /compact commands: %j", async guard => {
+      const compactContext = vi.fn()
+      const chat = bindSideSubmit({ input: "/compact 重点保留结论", compactContext, ...guard })
+      expect(await chat.submit({ preventDefault: vi.fn() })).toBeUndefined()
+      expect(compactContext).not.toHaveBeenCalled()
     }
   )
 

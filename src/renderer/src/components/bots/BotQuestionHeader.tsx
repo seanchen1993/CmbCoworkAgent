@@ -61,7 +61,7 @@ export function BotQuestionHeader({ request, title, titleId, onIgnore }: {
   return <>
     <header>
       <span id={titleId}>{title}</span>
-      {target ? <DropdownMenu>
+      {target && !target.mentionNames ? <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <button type="button" className="bot-question-dismiss" aria-label="更多问题操作" title="更多操作">
             <Ellipsis size={17} aria-hidden="true" />
@@ -82,9 +82,13 @@ export function BotQuestionHeader({ request, title, titleId, onIgnore }: {
         title={dismiss} onClick={onIgnore}><X size={16} aria-hidden="true" /></button>}
     </header>
     {error ? <p className="bot-question-share-note" role="alert">{error}</p> :
-      (sending || target?.state === "sent") && <p className="bot-question-share-note" role="status">
+      target?.state === "unconfirmed" ? <p className="bot-question-share-note" role="alert">
+        未确认群提醒是否送达，请在「{target.groupName}」核对，或直接在这里回答。
+      </p> : (sending || target?.state === "sent") && <p className="bot-question-share-note" role="status">
         <Forward size={14} aria-hidden="true" />
-        <span>{sending ? "正在发送…" : `已发到「${target?.groupName}」，等待回答`}</span>
+        <span className="min-w-0 break-words">{sending ? "正在发送…" : target?.mentionNames ?
+          `已提交至「${target.groupName}」 · ${target.mentionNames.map(name => "@" + name).join(" ")} · 等待回答` :
+          `已发到「${target?.groupName}」，等待回答`}</span>
       </p>}
   </>
 }

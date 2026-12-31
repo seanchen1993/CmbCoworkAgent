@@ -93,6 +93,7 @@ function stopContextRole(
 }
 
 export class StopHookContextCollector {
+  readonly changedFiles = new Set<string>()
   private userMessage?: string
   private currentUserId?: string
   private readonly assistantText = new StreamAssistantText(MAX_STOP_CONTEXT_TEXT_CHARS + 1)
@@ -135,6 +136,9 @@ export class StopHookContextCollector {
         ? overrides.usedSkills
         : this.skillUsageDetector.getUsedSkillNames()
 
+    if (overrides.changedFiles || this.changedFiles.size) {
+      context.changedFiles = overrides.changedFiles ?? [...this.changedFiles]
+    }
     if (userMessage) context.userMessage = trimStopContextText(userMessage)
     if (assistantResponse) context.assistantResponse = trimStopContextText(assistantResponse)
     if (toolCalls.length > 0) context.toolCalls = toolCalls

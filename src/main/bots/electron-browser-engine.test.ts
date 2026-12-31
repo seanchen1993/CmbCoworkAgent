@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   profile: vi.fn(),
   isQuitting: vi.fn(() => false),
   capture: vi.fn(),
+  fullPage: vi.fn(),
   read: vi.fn(),
   fromPath: vi.fn(),
   handle: vi.fn(),
@@ -30,7 +31,10 @@ vi.mock("electron", () => ({
 vi.mock("playwright", () => ({ chromium: { connectOverCDP: mocks.connect } }))
 vi.mock("./browser-profile", () => ({ connectBotBrowserProfile: mocks.profile }))
 vi.mock("../browser/core/wps-document", () => ({ readWpsDocumentText: mocks.read }))
-vi.mock("../browser/core/capture-web-page", () => ({ captureWebPage: mocks.capture }))
+vi.mock("../browser/core/capture-web-page", () => ({
+  captureWebPage: mocks.capture,
+  captureFullPagePng: mocks.fullPage
+}))
 vi.mock("../browser/cdp/electron-page-scope", () => ({
   ElectronPageScope: class {
     constructor(_profile: unknown, create: (...args: unknown[]) => unknown) {
@@ -88,6 +92,7 @@ class NativeWindow extends EventEmitter {
     this.emit("closed")
   }
   setControl = vi.fn()
+  presentPendingDialog = vi.fn(() => this.isVisible())
   focus = vi.fn()
   moveTop = vi.fn()
 }
@@ -146,6 +151,35 @@ describe("in-process Bot browser", () => {
     expect(mocks.windows[0].closed).toBe(true)
     expect(mocks.removeHandler).toHaveBeenCalledExactlyOnceWith("bot-browser-toolbar-action")
   })
+  it("releases the singleton after a stalled profile sync and disposes only its late subscription", async () => {
+    await engine.close()
+    const stale = Promise.withResolvers<() => void>()
+    const dispose = vi.fn()
+    const entered = Promise.withResolvers<void>()
+    mocks.profile.mockImplementationOnce(() => {
+      entered.resolve()
+      return stale.promise
+    })
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const failed = expect(startElectronBotBrowser("/synthetic/bot-profile")).rejects.toThrow("启动超时")
+      await entered.promise
+      await vi.advanceTimersByTimeAsync(30_000)
+      await failed
+      engine = await startElectronBotBrowser("/synthetic/bot-profile")
+      expect(engine.managesNewTabs).toBe(true)
+      const page = await engine.createPage()
+      stale.resolve(dispose)
+      await new Promise<void>(done => setImmediate(done))
+      expect(dispose).toHaveBeenCalledOnce()
+      expect(detachProfile).toHaveBeenCalledOnce()
+      expect(await engine.isContentPage!(page)).toBe(true)
+    } finally {
+      stale.resolve(dispose)
+      vi.useRealTimers()
+    }
+  })
+
   it("uses native ownership for metadata, documents and captures on identical URLs", async () => {
     const first = await engine.createPage(),
       second = await engine.createPage()
@@ -163,8 +197,8 @@ describe("in-process Bot browser", () => {
     ])
     expect(result.map((x) => x.toString())).toEqual(["jpeg", "jpeg", "png"])
     expect(mocks.capture).toHaveBeenCalledTimes(2)
-    for (const window of mocks.windows)
-      expect(mocks.capture).toHaveBeenCalledWith(window.webContents)
+    expect(mocks.capture).toHaveBeenCalledWith(mocks.windows[0].webContents)
+    expect(mocks.capture).toHaveBeenCalledWith(mocks.windows[1].webContents, expect.any(AbortSignal))
     expect(mocks.windows.every((w) => !w.visible)).toBe(true)
     expect(
       await engine.isContentPage!({
@@ -200,6 +234,73 @@ describe("in-process Bot browser", () => {
     mocks.capture.mockResolvedValueOnce({ ...image, toPNG: () => ({ length: 19 * 1024 * 1024 }) })
     await expect(engine.capturePage(page, "png")).rejects.toThrow("大小")
   })
+  it("cancels a queued capture without bypassing the active frame or blocking another page", async () => {
+    const page = await engine.createPage()
+    const other = await engine.createPage()
+    const frame = Promise.withResolvers<typeof image>()
+    mocks.capture.mockReturnValueOnce(frame.promise)
+    const preview = engine.capturePage(page)
+    await vi.waitFor(() => expect(mocks.capture).toHaveBeenCalledTimes(1))
+    const controller = new AbortController()
+    const cancelled = engine.capturePage(page, "png", controller.signal)
+    controller.abort(new Error("stale"))
+    await expect(cancelled).rejects.toThrow("stale")
+    const next = engine.capturePage(page, "png")
+    expect((await engine.capturePage(other, "png")).toString()).toBe("png")
+    expect(mocks.capture).toHaveBeenCalledTimes(2)
+    frame.resolve(image)
+    expect((await preview).toString()).toBe("jpeg")
+    expect((await next).toString()).toBe("png")
+    expect(mocks.capture).toHaveBeenCalledTimes(3)
+  })
+  it("discards a stalled native lookup without letting a late response evict the replacement", async () => {
+    const page = await engine.createPage()
+    const late = Promise.withResolvers<Awaited<ReturnType<typeof engine.context.newCDPSession>>>()
+    const lookup = vi.spyOn(engine.context, "newCDPSession").mockReturnValueOnce(late.promise)
+    const controller = new AbortController()
+    const pending = engine.capturePage(page, "png", controller.signal)
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledOnce())
+    controller.abort(new Error("stale"))
+    await expect(pending).rejects.toThrow("stale")
+    expect((await engine.capturePage(page, "png")).toString()).toBe("png")
+    const send = vi.fn(), detach = vi.fn(async () => {})
+    late.resolve({ send, detach } as unknown as Awaited<ReturnType<typeof engine.context.newCDPSession>>)
+    await vi.waitFor(() => expect(detach).toHaveBeenCalledOnce())
+    expect(send).not.toHaveBeenCalled()
+    expect(await engine.getTitle(page)).toBe("Same title")
+    expect(lookup).toHaveBeenCalledTimes(2)
+  })
+  it.each([false, true])("retires only an interrupted hidden target (manual control %s)", async (manual) => {
+    const page = await engine.createPage(), other = await engine.createPage()
+    if (manual) await engine.show(page, 4)
+    const controller = new AbortController()
+    mocks.fullPage.mockImplementationOnce((_contents, _limit, signal: AbortSignal) =>
+      new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))
+    )
+    const capture = engine.capturePage(page, "fullPagePng", controller.signal)
+    await vi.waitFor(() => expect(mocks.fullPage).toHaveBeenCalledWith(
+      mocks.windows[0].webContents, undefined, controller.signal
+    ))
+    controller.abort(new Error("deadline"))
+    await expect(capture).rejects.toThrow("deadline")
+    expect(mocks.windows[0].closed).toBe(!manual)
+    expect(mocks.windows[1].closed).toBe(false)
+    expect((await engine.capturePage(other)).toString()).toBe("jpeg")
+  })
+  it("destroys only the exact previously identified hidden page on a revoked close timeout", async () => {
+    const old = await engine.createPage(), current = await engine.createPage()
+    await engine.show(old, 1)
+    expect(engine.destroyRevokedPage!(old)).toBe(false)
+    await engine.hide()
+    await engine.show(current, 2)
+    expect(engine.destroyRevokedPage!({ ...old } as Page)).toBe(false)
+    expect(mocks.windows[0].closed).toBe(false)
+    expect(engine.destroyRevokedPage!(old)).toBe(true)
+    expect(mocks.windows[0].closed).toBe(true)
+    expect(engine.destroyRevokedPage!(old)).toBe(false)
+    expect(mocks.windows[1].visible).toBe(true)
+    expect(mocks.windows[1].closed).toBe(false)
+  })
   it("validates the live toolbar frame, page and claim generation", async () => {
     const page = await engine.createPage(),
       w = mocks.windows[0],
@@ -207,7 +308,9 @@ describe("in-process Bot browser", () => {
     const action = mocks.handle.mock.calls[0][1]
     engine.onToolbarAction!(listener)
     await expect(engine.show(page, -1)).rejects.toThrow("版本")
+    expect(w.presentPendingDialog).not.toHaveBeenCalled()
     await engine.show(page, 3)
+    expect(w.presentPendingDialog).toHaveReturnedWith(true)
     const sender = w.toolbar.webContents
     const event = { sender, senderFrame: sender.mainFrame }
     await action(event, { generation: 3, action: "return" })

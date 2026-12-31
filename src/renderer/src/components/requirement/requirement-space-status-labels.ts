@@ -21,3 +21,38 @@ export const REQUIREMENT_SPACE_STATUS_LABELS: Record<string, string> = {
   DEVELOPING: "开发中",
   CHECKING_SUCCESS: "审批通过"
 }
+
+// Only statuses accepted by the delivery requirements list API belong in these groups.
+export const REQUIREMENT_SPACE_STATUS_GROUPS = [
+  {
+    value: "preparation",
+    label: "创建与分析",
+    statuses: ["CREATED", "IN_ANALYSIS", "TO_BE_SUPPLEMENTED"]
+  },
+  {
+    value: "review",
+    label: "评审与审批",
+    statuses: [
+      "TO_BE_REVIEWED",
+      "IN_REVIEW",
+      "REVIEWED",
+      "TO_BE_CHECKED",
+      "CHECKING",
+      "CHECKED_FAILURE",
+      "CHECKED_SUCCESS"
+    ]
+  },
+  {
+    value: "delivery",
+    label: "立项与交付",
+    statuses: [
+      "PROJECT_INITIATING",
+      "PROJECT_REJECTED",
+      "IN_OPERATION",
+      "PARTIALLY_RELEASED",
+      "RELEASED",
+      "COMPLETED"
+    ]
+  },
+  { value: "other", label: "归档与其他", statuses: ["ARCHIVED", "ABANDONED", "UNKNOWN"] }
+] as const

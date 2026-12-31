@@ -43,7 +43,7 @@ export const S: Record<string, CSSProperties> = {
   questionLabel:     { display: "block", fontSize: 15, fontWeight: 600, color: "var(--foreground)", marginBottom: 6 },
   questionHint:      { fontSize: 13, color: "var(--muted-foreground)", margin: "0 0 10px" },
   chipsRow:          { display: "flex", flexWrap: "wrap" as const, gap: 8 },
-  chip:              { padding: "7px 16px", fontSize: 13, fontWeight: 500, borderRadius: 999, cursor: "pointer", fontFamily: "inherit", transition: "all 0.12s ease", whiteSpace: "nowrap" as const },
+  chip:              { display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 5, padding: "7px 16px", minHeight: 32, fontSize: 13, fontWeight: 500, lineHeight: 1.25, textAlign: "center" as const, borderRadius: 999, cursor: "pointer", fontFamily: "inherit", transition: "all 0.12s ease", whiteSpace: "nowrap" as const },
   chipOtherInput:    { padding: "6px 14px", fontSize: 13, border: "1px solid var(--border)", borderRadius: 999, background: "var(--background-elevated)", fontFamily: "inherit", color: "var(--foreground)", minWidth: 100 },
   questionInput:     { width: "100%", padding: "10px 14px", fontSize: 14, border: "1px solid var(--border)", borderRadius: 10, background: "var(--background-elevated)", fontFamily: "inherit", color: "var(--foreground)", boxSizing: "border-box" as const },
   questionTextarea:  { width: "100%", padding: "10px 14px", fontSize: 14, border: "1px solid var(--border)", borderRadius: 10, background: "var(--background-elevated)", fontFamily: "inherit", color: "var(--foreground)", resize: "vertical" as const, lineHeight: 1.5, boxSizing: "border-box" as const },

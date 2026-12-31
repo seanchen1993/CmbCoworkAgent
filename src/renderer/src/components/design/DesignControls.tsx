@@ -8,7 +8,7 @@ import {
   Globe,
   Key,
   LayoutTemplate,
-  PenLine,
+  PenLine, Figma, Archive,
   Plus
 } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -20,15 +20,17 @@ export function DesignOutputSelector({
   mode,
   onChange,
   vectorConstraint,
-  disabled
+  disabled,
+  compact = false
 }: {
   mode: DesignOutputMode
   onChange: (mode: DesignOutputMode) => void
   vectorConstraint?: string | null
   disabled?: boolean
+  compact?: boolean
 }) {
   return (
-    <div role="group" aria-label="输出格式" className="flex flex-wrap items-center gap-2 text-xs">
+    <div role="group" aria-label="输出格式" className={`flex min-w-0 flex-wrap items-center ${compact ? "gap-1" : "gap-2"} text-xs`}>
       <span className="text-muted-foreground">输出格式</span>
       {(["html", "vector"] as const).map((value) => (
         <button
@@ -36,37 +38,45 @@ export function DesignOutputSelector({
           type="button"
           aria-pressed={mode === value}
           disabled={disabled || (value === "vector" && Boolean(vectorConstraint))}
-          className="rounded-md border border-border px-3 py-1.5 aria-pressed:border-primary aria-pressed:bg-primary/10 disabled:opacity-50"
+          className={`rounded-md border border-border ${compact ? "min-h-7 px-2 py-1" : "px-3 py-1.5"} aria-pressed:border-primary aria-pressed:bg-primary/10 disabled:opacity-50`}
           onClick={() => onChange(value)}
         >
           {value === "html" ? "HTML" : "矢量图"}
         </button>
       ))}
-      {vectorConstraint && <span className="text-muted-foreground">{vectorConstraint}</span>}
+      {vectorConstraint && (
+        <span
+          className={`min-w-0 text-muted-foreground ${compact ? "max-w-40 truncate" : ""}`}
+          title={vectorConstraint}
+          aria-label={vectorConstraint}
+        >
+          {vectorConstraint}
+        </span>
+      )}
     </div>
   )
 }
 
-export function EmptyState() {
+export function EmptyState({ mode = "html" }: { mode?: DesignOutputMode }) {
   return (
     <div className="design-welcome-header">
       <span className="design-welcome-icon" aria-hidden="true">
         <PenLine size={22} />
       </span>
       <h2>想设计什么？</h2>
-      <p>描述你的想法，或导入一个现有页面，我们从这里开始。</p>
+      <p>{mode === "vector" ? "描述需求让 AI 生成矢量图，或直接开始绘制。" : "描述你的想法，或直接打开画布绘制。"}</p>
     </div>
   )
 }
 
 export function DesignStartActions({
-  onSelectTemplate,
-  templateSelected,
-  templateDisabled,
-  onAttachCode,
-  onImportUrl,
-  onImportHtml
+  mode = "html", onImportFig, onImportPixso, disabled,
+  onSelectTemplate, templateSelected, templateDisabled, onAttachCode, onImportUrl, onImportHtml
 }: {
+  mode?: DesignOutputMode
+  onImportFig: () => void
+  onImportPixso: () => void
+  disabled?: boolean
   onSelectTemplate: () => void
   templateSelected: boolean
   templateDisabled: boolean
@@ -74,17 +84,17 @@ export function DesignStartActions({
   onImportUrl: () => void
   onImportHtml: () => void
 }) {
+  const vector = mode === "vector"
+  const busy = disabled
   return (
     <div role="group" aria-label="设计开始方式" className="design-start-actions">
-      <ContextCard
-        icon={<LayoutTemplate size={14} />}
-        label={templateSelected ? "更换模板" : "选择模板"}
-        onClick={onSelectTemplate}
-        disabled={templateDisabled}
-      />
-      <ContextCard icon={<Globe size={14} />} label="从网页导入" onClick={onImportUrl} />
-      <ContextCard icon={<FileCode2 size={14} />} label="导入 HTML / ZIP" onClick={onImportHtml} />
-      <ContextCard icon={<FolderCode size={14} />} label="关联代码" onClick={onAttachCode} />
+      <ContextCard icon={<Figma size={14} />} label="导入 .fig" onClick={onImportFig} disabled={busy} />
+      <ContextCard icon={<Archive size={14} />} label="导入 Pixso" onClick={onImportPixso} disabled={busy} />
+      {!vector && <ContextCard icon={<LayoutTemplate size={14} />} label={templateSelected ? "更换模板" : "选择模板"}
+        onClick={onSelectTemplate} disabled={busy || templateDisabled} />}
+      <ContextCard icon={<Globe size={14} />} label={vector ? "从网页导入画板" : "从网页导入"} onClick={onImportUrl} disabled={busy} />
+      <ContextCard icon={<FileCode2 size={14} />} label={vector ? "HTML / ZIP 转画板" : "导入 HTML / ZIP"} onClick={onImportHtml} disabled={busy} />
+      {!vector && <ContextCard icon={<FolderCode size={14} />} label="关联代码" onClick={onAttachCode} disabled={busy} />}
     </div>
   )
 }
@@ -264,7 +274,8 @@ export function ContextPill({
   badge,
   statusColor,
   onRemove,
-  onClick
+  onClick,
+  removeLabel = "移除"
 }: {
   icon: string
   label: string
@@ -273,6 +284,7 @@ export function ContextPill({
   statusColor: string
   onRemove?: () => void
   onClick?: () => void
+  removeLabel?: string
 }) {
   return (
     <div
@@ -295,6 +307,8 @@ export function ContextPill({
       {badge && <span style={{ fontSize: 10 }}>{badge}</span>}
       {onRemove && (
         <button
+          aria-label={removeLabel}
+          title={removeLabel}
           onClick={(e) => {
             e.stopPropagation()
             onRemove()

@@ -83,12 +83,11 @@ const work = {
   goal: "准备演示",
   state: "active",
   version: 1,
-  source: { transport: "im", bindingId: "group-a" },
+  source: { transport: "im", bindingId: "group-a", audienceKey: "im:group-a", conversationId: "im-a", grantVersion: 1 },
   executionState: "completed",
   activity: { kind: "work", id: "work-a", version: 1, unread: true },
   createdAt: t,
-  updatedAt: t,
-  conversation: { kind: "local", state: "linked" }
+  updatedAt: t
 }
 const f = ((window as any).fixture = {
   calls: [] as any[],
@@ -119,7 +118,7 @@ const f = ((window as any).fixture = {
   memoryWrites: [] as any[],
   bots: [bot],
   workActivity: [] as Array<{ botId: string; version: number; unread: boolean; updatedAt: number; preview: string }>,
-  personalIm: [] as Array<{ botId: string; connected: boolean }>,
+  personalIm: [] as Array<{ botId: string; connected: boolean; bindingId?: string; bindingVersion?: number; publicationMode?: string }>,
   activities: [
     {
       kind: "bot",
@@ -228,6 +227,7 @@ const client = {
     activities: f.activities.map((activity) => ({ ...activity })),
     workActivity: f.workActivity.map(activity => ({ ...activity })),
     personalIm: f.personalIm.map(entry => ({ ...entry })),
+    imAttention: "group",
     schedules: f.schedules.map(schedule => ({ ...schedule })),
     revision
   }),
@@ -275,7 +275,9 @@ const client = {
     expose: async (botId: string, workId: string) => {
       if (botId !== bot.id || workId !== work.id) throw Error("wrong task")
       f.opened.push(["expose", botId, workId])
-      return work
+      return { ...work, conversation: { state: "bound", origin: "created", ref: {
+        kind: "local_thread", threadId: work.threadId, incarnation: { token: "task-a-original", legacyCreatedAt: t }
+      } } }
     }
   },
   works: {
@@ -296,6 +298,15 @@ const client = {
     }
   },
   im: {
+    personalSync: async (botId: string, bindingId: string, version: number, mode?: string | null) => {
+      const dm = f.personalIm.find(item => item.botId === botId && item.bindingId === bindingId && item.bindingVersion === version)
+      if (!dm) throw Error("接入已变化")
+      if (mode !== undefined) {
+        dm.publicationMode = mode ?? undefined
+        f.bump()
+      }
+      return { mode: dm.publicationMode ?? "sync_conversation" }
+    },
     exportFile: async (...args: any[]) => {
       f.exported.push(args)
       return true
@@ -404,7 +415,18 @@ const client = {
 ;(window as any).api = {
   models: { getUserInfo: async () => null },
   bots: client,
-  threads: { get: async () => ({ metadata: { workspacePath: "/fixture/bots/workspaces/mock-group-a" } }) },
+  threads: { get: async (id: string) => ({
+    thread_id: id, created_at: new Date(t),
+    metadata: {
+      workspacePath: "/fixture/bots/workspaces/mock-group-a",
+      ...(id === work.threadId && {
+        botLocalConversation: true, botHostId: "local", botId: bot.id, botWorkId: work.id,
+        botWorkOrigin: "created", botAudienceKey: work.audienceKey, cmb_thread_incarnation: "task-a-original",
+        botMockBindingId: work.source.bindingId, botMockTransport: work.source.transport,
+        botMockConversationId: work.source.conversationId, botMockGrantVersion: work.source.grantVersion
+      })
+    }
+  }) },
   system: { getPlatform: async () => "darwin" }
 }
 ;(window as any).electron = { onNotifyMsg: () => () => {} }

@@ -1,6 +1,7 @@
 import { readConversationRounds, type ConversationRounds } from "../../../../shared/dashboard-conversation-rounds"
 import type { BotTraceAttribution } from "../../../../shared/bots/telemetry"
 import type { ProjectMetricGroup } from "../../../../shared/project-metrics"
+import type { StreamHealthMetric } from "../../../../shared/stream-health-metrics"
 import type {
   EfficiencyDevComputeResult,
   EfficiencyPluginFilter
@@ -643,6 +644,7 @@ export interface DashboardProjectModeProject {
   elapsedMs?: number | null
   lastExecutedAt?: string | null
   projectId: string
+  projectCode?: string
   name: string
   description?: string
   systemName?: string
@@ -861,10 +863,12 @@ export interface AdvancedFeatureItem {
   label: string
   count: number
   tone: AdvancedFeatureTone
+  metric?: StreamHealthMetric
 }
 
 export interface AdvancedFeatureCard {
   key: string
+  metric?: StreamHealthMetric
   label: string
   /** Core-usage count headlined on the card. */
   value: number

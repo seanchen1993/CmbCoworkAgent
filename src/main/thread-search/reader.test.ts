@@ -679,9 +679,15 @@ describe("isolated thread search read path", () => {
     const work = { botId: "bot", botHostId: "local", botWorkId: "work" }
     const rows = [
       { id: "ordinary", metadata: {} },
+      { id: "active-draft", metadata: { productDraftInit: true } },
+      { id: "linked-requirement", metadata: { productDraftInit: false, requirementId: "req-1" } },
       { id: "private", metadata: { botId: "bot" } },
       { id: "group", metadata: { ...work, botAudienceKey: "desktop", botGroupId: "group" } },
       { id: "desktop-work", metadata: { ...work, botAudienceKey: "desktop" } },
+      { id: "app-group", metadata: { ...work, botAudienceKey: "im:group", botLocalConversation: true } },
+      { id: "unlinked-group", metadata: { ...work, botAudienceKey: "im:group" } },
+      { id: "missing-group", metadata: { ...work, botAudienceKey: "im:", botLocalConversation: true } },
+      { id: "mock-group", metadata: { ...work, botAudienceKey: "im:group", botLocalConversation: true, botMockTransport: "mock" } },
       { id: "im-work", metadata: { ...work, botMockBindingId: "binding", botMockTransport: "im" } },
       { id: "legacy-im-work", metadata: { ...work, botMockBindingId: "binding", botAudienceKey: "im:group" } },
       { id: "mock-work", metadata: { ...work, botMockBindingId: "binding", botMockTransport: "mock" } }
@@ -691,7 +697,7 @@ describe("isolated thread search read path", () => {
       insertThread(row.id)
       update.run(JSON.stringify(row.metadata), row.id)
     }
-    const expected = ["desktop-work", "im-work", "legacy-im-work", "ordinary"]
+    const expected = ["app-group", "desktop-work", "im-work", "legacy-im-work", "ordinary"]
     expect(rows.filter((row) => matchesOrdinaryThreadScope(row)).map((row) => row.id).sort()).toEqual(expected)
     const reader = createThreadSearchReader(sqlite)
     expect(reader.captureCandidates(undefined, flag).candidates.map((row) => row.threadId).sort()).toEqual(expected)
