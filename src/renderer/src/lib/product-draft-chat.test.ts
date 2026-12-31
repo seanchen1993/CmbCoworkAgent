@@ -682,7 +682,7 @@ describe("product draft chat", () => {
     const review = readFileSync(reviewFile, "utf8")
     expect(review).toContain("if (REQUIREMENT_GROUP_ENABLED) return <EnabledRequirementGroupReview")
     expect(review).toContain("正在火速开发，敬请期待")
-    expect(review).toContain('label: "一键拉群", disabled: true')
+    expect(review).toContain('label: "拉群沟通", disabled: true')
     expect(readFileSync(root + "requirement/DraftRequirementMoreActions.tsx", "utf8")).toContain('<RequirementGroupHint side="left"><DropdownMenuItem disabled>')
   })
 

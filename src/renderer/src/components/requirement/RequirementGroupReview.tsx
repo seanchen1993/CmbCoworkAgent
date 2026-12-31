@@ -40,7 +40,7 @@ export function RequirementGroupHint({ children, side = "bottom" }: { children: 
 
 export function RequirementGroupReview(props: RequirementGroupReviewProps) {
   if (REQUIREMENT_GROUP_ENABLED) return <EnabledRequirementGroupReview {...props} />
-  const action: RequirementGroupAction = { label: "一键拉群", disabled: true, onSelect: () => {} }
+  const action: RequirementGroupAction = { label: "拉群沟通", disabled: true, onSelect: () => {} }
   return props.renderAction ? props.renderAction(action) : <RequirementGroupHint>
     <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" disabled><Users className="size-3.5" />{action.label}</Button>
   </RequirementGroupHint>
@@ -97,7 +97,7 @@ function EnabledRequirementGroupReview({ ref, requirement, publish, disabled, on
   }
 
   const action: RequirementGroupAction = {
-    label: group?.status === "pending" ? "已建群，待接入" : group ? "已拉群" : "一键拉群",
+    label: group?.status === "pending" ? "已建群，待接入" : group ? "已拉群" : "拉群沟通",
     disabled: !!group || creating,
     title: group?.status === "pending" ? "请在招乎完成 Bot 接入，无需重新建群" : undefined,
     onSelect: () => void createGroup()
