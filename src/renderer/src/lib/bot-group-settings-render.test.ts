@@ -24,7 +24,7 @@ import { BotGroupChatStart } from "../components/bots/BotGroupChatStart"
 import { groupStartDraft } from "../components/bots/use-group-start-selection"
 import { ImGroupComposer } from "../components/bots/ImGroupComposer"
 import { BotContextBanner } from "../components/bots/BotContextBanner"
-import { configurablePublicationMode } from "./bot-group-publication"
+import { configurablePublicationMode, groupPublicationOptions } from "./bot-group-publication"
 
 afterEach(() => vi.unstubAllGlobals())
 const group = {
@@ -97,6 +97,7 @@ it("offers the main DM after direct group linking and never promises to remove i
     legacyTaskRetry: false, onChange: vi.fn(), onRetry: vi.fn()
   }))
   expect(start).toContain("将群接到当前 Bot 对话")
+  expect(start).toContain("在 App 或招乎私聊交办新任务时，Bot 默认把结果和交付文件发到群里")
   expect(start).not.toContain("原招乎私聊连接会解除")
 })
 
@@ -135,8 +136,8 @@ it("defaults existing groups to key updates and shows which messages the Bot can
   expect(html.match(/type="radio"/g)).toHaveLength(3)
   expect(html).toContain("同步工作交流")
   expect(html).toMatch(/checked=""[^>]*\/><span><strong>关键更新/)
-  expect(html).toContain("同步群内交办的任务结果和交付文件")
-  expect(html).toContain("手动分享进展，群内任务仍自动汇报结果")
+  expect(html).toContain("自动同步任务结果、交付文件和协作请求")
+  expect(html).toContain("由你选择发群内容，群内交办仍会回复")
   expect(html).not.toContain("@ 成员不会改变同步方式")
   expect(html).not.toContain("请 Bot 代为 @")
   expect(html).toContain("开启同步前的聊天记录不会补发")
@@ -145,6 +146,8 @@ it("defaults existing groups to key updates and shows which messages the Bot can
 })
 
 it("describes what group members receive when syncing, without implying access to a separate Bot chat", () => {
+  expect(groupPublicationOptions(room)).toEqual(groupPublicationOptions({ ...room, contextMode: "independent" }))
+  expect(groupPublicationOptions({ ...room, spaceProjectId: "board" })[0][1]).toContain("允许发群的任务")
   const synced = connection({ ...room, publicationMode: "sync_conversation" })
   expect(synced.match(/type="radio"/g)).toHaveLength(3)
   expect(synced).toMatch(/checked=""[^>]*\/><span><strong>同步工作交流/)

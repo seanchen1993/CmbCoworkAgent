@@ -10,7 +10,7 @@ export const publicationModeLabels = {
 export const noGroupPostLabel = "仅本人"
 
 export function groupPublicationOptions(group: BotImConversation): ReadonlyArray<readonly [BotGroupPublicationMode, string]> {
-  if (!group.spaceProjectId && (!group.contextMode || group.contextMode === "independent")) {
+  if (!group.spaceProjectId) {
     return [
       ["key_updates", "自动同步任务结果、交付文件和协作请求"],
       ["sync_conversation", "同步日常对话、任务进展和附件"],
@@ -18,9 +18,7 @@ export function groupPublicationOptions(group: BotImConversation): ReadonlyArray
     ]
   }
   return [
-    ["key_updates", group.spaceProjectId
-      ? "允许发群的任务有重要进展时，Bot 会通知大家。日常对话不自动发群。"
-      : "同步群内交办的任务结果和交付文件"],
+    ["key_updates", "允许发群的任务有重要进展时，Bot 会通知大家。日常对话不自动发群。"],
     ["sync_conversation", "也同步 App 和关联的招乎私聊的消息、附件和回复"],
     ["manual", "手动分享进展，群内任务仍自动汇报结果"]
   ]

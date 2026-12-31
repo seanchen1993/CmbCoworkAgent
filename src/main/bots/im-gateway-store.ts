@@ -5,6 +5,7 @@ import { createHash } from "node:crypto"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import type {
   BotImBinding,
+  BotChannelMode,
   BotDmGroupTarget,
   BotImEvent,
   BotImConversation,
@@ -13,6 +14,7 @@ import type {
 } from "../../shared/bots/im-channel"
 import { BotError } from "../../shared/bots/contracts"
 
+export type BotDmGroupSnapshot = BotDmGroupTarget & { mode: BotChannelMode }
 export interface StoredBotImEvent {
   id: string
   bindingId: string
@@ -81,6 +83,8 @@ export class BotImGatewayStore {
       db.run("ALTER TABLE bot_im_ingress ADD COLUMN needs_ack INTEGER NOT NULL DEFAULT 0")
     if (!this.rows("PRAGMA table_info(bot_im_ingress)").some((row) => row.name === "message_roles"))
       db.run("ALTER TABLE bot_im_ingress ADD COLUMN message_roles TEXT")
+    if (!this.rows("PRAGMA table_info(bot_im_ingress)").some(row => row.name === "dm_group_json"))
+      db.run("ALTER TABLE bot_im_ingress ADD COLUMN dm_group_json TEXT")
     // Only desktop-issued grants survive a restart. Older databases mixed
     // those with resumed inbound events, so drop the latter on upgrade.
     if (!this.rows("PRAGMA table_info(bot_im_local_execution)").some(row => row.name === "session_only")) {
@@ -253,10 +257,14 @@ export class BotImGatewayStore {
   /** Resolve the single current conversation for both ingress and publication. */
   personalChannel(botId: string, acceptedAt: number) {
     const route = this.findPersonalBinding(botId, acceptedAt)
-    if (!route) return null
+    return route && this.resolvePersonalChannel(route)
+  }
+  private resolvePersonalChannel(route: StoredBotImBinding) {
+    const { botId } = route.binding
     const targets = this.rows("SELECT space_id FROM space_im_channels WHERE binding_id=? AND channel_type='dm' AND sync_enabled=1", [route.id])
     if (targets.length > 1) return null
-    const spaceId = targets.length ? String(targets[0].space_id) : undefined
+    const spaceId = targets.length ? String(targets[0].space_id)
+      : route.binding.state === "pending" ? this.projectDmIntent(route.id)?.spaceId : undefined
     const dedicated = this.dmGroup(route.id)
     const group = dedicated ?? (spaceId ? undefined : this.mainGroup(botId))
     if (group === null) return null
@@ -267,6 +275,34 @@ export class BotImGatewayStore {
           target.realm !== route.realm || target.principal !== route.principal) return null
     }
     return { route, spaceId, group, dedicated }
+  }
+  /** Take the upper bound on visibility before queuing. A redelivery can only
+   * reuse a persisted snapshot, never discover a group for an older message. */
+  personalGroupSnapshot(realm: string, payload: BotImEvent): BotDmGroupSnapshot | undefined {
+    if (payload.route.kind !== "dm" || payload.event.redelivered) return
+    const route = this.binding(botImScopeId(realm, payload.event.principalId, payload.route.bindingId))
+    if (!route || route.binding.kind !== "dm" || route.binding.version !== payload.route.version ||
+        route.binding.botId !== payload.route.botId) return
+    const channel = this.resolvePersonalChannel(route)
+    if (!channel) return
+    if (channel.group) return { ...channel.group, mode: this.publicationMode(channel.group.id) }
+    if (!channel.spaceId) return
+    const id = this.rows(
+      "SELECT binding_id FROM space_im_channels WHERE space_id=? AND bot_id=? AND channel_type='group' AND sync_enabled=1",
+      [channel.spaceId, route.binding.botId])[0]?.binding_id
+    if (!id) return
+    const group = this.binding(String(id))
+    if (!group || group.binding.kind !== "group" || group.binding.state !== "active" ||
+        group.binding.botId !== route.binding.botId || group.realm !== route.realm || group.principal !== route.principal) return
+    return { id: group.id, version: group.binding.version, mode: this.publicationMode(group.id) }
+  }
+  /** Missing or pre-upgrade receipts have no authority to publish to a group. */
+  receivedGroupMode(source: { bindingId: string; eventId?: string }, group: BotDmGroupTarget) {
+    if (!source.eventId) return
+    const [row] = this.rows(`SELECT json_extract(dm_group_json,'$.mode') AS mode FROM bot_im_ingress
+      WHERE id=? AND binding_id=? AND json_extract(dm_group_json,'$.id')=?
+        AND json_extract(dm_group_json,'$.version')=?`, [source.eventId, source.bindingId, group.id, group.version])
+    return row?.mode ? botChannelMode("group", row.mode) : undefined
   }
   /** Check the selected DM destination, not its optional group mirror. Joining
    * or leaving a main group must not invalidate the owner's queued replies. */
@@ -558,7 +594,7 @@ export class BotImGatewayStore {
       ).length > 0
     )
   }
-  receive(realm: string, principal: string, payload: BotImEvent): StoredBotImEvent {
+  receive(realm: string, principal: string, payload: BotImEvent, dmGroup?: BotDmGroupSnapshot): StoredBotImEvent {
     const bindingId = botImScopeId(realm, principal, payload.route.bindingId),
       route = this.binding(bindingId)
     if (
@@ -582,11 +618,11 @@ export class BotImGatewayStore {
     // Snapshot local roles by grant and ref, without reviving an expired directory entry
     // or changing the signed payload, including on redelivery.
     this.db.run(
-      `INSERT OR IGNORE INTO bot_im_ingress(id,binding_id,payload_json,fingerprint,state,lease_id,expires_at,task_id,message_roles)
-       VALUES(?,?,?,?,'staged',?,0,NULL,(SELECT roles FROM bot_im_group_members
+      `INSERT OR IGNORE INTO bot_im_ingress(id,binding_id,payload_json,fingerprint,state,lease_id,expires_at,task_id,dm_group_json,message_roles)
+       VALUES(?,?,?,?,'staged',?,0,NULL,?,(SELECT roles FROM bot_im_group_members
          WHERE binding_id=? AND grant_version=? AND member_ref=? AND roles!='[]'))`,
       [id, bindingId, JSON.stringify(payload), fingerprint, payload.event.lease.id,
-        bindingId, payload.route.version, payload.route.senderId]
+        dmGroup ? JSON.stringify(dmGroup) : null, bindingId, payload.route.version, payload.route.senderId]
     )
     this.db.run("UPDATE bot_im_ingress SET lease_id=? WHERE id=?", [payload.event.lease.id, id])
     return this.event(id)!

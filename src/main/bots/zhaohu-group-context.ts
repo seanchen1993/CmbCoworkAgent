@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { botTaskGroupId, type BotTask } from "../../shared/bots/contracts"
+import { supportsGroupPersonalChannel } from "../../shared/bots/im-channel"
 import type { BotImGroupMember, BotImSpeaker } from "../../shared/bots/im-mentions"
 import { isMemberRef } from "../../shared/bots/im-mentions"
 import type { BotMockSource } from "../../shared/bots/mock-channel"
@@ -11,12 +12,14 @@ type Rows = (sql: string, args: unknown[]) => Record<string, unknown>[]
 type WorkChannel = Pick<BotTask, "workId" | "spaceId" | "threadContext" | "mockSource"> &
   Partial<Pick<BotTask, "origin">>
 
-/** An owner's assignment can publish task updates without turning the private
- * conversation, its questions or the worker transcript into a group reply. */
+/** Attaching a group also moves old work into the same management scope.
+ * Its original audience stays on the work across follow-ups and group changes.
+ * Only work created in this group conversation may publish automatically. */
 export function isOwnerGroupAssignment(task: WorkChannel): boolean {
-  const origin = task.origin
-  return !!task.workId && !task.spaceId && task.threadContext?.mode === "independent" &&
-    !!task.threadContext.groupScopeId && origin?.kind === "work" &&
+  const { origin, threadContext } = task
+  return !!task.workId && !task.spaceId && !!threadContext?.groupScopeId &&
+    supportsGroupPersonalChannel(threadContext.mode) && threadContext.nativeWorkAudience === undefined &&
+    origin?.kind === "work" &&
     !!(origin.dispatch || origin.resumedUserInput) && !!origin.appGroupBindingId &&
     !!origin.appGroupGrantVersion && !origin.groupReplySource &&
     (!task.mockSource || (task.mockSource.transport === "im" && !!task.mockSource.personal))

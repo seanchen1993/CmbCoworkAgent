@@ -16,7 +16,9 @@ import { botInteractionRoutes } from "./bot-interaction-route"
 import { submitFormattedImReply } from "./submit-formatted-reply"
 import { conversationSwitchedToText } from "./withheld-text-notices"
 import type { LocalBotHost } from "../../bots/host"
-import { botImScopeId, GROUP_MEMBER_FRESHNESS_MS, type StoredBotImBinding, type StoredBotImEvent } from "../../bots/im-gateway-store"
+import {
+  botImScopeId, GROUP_MEMBER_FRESHNESS_MS, type BotDmGroupSnapshot, type StoredBotImBinding, type StoredBotImEvent
+} from "../../bots/im-gateway-store"
 import type {
   BotImBinding,
   BotImBindingPage,
@@ -1009,12 +1011,15 @@ export class BotImChannelService {
   receive(payload: BotImEvent): Promise<void> {
     const epoch = this.epoch
     const interaction = !!parseBotInteractionCommand(payload.event.message.text)
+    // The previous message may still be waiting for its permit when this one arrives.
+    const dmGroup = !interaction && payload.route.kind === "dm"
+      ? this.getHost().imGateway.personalGroupSnapshot(this.realm, payload) : undefined
     const key = JSON.stringify([payload.event.conversationKey, interaction])
     const entry = { id: botImScopeId(this.realm, payload.event.principalId, payload.event.eventId), revoked: false }
     this.incoming.add(entry)
     const previous = this.receiving.get(key) ?? Promise.resolve()
     const run = previous.catch(() => {}).then(() =>
-      !entry.revoked && epoch === this.epoch ? this.receiveNow(payload, epoch, interaction) : undefined
+      !entry.revoked && epoch === this.epoch ? this.receiveNow(payload, epoch, interaction, dmGroup) : undefined
     ).finally(() => {
       this.incoming.delete(entry)
       if (this.receiving.get(key) === run) this.receiving.delete(key)
@@ -1022,7 +1027,7 @@ export class BotImChannelService {
     this.receiving.set(key, run)
     return run
   }
-  private async receiveNow(payload: BotImEvent, epoch: number, interactionReply: boolean): Promise<void> {
+  private async receiveNow(payload: BotImEvent, epoch: number, interactionReply: boolean, dmGroup?: BotDmGroupSnapshot): Promise<void> {
     const principal = this.identity(),
       host = this.getHost(),
       wire = payload.event
@@ -1039,7 +1044,7 @@ export class BotImChannelService {
     }
     if (needsPermit) lane.add(id)
     try {
-      await this.admit(payload, epoch, principal, old, interactionReply)
+      await this.admit(payload, epoch, principal, old, interactionReply, dmGroup)
     } finally {
       if (needsPermit && epoch === this.epoch) lane.delete(id)
     }
@@ -1049,7 +1054,8 @@ export class BotImChannelService {
       this.client.getStatus().principalId === principal
   }
   private async admit(
-    payload: BotImEvent, epoch: number, principal: string, old: StoredBotImEvent | null, interactionReply: boolean
+    payload: BotImEvent, epoch: number, principal: string, old: StoredBotImEvent | null, interactionReply: boolean,
+    dmGroup?: BotDmGroupSnapshot
   ): Promise<void> {
     const host = this.getHost(), wire = payload.event
     if (
@@ -1068,7 +1074,7 @@ export class BotImChannelService {
     }
     let receipt: StoredBotImEvent
     try {
-      receipt = host.imGateway.receive(this.realm, principal, payload)
+      receipt = host.imGateway.receive(this.realm, principal, payload, dmGroup)
     } catch {
       await this.client.sendAcknowledgement({
         type: "failed",
