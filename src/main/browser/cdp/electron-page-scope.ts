@@ -277,7 +277,6 @@ export class ElectronPageConnection implements ConnectOverCDPTransport {
   }
 
   send(value: object): void {
-    if (this.closed) return
     const { id, method, params = {}, sessionId } = value as Command
     const started = Date.now()
     // Log protocol names only: arguments and responses may contain page data,

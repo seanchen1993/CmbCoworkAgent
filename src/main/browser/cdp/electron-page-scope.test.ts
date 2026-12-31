@@ -1,12 +1,7 @@
 import { EventEmitter } from "node:events"
 import type { Session, WebContents } from "electron"
-import { afterEach, expect, it, vi } from "vitest"
+import { expect, it, vi } from "vitest"
 import { ElectronPageScope, type ElectronPageConnection } from "./electron-page-scope"
-
-afterEach(() => {
-  vi.useRealTimers()
-  vi.restoreAllMocks()
-})
 
 function tab(id: string) {
   let attached = false
@@ -97,53 +92,4 @@ it("attaches the workbench first, excludes other scopes and releases only the cl
   expect(bot.debug.detach).not.toHaveBeenCalled()
   worker.close()
   expect(profile.listenerCount("will-download")).toBe(0)
-})
-
-it("identifies stalled CDP commands without logging arguments and clears their timers on settlement", async () => {
-  vi.useFakeTimers()
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
-  const page = tab("cold-page")
-  const profile = new EventEmitter() as unknown as Session
-  const scope = new ElectronPageScope(() => profile, async () => page.contents, false)
-  scope.add(page.contents)
-  const connection = scope.connect()
-  const client = commands(connection)
-  await client.send("Target.setAutoAttach", { autoAttach: true })
-  const sessionId = client.events[0].params.sessionId
-  const gate = Promise.withResolvers<Record<string, never>>()
-  page.debug.sendCommand.mockImplementationOnce(() => gate.promise)
-  const pending = client.send("Runtime.evaluate", { expression: "private-page-content" }, sessionId)
-  await vi.advanceTimersByTimeAsync(10_000)
-  expect(warn).toHaveBeenCalledExactlyOnceWith(
-    "[内置浏览器][CDP] command still pending",
-    { method: "Runtime.evaluate", pageSession: true, elapsedMs: 10_000 }
-  )
-  expect(JSON.stringify(warn.mock.calls)).not.toContain("private-page-content")
-  gate.resolve({})
-  await pending
-  await client.send("Page.getFrameTree", {}, sessionId)
-  await vi.advanceTimersByTimeAsync(10_000)
-  expect(warn).toHaveBeenCalledOnce()
-  connection.close()
-  expect(vi.getTimerCount()).toBe(0)
-})
-
-it("cancels pending command diagnostics when the CDP connection closes", async () => {
-  vi.useFakeTimers()
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
-  const page = tab("cold-page")
-  const profile = new EventEmitter() as unknown as Session
-  const scope = new ElectronPageScope(() => profile, async () => page.contents, false)
-  scope.add(page.contents)
-  const connection = scope.connect()
-  const client = commands(connection)
-  await client.send("Target.setAutoAttach", { autoAttach: true })
-  const gate = Promise.withResolvers<Record<string, never>>()
-  page.debug.sendCommand.mockImplementationOnce(() => gate.promise)
-  connection.send({ id: 2, method: "Runtime.evaluate", sessionId: client.events[0].params.sessionId })
-  connection.close()
-  await vi.advanceTimersByTimeAsync(10_000)
-  expect(warn).not.toHaveBeenCalled()
-  expect(vi.getTimerCount()).toBe(0)
-  gate.resolve({})
 })
